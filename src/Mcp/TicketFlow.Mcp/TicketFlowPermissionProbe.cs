@@ -178,16 +178,18 @@ internal static class TicketFlowPermissionProbe
         AccessResource? workspaceTarget = null;
         foreach (var (primary, fallbacks) in fallbackGroups)
         {
-            if (decisions.GetValueOrDefault(primary) is null)
+            var primaryDecision = decisions.GetValueOrDefault(primary);
+            if (primaryDecision is null)
                 continue;
             var anyFallbackPermitted = false;
-            foreach (var fallback in fallbacks)
-                if (decisions.GetValueOrDefault(fallback) == true)
-                {
-                    anyFallbackPermitted = true;
-                    break;
-                }
-            if (!anyFallbackPermitted)
+            if (primaryDecision != true)
+                foreach (var fallback in fallbacks)
+                    if (decisions.GetValueOrDefault(fallback) == true)
+                    {
+                        anyFallbackPermitted = true;
+                        break;
+                    }
+            if (primaryDecision != true && !anyFallbackPermitted)
                 continue;
             workspaceTarget ??= WorkspaceResources.Workspace(principal.Scope);
             var decision = await evaluator.AuthorizeAsync(new AccessRequest(principal, new Permission(primary), workspaceTarget), cancellationToken).ConfigureAwait(false);

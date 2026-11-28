@@ -285,6 +285,34 @@ public sealed class SelfToolTests
         var fakeTenantTools = (await host.Client.ListToolsAsync()).Select(t => t.Name).ToList();
         CollectionAssert.DoesNotContain(fakeTenantTools, "access_list_grants");
         CollectionAssert.DoesNotContain(fakeTenantTools, "access_list_service_accounts");
+
+        // Sub-scope TeamGrantScope Deny(access:manage) also blocks PrimaryDenyBlocksFallback tools via ConservativeResources,
+        // both when the caller holds access:manage-tenant and when they only hold workspace-scoped access:manage.
+        await using (var scope = host.Services.CreateAsyncScope())
+        {
+            var grants = scope.ServiceProvider.GetRequiredService<IAccessGrantStore>();
+            var partition = AccessPartition.From(host.Scope);
+            var teamDenied = new UserId("tenant-team-denied-manage");
+            await grants.CreateAsync(new AccessGrant(new GrantId("g-ttd-owner"), partition, teamDenied, BuiltInRoles.Owner.Id, TenantGrantScope.Instance));
+            await grants.CreateAsync(new AccessGrant(new GrantId("g-ttd-deny-team"), partition, teamDenied, new RoleId("deny-ws-admin"),
+                new TeamGrantScope(host.Scope.WorkspaceId, new TeamId("team-a")), GrantEffect.Deny));
+
+            var wsAdminTeamDenied = new UserId("ws-admin-team-denied-manage");
+            await grants.CreateAsync(new AccessGrant(new GrantId("g-watd-admin"), partition, wsAdminTeamDenied, BuiltInRoles.Admin.Id,
+                new WorkspaceGrantScope(host.Scope.WorkspaceId)));
+            await grants.CreateAsync(new AccessGrant(new GrantId("g-watd-deny-team"), partition, wsAdminTeamDenied, new RoleId("deny-ws-admin"),
+                new TeamGrantScope(host.Scope.WorkspaceId, new TeamId("team-a")), GrantEffect.Deny));
+        }
+        host.Caller.User = "tenant-team-denied-manage";
+        var teamDeniedTools = (await host.Client.ListToolsAsync()).Select(t => t.Name).ToList();
+        CollectionAssert.Contains(teamDeniedTools, "access_list_grants");
+        CollectionAssert.DoesNotContain(teamDeniedTools, "access_list_service_accounts");
+        CollectionAssert.DoesNotContain(teamDeniedTools, "access_list_federation_mappings");
+
+        host.Caller.User = "ws-admin-team-denied-manage";
+        var wsAdminTeamDeniedTools = (await host.Client.ListToolsAsync()).Select(t => t.Name).ToList();
+        CollectionAssert.DoesNotContain(wsAdminTeamDeniedTools, "access_list_service_accounts");
+        CollectionAssert.DoesNotContain(wsAdminTeamDeniedTools, "access_list_federation_mappings");
     }
 
     [TestMethod]

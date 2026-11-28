@@ -127,6 +127,15 @@ public sealed class AccessAdministrator : IAccessAdministrator
                 }
             }
         }
+        if (refusal is null)
+            foreach (var staticMapping in options.RoleFederation.StaticMappings)
+                if (staticMapping.Value == role)
+                {
+                    refusal = new Refusal(TicketFailureKind.Conflict,
+                        [$"Role '{role.Value}' cannot be deleted while referenced by static role federation mapping '{staticMapping.Key}'."],
+                        Code: "role-in-use");
+                    break;
+                }
         if (refusal is not null)
             return await RefuseAsync<StoredAccessRole>(change, refusal, cancellationToken).ConfigureAwait(false);
         return await CompleteAsync(change, await roles.DeleteAsync(actor.Scope, role, expectedRevision, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);

@@ -762,4 +762,56 @@ public sealed class AdministrationTests
         var nowAllowed = new AccessRole(customRole.Id, customRole.Name, [AccessPermissions.ConversationRead, AccessPermissions.ConversationReply, AccessPermissions.AccessManage]);
         Assert.AreEqual("applied", AccessFixture.Describe(await fixture.Admin.UpdateRoleAsync(tenantOwner, nowAllowed, 2)));
     }
+
+    [TestMethod]
+    public async Task OrthogonalTeamAndInboxExplicitDenyBlocksSingleAxisAdministrativeTargets()
+    {
+        var (fixture, _, admin, _) = await CreateAsync();
+        using var _ = fixture;
+        var teamA = new TeamGrantScope(fixture.Scope.WorkspaceId, new TeamId("team-a"));
+        var inboxX = new InboxGrantScope(fixture.Scope.WorkspaceId, new InboxId("inbox-x"));
+
+        // Admin has workspace Allow(Admin) + explicit Deny(Viewer) on inbox-x.
+        await fixture.GrantAsync(admin.UserId, BuiltInRoles.Viewer, inboxX, GrantEffect.Deny);
+
+        // Creating a TeamGrantScope(team-a) Allow(Viewer) grant must fail Forbidden because (team-a, inbox-x) intersects inbox-x.
+        var teamGrantAttempt = await fixture.Admin.CreateGrantAsync(
+            admin,
+            new AccessGrant(new GrantId("g-team-viewer"), fixture.Partition, new UserId("bob"), BuiltInRoles.Viewer.Id, teamA));
+        Assert.AreEqual("refused:Forbidden", AccessFixture.Describe(teamGrantAttempt));
+
+        // Symmetric case: actor with Deny(Viewer) on team-a cannot create an InboxGrantScope(inbox-x) Allow(Viewer) grant.
+        var admin2 = fixture.User("admin2");
+        await fixture.GrantAsync(admin2.UserId, BuiltInRoles.Admin, fixture.Workspace);
+        await fixture.GrantAsync(admin2.UserId, BuiltInRoles.Viewer, teamA, GrantEffect.Deny);
+        var inboxGrantAttempt = await fixture.Admin.CreateGrantAsync(
+            admin2,
+            new AccessGrant(new GrantId("g-inbox-viewer"), fixture.Partition, new UserId("bob"), BuiltInRoles.Viewer.Id, inboxX));
+        Assert.AreEqual("refused:Forbidden", AccessFixture.Describe(inboxGrantAttempt));
+
+        // Non-orthogonal disjoint scope on the same axis (team-b when denied on team-a) is still allowed.
+        var teamB = new TeamGrantScope(fixture.Scope.WorkspaceId, new TeamId("team-b"));
+        var disjointTeamAttempt = await fixture.Admin.CreateGrantAsync(
+            admin2,
+            new AccessGrant(new GrantId("g-team-b-viewer"), fixture.Partition, new UserId("bob"), BuiltInRoles.Viewer.Id, teamB));
+        Assert.AreEqual("applied", AccessFixture.Describe(disjointTeamAttempt));
+    }
+
+    [TestMethod]
+    public async Task DeleteRoleRejectsRoleReferencedByStaticFederationMappings()
+    {
+        var staticRoleId = new RoleId("custom-triage");
+        var (fixture, _, admin, _) = await CreateAsync(services =>
+            services.Configure<AccessControlOptions>(options =>
+                options.RoleFederation.StaticMappings["idp-triage"] = staticRoleId));
+        using var _ = fixture;
+
+        var customRole = new AccessRole(staticRoleId, "Custom Triage", [AccessPermissions.ConversationRead]);
+        Assert.AreEqual("applied", AccessFixture.Describe(await fixture.Admin.CreateRoleAsync(admin, customRole)));
+
+        var deleteAttempt = await fixture.Admin.DeleteRoleAsync(admin, staticRoleId, 1);
+        var failure = (TicketFailure)deleteAttempt.Value!;
+        Assert.AreEqual(TicketFailureKind.Conflict, failure.Kind);
+        Assert.AreEqual("role-in-use", failure.Code);
+    }
 }

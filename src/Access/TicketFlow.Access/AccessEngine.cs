@@ -474,15 +474,15 @@ internal sealed class AccessEngine(
             return ScopeMatches(scope, resource);
         if (tenantAllowsOnly)
             return true;
-        if (resource.TeamId is null && resource.InboxId is null)
-            return scope switch
-            {
-                TenantGrantScope => true,
-                WorkspaceGrantScope workspace => workspace.Workspace == resource.Scope.WorkspaceId,
-                TeamGrantScope team => team.Workspace == resource.Scope.WorkspaceId,
-                InboxGrantScope inbox => inbox.Workspace == resource.Scope.WorkspaceId,
-            };
-        return ScopeMatches(scope, resource);
+        return scope switch
+        {
+            TenantGrantScope => true,
+            WorkspaceGrantScope workspace => workspace.Workspace == resource.Scope.WorkspaceId,
+            TeamGrantScope team => team.Workspace == resource.Scope.WorkspaceId
+                && (resource.TeamId is null || resource.TeamId == team.Team),
+            InboxGrantScope inbox => inbox.Workspace == resource.Scope.WorkspaceId
+                && (resource.InboxId is null || resource.InboxId == inbox.Inbox),
+        };
     }
 
     /// <summary>

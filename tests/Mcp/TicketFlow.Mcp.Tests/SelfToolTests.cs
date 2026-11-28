@@ -234,17 +234,97 @@ public sealed class SelfToolTests
 
         host.Caller.User = "tenant-only";
         var tenantTools = (await host.Client.ListToolsAsync()).Select(t => t.Name).ToList();
+        // Grant tools and direct tenant-scope create/upsert tools genuinely allow tenant-scope calls under access:manage-tenant.
         CollectionAssert.Contains(tenantTools, "access_list_grants");
         CollectionAssert.Contains(tenantTools, "access_create_grant");
-        CollectionAssert.Contains(tenantTools, "access_list_service_accounts");
-        CollectionAssert.Contains(tenantTools, "access_list_federation_mappings");
+        CollectionAssert.Contains(tenantTools, "access_revoke_grant");
+        CollectionAssert.Contains(tenantTools, "access_create_service_account");
+        CollectionAssert.Contains(tenantTools, "access_upsert_federation_mapping");
+        // Tools backed by AuthorizeBaseAdminAsync refuse explicit Deny(access:manage) before checking access:manage-tenant.
+        string[] blockedByPrimaryDeny =
+        [
+            "access_list_service_accounts",
+            "access_set_service_account_enabled",
+            "access_delete_service_account",
+            "access_list_api_keys",
+            "access_issue_api_key",
+            "access_revoke_api_key",
+            "access_list_federation_mappings",
+            "access_delete_federation_mapping",
+        ];
+        foreach (var blocked in blockedByPrimaryDeny)
+            CollectionAssert.DoesNotContain(tenantTools, blocked, $"{blocked} must be hidden when access:manage is explicitly denied.");
         CollectionAssert.DoesNotContain(tenantTools, "access_list_roles");
         CollectionAssert.DoesNotContain(tenantTools, "access_activate_break_glass");
+
+        // Verify describe_tools, explain_access, and actual tool execution agree for explicit Deny(access:manage) + Allow(access:manage-tenant).
+        var (_, describedTenant) = await host.CallAsync("describe_tools", new() { ["toolset"] = "access", ["includeSensitive"] = true }, user: "tenant-only");
+        var describedByName = describedTenant.GetProperty("tools").EnumerateArray().ToDictionary(tool => tool.GetProperty("name").GetString()!);
+        Assert.IsTrue(describedByName["access_list_grants"].GetProperty("callerHasPermissions").GetBoolean());
+        Assert.IsTrue(describedByName["access_create_service_account"].GetProperty("callerHasPermissions").GetBoolean());
+        Assert.IsTrue(describedByName["access_upsert_federation_mapping"].GetProperty("callerHasPermissions").GetBoolean());
+        foreach (var blocked in blockedByPrimaryDeny)
+            Assert.IsFalse(describedByName[blocked].GetProperty("callerHasPermissions").GetBoolean(), $"describe_tools should report {blocked} as not permitted.");
+
+        var (_, explainedBlockedSa) = await host.CallAsync("explain_access", new() { ["tool"] = "access_list_service_accounts" }, user: "tenant-only");
+        Assert.IsFalse(explainedBlockedSa.GetProperty("allowed").GetBoolean());
+        var (_, explainedBlockedFed) = await host.CallAsync("explain_access", new() { ["tool"] = "access_list_federation_mappings" }, user: "tenant-only");
+        Assert.IsFalse(explainedBlockedFed.GetProperty("allowed").GetBoolean());
+        var (_, explainedAllowedGrant) = await host.CallAsync("explain_access", new() { ["tool"] = "access_list_grants" }, user: "tenant-only");
+        Assert.IsTrue(explainedAllowedGrant.GetProperty("allowed").GetBoolean());
+        var (_, explainedAllowedCreateSa) = await host.CallAsync("explain_access", new() { ["tool"] = "access_create_service_account" }, user: "tenant-only");
+        Assert.IsTrue(explainedAllowedCreateSa.GetProperty("allowed").GetBoolean());
+
+        // Real tool execution confirms exact parity with advisory outputs.
+        Assert.AreEqual("forbidden", McpTestHost.Code((await host.CallAsync("access_list_service_accounts", user: "tenant-only")).Content));
+        Assert.AreEqual("forbidden", McpTestHost.Code((await host.CallAsync("access_list_federation_mappings", user: "tenant-only")).Content));
+        Assert.IsFalse((await host.CallAsync("access_list_grants", new() { ["scope"] = "tenant" }, user: "tenant-only")).IsError);
+        Assert.IsFalse((await host.CallAsync("access_create_service_account", new() { ["clientId"] = "sa-tenant-ok", ["displayName"] = "Tenant SA", ["scope"] = "tenant" }, user: "tenant-only")).IsError);
 
         host.Caller.User = "ws-tenant-fake";
         var fakeTenantTools = (await host.Client.ListToolsAsync()).Select(t => t.Name).ToList();
         CollectionAssert.DoesNotContain(fakeTenantTools, "access_list_grants");
         CollectionAssert.DoesNotContain(fakeTenantTools, "access_list_service_accounts");
+    }
+
+    [TestMethod]
+    public async Task WhoAmITreatsStaffIdentityManageAsAdministrativeInFederatedOnlyMode()
+    {
+        var staffIdentityManage = new Permission("staff-identity:manage");
+        await using var host = await McpTestHost.CreateAsync(
+            features: false,
+            configureAccess: access =>
+            {
+                access.RoleFederation.Mode = RoleFederationMode.FederatedOnly;
+                access.RoleFederation.AllowAdministrativeRoles = false;
+                access.RoleFederation.StaticMappings["idp-staff-admin"] = new RoleId("staff-admin-only");
+                access.RoleFederation.StaticMappings["idp-viewer"] = BuiltInRoles.Viewer.Id;
+            },
+            configureServices: services => services.AddAccessPermissions(new PermissionDefinition(staffIdentityManage, isSensitive: true, description: "Manage staff identities")));
+
+        await using (var scope = host.Services.CreateAsyncScope())
+        {
+            var roles = scope.ServiceProvider.GetRequiredService<IAccessRoleStore>();
+            var grants = scope.ServiceProvider.GetRequiredService<IAccessGrantStore>();
+            await roles.CreateAsync(host.Scope, new AccessRole(new RoleId("staff-admin-only"), "Staff Identity Admin", [staffIdentityManage]));
+            await grants.CreateAsync(new AccessGrant(
+                new GrantId("g-local-staff-admin"),
+                AccessPartition.From(host.Scope),
+                new UserId("local-staff-admin"),
+                new RoleId("staff-admin-only"),
+                new WorkspaceGrantScope(host.Scope.WorkspaceId)));
+        }
+
+        // Local grant holding only staff-identity:manage is preserved when AllowAdministrativeRoles = false.
+        var (_, localAdmin) = await host.CallAsync("whoami", new() { ["includeSensitive"] = true }, user: "local-staff-admin", externalRoles: ["idp-viewer"], identityProvider: "okta");
+        CollectionAssert.Contains(Strings(localAdmin.GetProperty("roles")), "staff-admin-only");
+        CollectionAssert.Contains(Strings(localAdmin.GetProperty("workspacePermissions")), staffIdentityManage.Value);
+
+        // Federated role holding only staff-identity:manage is stripped and omitted when AllowAdministrativeRoles = false.
+        var (_, fedAdmin) = await host.CallAsync("whoami", new() { ["includeSensitive"] = true }, user: "nobody", externalRoles: ["idp-staff-admin", "idp-viewer"], identityProvider: "okta");
+        CollectionAssert.DoesNotContain(Strings(fedAdmin.GetProperty("roles")), "staff-admin-only");
+        CollectionAssert.Contains(Strings(fedAdmin.GetProperty("roles")), "viewer");
+        CollectionAssert.DoesNotContain(Strings(fedAdmin.GetProperty("workspacePermissions")), staffIdentityManage.Value);
     }
 
     [TestMethod]

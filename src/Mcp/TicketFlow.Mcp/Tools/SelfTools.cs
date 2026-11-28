@@ -91,16 +91,16 @@ public sealed class SelfTools(TicketFlowToolContext context)
             var tools = TicketFlowToolCatalog.Tools.Where(item => (filter is null || item.Toolset == filter) && (tool is null || string.Equals(item.Name, tool, StringComparison.Ordinal))).ToList();
             var registry = context.Services.GetService<TicketFlowMcpRegistry>();
             PrincipalRef? principal = context.Workspace(workspace) is { } id ? await context.ResolvePrincipalAsync(id, cancellationToken) : null;
-            IReadOnlyDictionary<string, bool?>? decisions = principal is { } caller
-                ? await TicketFlowPermissionProbe.ProbeAsync(context.Services, caller, tools.SelectMany(item => item.Permissions.Concat(item.OptionalPermissions)), includeSensitive, cancellationToken)
+            TicketFlowPermissionProbeResult? probe = principal is { } caller
+                ? await TicketFlowPermissionProbe.ProbeForToolsAsync(context.Services, caller, tools, includeSensitive, includeOptional: true, cancellationToken)
                 : null;
             return TicketFlowToolResults.Success(new DescribeToolsOutput(
                 principal is { } known ? Principal(known) : null,
                 principal is not null,
                 [.. tools.Select(item => new ToolDescriptionOutput(item.Name, item.Title, item.ToolsetName, item.Description, item.ReadOnly, item.Destructive, item.Idempotent,
-                    [.. item.Permissions.Select(permission => Permission(permission, decisions))], item.AnyOf,
-                    [.. item.OptionalPermissions.Select(permission => Permission(permission, decisions))], item.GrantedByBuiltInRoles,
-                    decisions is null ? null : TicketFlowPermissionProbe.Satisfies(item, decisions), registry?.IsEnabled(item) ?? false))]), context.Options.MaximumResultBytes);
+                    [.. item.Permissions.Select(permission => Permission(permission, probe?.Decisions))], item.AnyOf,
+                    [.. item.OptionalPermissions.Select(permission => Permission(permission, probe?.Decisions))], item.GrantedByBuiltInRoles,
+                    probe is { } resolved ? TicketFlowPermissionProbe.Satisfies(item, resolved) : null, registry?.IsEnabled(item) ?? false))]), context.Options.MaximumResultBytes);
         }
         catch (ArgumentException error)
         {
@@ -145,6 +145,7 @@ public sealed class SelfTools(TicketFlowToolContext context)
             var catalog = context.Services.GetService<IPermissionCatalog>();
             var results = new List<PermissionDecisionOutput>(permissions.Count);
             var verdicts = new List<bool>(permissions.Count);
+            var primaryExplicitlyDenied = false;
             IAccessDecisionContext? batch = null;
             Permission[]? parsedAll = null;
             if (permissions.Count > 1)
@@ -163,6 +164,8 @@ public sealed class SelfTools(TicketFlowToolContext context)
                     ? await batch.DecideAsync(parsed, resource, cancellationToken).ConfigureAwait(false)
                     : await evaluator.AuthorizeAsync(new AccessRequest(principal, parsed, resource), cancellationToken).ConfigureAwait(false);
                 verdicts.Add(decision.IsPermitted);
+                if (i == 0 && decision is AccessDenied { Reason: AccessDenialReason.ExplicitDeny })
+                    primaryExplicitlyDenied = true;
                 var known = definition is not null;
                 var sensitive = definition?.IsSensitive ?? false;
                 var roles = TicketFlowToolCatalog.RolesGranting(value);
@@ -177,7 +180,10 @@ public sealed class SelfTools(TicketFlowToolContext context)
                 });
             }
             var registry = context.Services.GetService<TicketFlowMcpRegistry>();
-            bool allowedOverall = verdicts.Count == 0 || (descriptor?.AnyOf == true ? verdicts.Any(item => item) : verdicts.All(item => item));
+            bool allowedOverall = verdicts.Count == 0
+                || (descriptor?.AnyOf == true
+                    ? !(descriptor.PrimaryDenyBlocksFallback && primaryExplicitlyDenied) && verdicts.Any(item => item)
+                    : verdicts.All(item => item));
             return new ExplainAccessOutput(
                 Principal(principal),
                 described,
@@ -426,22 +432,27 @@ public sealed class SelfTools(TicketFlowToolContext context)
         return principalProvider is not null && string.Equals(mappingProvider, principalProvider, StringComparison.OrdinalIgnoreCase);
     }
 
+    private static readonly Permission StaffIdentityManage = new("staff-identity:manage");
+
     private static bool IsAdministrativePermission(Permission permission) =>
         permission == AccessPermissions.AccessManage
         || permission == AccessPermissions.AccessManageTenant
-        || permission == AccessPermissions.AccessBreakGlass;
+        || permission == AccessPermissions.AccessBreakGlass
+        || permission == StaffIdentityManage;
 
     private static bool HasCatalogAdminPermission(AccessRole role, GrantScope scope, IPermissionCatalog? catalog) =>
         (role.Includes(AccessPermissions.AccessManage) && (catalog is null || catalog.Contains(AccessPermissions.AccessManage)))
         || (scope is TenantGrantScope && role.Includes(AccessPermissions.AccessManageTenant) && (catalog is null || catalog.Contains(AccessPermissions.AccessManageTenant)))
-        || (role.Includes(AccessPermissions.AccessBreakGlass) && (catalog is null || catalog.Contains(AccessPermissions.AccessBreakGlass)));
+        || (role.Includes(AccessPermissions.AccessBreakGlass) && (catalog is null || catalog.Contains(AccessPermissions.AccessBreakGlass)))
+        || (role.Includes(StaffIdentityManage) && (catalog is null || catalog.Contains(StaffIdentityManage)));
 
     private static bool HasNonAdministrativePermission(AccessRole role, IPermissionCatalog? catalog)
     {
         var hasAdmin = role.IncludesAllPermissions
             || role.Permissions.Contains(AccessPermissions.AccessManage)
             || role.Permissions.Contains(AccessPermissions.AccessManageTenant)
-            || role.Permissions.Contains(AccessPermissions.AccessBreakGlass);
+            || role.Permissions.Contains(AccessPermissions.AccessBreakGlass)
+            || role.Permissions.Contains(StaffIdentityManage);
         if (!hasAdmin)
             return true;
         if (role.IncludesAllPermissions)

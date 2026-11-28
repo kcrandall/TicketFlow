@@ -32,7 +32,7 @@ internal static class TicketFlowToolListFilter
                 return result;
             var options = services.GetService<IOptions<TicketFlowMcpOptions>>()?.Value ?? new TicketFlowMcpOptions();
             var tools = new List<(Tool Tool, TicketFlowToolDescriptor? Descriptor)>(result.Tools.Count);
-            List<string>? permissions = null;
+            List<TicketFlowToolDescriptor>? descriptors = null;
             for (var i = 0; i < result.Tools.Count; i++)
             {
                 var tool = result.Tools[i];
@@ -41,13 +41,9 @@ internal static class TicketFlowToolListFilter
                     continue;
                 tools.Add((tool, descriptor));
                 if (descriptor is not null && descriptor.Permissions.Count > 0)
-                {
-                    permissions ??= [];
-                    for (var j = 0; j < descriptor.Permissions.Count; j++)
-                        permissions.Add(descriptor.Permissions[j]);
-                }
+                    (descriptors ??= []).Add(descriptor);
             }
-            var decisions = await DecideAsync(services, request.User, options, permissions, cancellationToken).ConfigureAwait(false);
+            var probe = await DecideAsync(services, request.User, options, descriptors, cancellationToken).ConfigureAwait(false);
             var hideUnpermitted = options.ToolList == TicketFlowToolListMode.HideUnpermitted;
             var listed = new List<Tool>(tools.Count);
             for (var i = 0; i < tools.Count; i++)
@@ -58,14 +54,14 @@ internal static class TicketFlowToolListFilter
                     listed.Add(tool);
                     continue;
                 }
-                if (decisions is null)
+                if (probe is not { } resolved)
                 {
                     if (hideUnpermitted && descriptor.Permissions.Count > 0)
                         continue;
                     listed.Add(tool);
                     continue;
                 }
-                var permitted = TicketFlowPermissionProbe.Satisfies(descriptor, decisions);
+                var permitted = TicketFlowPermissionProbe.Satisfies(descriptor, resolved);
                 if (hideUnpermitted && descriptor.Permissions.Count > 0 && permitted is not true)
                     continue;
                 listed.Add(Mark(tool, permitted));
@@ -74,8 +70,8 @@ internal static class TicketFlowToolListFilter
             return result;
         };
 
-    private static async Task<IReadOnlyDictionary<string, bool?>?> DecideAsync(IServiceProvider services, System.Security.Claims.ClaimsPrincipal? user, TicketFlowMcpOptions options,
-        List<string>? permissions, CancellationToken cancellationToken)
+    private static async Task<TicketFlowPermissionProbeResult?> DecideAsync(IServiceProvider services, System.Security.Claims.ClaimsPrincipal? user, TicketFlowMcpOptions options,
+        List<TicketFlowToolDescriptor>? descriptors, CancellationToken cancellationToken)
     {
         if (options.DefaultWorkspace is null || services.GetService<ITicketFlowMcpPrincipalResolver>() is not { } resolver)
             return null;
@@ -87,9 +83,9 @@ internal static class TicketFlowToolListFilter
             return null;
         if (!await AccessPrincipalGuard.IsServiceAccountActiveForScopeAsync(principal, principal.Scope, services.GetService<IServiceAccountStore>(), cancellationToken).ConfigureAwait(false))
             return null;
-        if (permissions is null || permissions.Count == 0)
-            return new Dictionary<string, bool?>(StringComparer.Ordinal);
-        return await TicketFlowPermissionProbe.ProbeAsync(services, principal, permissions, options.ProbeSensitivePermissions, cancellationToken).ConfigureAwait(false);
+        if (descriptors is null || descriptors.Count == 0)
+            return TicketFlowPermissionProbeResult.Empty;
+        return await TicketFlowPermissionProbe.ProbeForToolsAsync(services, principal, descriptors, options.ProbeSensitivePermissions, includeOptional: false, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>A cached immutable clone of <paramref name="tool"/> that differs only in <c>_meta["ticketflow/permitted"]</c>.</summary>

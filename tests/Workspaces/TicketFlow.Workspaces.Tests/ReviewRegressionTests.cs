@@ -190,21 +190,25 @@ public sealed class ReviewRegressionTests
 
         var restricted = new TeamId("restricted");
         var conditioned = new TeamId("conditioned");
+        var conditionedDelete = new TeamId("conditioned-delete");
         Value(await fixture.Teams.CreateAsync(admin, new Team(restricted, "Restricted", null, [new UserId("bob")])));
         Value(await fixture.Teams.CreateAsync(admin, new Team(conditioned, "Conditioned", null, [new UserId("carl")])));
+        Value(await fixture.Teams.CreateAsync(admin, new Team(conditionedDelete, "Conditioned Delete", null, [new UserId("carl")])));
         await fixture.GrantAsync(restricted, BuiltInRoles.Owner, effect: GrantEffect.Deny);
-        await fixture.GrantAsync(new UserId("carl"), BuiltInRoles.Owner, effect: GrantEffect.Deny, condition: new TeamInPrincipalTeamsCondition());
+        var carlDeny = await fixture.GrantAsync(new UserId("carl"), BuiltInRoles.Owner, effect: GrantEffect.Deny, condition: new TeamInPrincipalTeamsCondition());
 
         // Admin holds team:manage and access:manage, but not workspace:manage (covered by Owner deny).
         Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.RemoveMemberAsync(admin, restricted, new UserId("bob"), 1)));
         Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.UpdateAsync(admin, new Team(restricted, "Restricted", null, []), 1)));
         Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.DeleteAsync(admin, restricted, 1)));
         Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.RemoveMemberAsync(admin, conditioned, new UserId("carl"), 1)));
+        Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.DeleteAsync(admin, conditioned, 1)));
 
         // Workspace-only Owner does not hold access:manage-tenant (RequiresTenantAllowOnly) and cannot lift Deny(Owner).
         Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.RemoveMemberAsync(owner, restricted, new UserId("bob"), 1)));
         Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.DeleteAsync(owner, restricted, 1)));
         Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.RemoveMemberAsync(owner, conditioned, new UserId("carl"), 1)));
+        Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.DeleteAsync(owner, conditioned, 1)));
 
         // Tenant Owner holds all denied permissions (including access:manage-tenant) and succeeds.
         var tenantOwner = fixture.User("tenant-owner");
@@ -212,6 +216,9 @@ public sealed class ReviewRegressionTests
         Assert.AreEqual(2L, Value(await fixture.Teams.RemoveMemberAsync(tenantOwner, restricted, new UserId("bob"), 1)).Revision);
         Assert.AreEqual("ok", Describe(await fixture.Teams.DeleteAsync(tenantOwner, restricted, 2)));
         Assert.AreEqual(2L, Value(await fixture.Teams.RemoveMemberAsync(tenantOwner, conditioned, new UserId("carl"), 1)).Revision);
+        Assert.AreEqual("ok", Describe(await fixture.Teams.DeleteAsync(tenantOwner, conditionedDelete, 1)));
+        // Deleting the team removes membership without revoking the member's own user-scoped conditional deny grant.
+        Assert.IsNotNull(await fixture.Grants.GetAsync(fixture.Partition, carlDeny.Id));
     }
 
     [TestMethod]
@@ -243,16 +250,25 @@ public sealed class ReviewRegressionTests
         await fixture.GrantAsync(admin.UserId, BuiltInRoles.Agent, effect: GrantEffect.Deny,
             condition: new AndCondition(new TeamInPrincipalTeamsCondition(), offWindow));
 
-        // Admin cannot remove themselves from any team to lift conditional live Deny grants (assignee, principal-teams, or off-window time-window).
+        var supervisor = fixture.User("supervisor");
+        await fixture.GrantAsync(supervisor.UserId, BuiltInRoles.Supervisor);
+
+        // Admin cannot remove themselves or delete any team to lift conditional live Deny grants (assignee, principal-teams, or off-window time-window).
+        // Supervisor holds team:manage but lacks access:manage, so DeleteAsync on teamUserDeny is also refused.
         foreach (var teamId in new[] { teamAssignee, teamPrincipal, teamWindow, teamUserDeny })
         {
             Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.RemoveMemberAsync(admin, teamId, admin.UserId, 1)), teamId.Value);
             Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.UpdateAsync(admin, new Team(teamId, teamId.Value, null, []), 1)), teamId.Value);
-        }
-        foreach (var teamId in new[] { teamAssignee, teamPrincipal, teamWindow })
             Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.DeleteAsync(admin, teamId, 1)), teamId.Value);
+        }
+        Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.DeleteAsync(supervisor, teamUserDeny, 1)));
 
-        // Unrestricted owner can remove admin from all of these teams.
+        // Unrestricted owner can remove admin from all of these teams and can delete a team whose member holds a team-conditioned deny.
+        var ownerDeleteTeam = new TeamId("cond-user-deny-delete");
+        Value(await fixture.Teams.CreateAsync(owner, new Team(ownerDeleteTeam, "Delete Target", null, [admin.UserId])));
+        Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.DeleteAsync(admin, ownerDeleteTeam, 1)));
+        Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.DeleteAsync(supervisor, ownerDeleteTeam, 1)));
+        Assert.AreEqual("ok", Describe(await fixture.Teams.DeleteAsync(owner, ownerDeleteTeam, 1)));
         foreach (var teamId in new[] { teamAssignee, teamPrincipal, teamWindow, teamUserDeny })
             Assert.AreEqual(2L, Value(await fixture.Teams.RemoveMemberAsync(owner, teamId, admin.UserId, 1)).Revision, teamId.Value);
     }

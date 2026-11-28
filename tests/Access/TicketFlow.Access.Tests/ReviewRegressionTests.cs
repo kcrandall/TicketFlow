@@ -141,6 +141,142 @@ public sealed class EngineRegressionTests
         Assert.AreEqual((1, 0), (roles.Lists, roles.Gets));
     }
 
+    [TestMethod]
+    public async Task PlannerMatchesEvaluatorForTenantAdminDeniesAcrossWorkspacesAndSubScopes()
+    {
+        using var fixture = AccessFixture.Create();
+        var otherWorkspace = new WorkspaceId("ws-other");
+        var otherScope = TestScopes.Create(workspaceId: otherWorkspace.Value);
+
+        // 1. Cross-workspace Deny(Owner) blocks AccessManageTenant in PlanAsync and HeldAnywhereAsync,
+        //    without blocking non-tenant-only permissions (ConversationRead / AccessManage) in the current workspace.
+        var crossWsDenied = fixture.User("cross-ws-denied");
+        await fixture.GrantAsync(crossWsDenied.UserId, BuiltInRoles.Owner, TenantGrantScope.Instance);
+        await fixture.GrantAsync(crossWsDenied.UserId, BuiltInRoles.Owner, new WorkspaceGrantScope(otherWorkspace), GrantEffect.Deny);
+
+        Assert.AreEqual("denied:ExplicitDeny", await fixture.DescribeAsync(crossWsDenied, AccessPermissions.AccessManageTenant));
+        Assert.AreSame(DenyAllFilter.Instance, await fixture.Planner.PlanAsync(new AccessQuery(crossWsDenied, AccessPermissions.AccessManageTenant, fixture.Scope)));
+        var heldCrossWs = await fixture.Planner.HeldAnywhereAsync(
+            crossWsDenied,
+            fixture.Scope,
+            [AccessPermissions.AccessManageTenant, AccessPermissions.AccessManage, AccessPermissions.ConversationRead]);
+        Assert.IsFalse(heldCrossWs.Contains(AccessPermissions.AccessManageTenant));
+        Assert.IsTrue(heldCrossWs.Contains(AccessPermissions.AccessManage));
+        Assert.IsTrue(heldCrossWs.Contains(AccessPermissions.ConversationRead));
+
+        // 2. Cross-workspace custom-role Deny(AccessManageTenant) also blocks AccessManageTenant.
+        var foreignCustomDenied = fixture.User("foreign-custom-denied");
+        await fixture.GrantAsync(foreignCustomDenied.UserId, BuiltInRoles.Owner, TenantGrantScope.Instance);
+        var foreignTenantDenyRole = new AccessRole(new RoleId("deny-tenant-only"), "Deny Tenant Only", [AccessPermissions.AccessManageTenant]);
+        Assert.IsInstanceOfType<StoreApplied<StoredAccessRole>>((await fixture.Roles.CreateAsync(otherScope, foreignTenantDenyRole)).Value);
+        await fixture.GrantAsync(foreignCustomDenied.UserId, foreignTenantDenyRole, new WorkspaceGrantScope(otherWorkspace), GrantEffect.Deny);
+
+        Assert.AreEqual("denied:ExplicitDeny", await fixture.DescribeAsync(foreignCustomDenied, AccessPermissions.AccessManageTenant));
+        Assert.AreSame(DenyAllFilter.Instance, await fixture.Planner.PlanAsync(new AccessQuery(foreignCustomDenied, AccessPermissions.AccessManageTenant, fixture.Scope)));
+        Assert.IsFalse((await fixture.Planner.HeldAnywhereAsync(foreignCustomDenied, fixture.Scope, [AccessPermissions.AccessManageTenant])).Contains(AccessPermissions.AccessManageTenant));
+
+        // 3. Same-workspace TeamGrantScope and InboxGrantScope Deny(AccessManageTenant) deny tenant-wide (DenyAllFilter), matching ScopeMatchesDeny.
+        var teamDenied = fixture.User("team-denied");
+        await fixture.GrantAsync(teamDenied.UserId, BuiltInRoles.Owner, TenantGrantScope.Instance);
+        await fixture.GrantAsync(teamDenied.UserId, BuiltInRoles.Owner, new TeamGrantScope(fixture.Scope.WorkspaceId, new TeamId("restricted")), GrantEffect.Deny);
+        var teamFilter = await fixture.Planner.PlanAsync(new AccessQuery(teamDenied, AccessPermissions.AccessManageTenant, fixture.Scope));
+        Assert.AreSame(DenyAllFilter.Instance, teamFilter);
+        Assert.IsFalse((await fixture.Planner.HeldAnywhereAsync(teamDenied, fixture.Scope, [AccessPermissions.AccessManageTenant])).Contains(AccessPermissions.AccessManageTenant));
+        Assert.AreEqual("denied:ExplicitDeny", await fixture.DescribeAsync(teamDenied, AccessPermissions.AccessManageTenant, fixture.Resource(team: "other")));
+
+        var inboxDenied = fixture.User("inbox-denied");
+        await fixture.GrantAsync(inboxDenied.UserId, BuiltInRoles.Owner, TenantGrantScope.Instance);
+        await fixture.GrantAsync(inboxDenied.UserId, BuiltInRoles.Owner, new InboxGrantScope(fixture.Scope.WorkspaceId, new InboxId("vip")), GrantEffect.Deny);
+        var inboxFilter = await fixture.Planner.PlanAsync(new AccessQuery(inboxDenied, AccessPermissions.AccessManageTenant, fixture.Scope));
+        Assert.AreSame(DenyAllFilter.Instance, inboxFilter);
+        Assert.IsFalse((await fixture.Planner.HeldAnywhereAsync(inboxDenied, fixture.Scope, [AccessPermissions.AccessManageTenant])).Contains(AccessPermissions.AccessManageTenant));
+        Assert.AreEqual("denied:ExplicitDeny", await fixture.DescribeAsync(inboxDenied, AccessPermissions.AccessManageTenant, fixture.Resource(inbox: "other")));
+
+        // 4. Workspace-only Owner Allow cannot satisfy AccessManageTenant.
+        var wsOwner = fixture.User("ws-owner");
+        await fixture.GrantAsync(wsOwner.UserId, BuiltInRoles.Owner);
+        Assert.AreSame(DenyAllFilter.Instance, await fixture.Planner.PlanAsync(new AccessQuery(wsOwner, AccessPermissions.AccessManageTenant, fixture.Scope)));
+        Assert.IsFalse((await fixture.Planner.HeldAnywhereAsync(wsOwner, fixture.Scope, [AccessPermissions.AccessManageTenant])).Contains(AccessPermissions.AccessManageTenant));
+    }
+
+    [TestMethod]
+    public async Task PlannerUsesConservativeResourceConditionsForAdministrativePermissions()
+    {
+        var staffIdentityManage = new Permission("staff-identity:manage");
+        using var fixture = AccessFixture.Create(services => services.AddAccessPermissions(new PermissionDefinition(staffIdentityManage, isSensitive: true, description: "Manage staff identities")));
+        var adminPermissions = new[]
+        {
+            AccessPermissions.AccessManage,
+            AccessPermissions.AccessManageTenant,
+            AccessPermissions.AccessBreakGlass,
+            staffIdentityManage,
+        };
+
+        // 1. Deny conditioned on TeamInPrincipalTeamsCondition (with 0 teams) or AssigneeIsSelfCondition or Or(both) fails closed for every admin permission.
+        var teamCondDenied = fixture.User("zero-teams-deny");
+        await fixture.GrantAsync(teamCondDenied.UserId, BuiltInRoles.Owner, TenantGrantScope.Instance);
+        await fixture.GrantAsync(teamCondDenied.UserId, BuiltInRoles.Owner, effect: GrantEffect.Deny, condition: new TeamInPrincipalTeamsCondition());
+
+        var assigneeCondDenied = fixture.User("assignee-deny");
+        await fixture.GrantAsync(assigneeCondDenied.UserId, BuiltInRoles.Owner, TenantGrantScope.Instance);
+        await fixture.GrantAsync(assigneeCondDenied.UserId, BuiltInRoles.Owner, effect: GrantEffect.Deny, condition: new AssigneeIsSelfCondition());
+
+        var orCondDenied = fixture.User("or-cond-deny");
+        await fixture.GrantAsync(orCondDenied.UserId, BuiltInRoles.Owner, TenantGrantScope.Instance);
+        await fixture.GrantAsync(orCondDenied.UserId, BuiltInRoles.Owner, effect: GrantEffect.Deny,
+            condition: new OrCondition(new AssigneeIsSelfCondition(), new TeamInPrincipalTeamsCondition()));
+
+        var resources = new[]
+        {
+            fixture.Resource(),
+            fixture.Resource(team: "t1"),
+            fixture.Resource(assignee: "other"),
+        };
+
+        foreach (var principal in new[] { teamCondDenied, assigneeCondDenied, orCondDenied })
+        {
+            var held = await fixture.Planner.HeldAnywhereAsync(principal, fixture.Scope, adminPermissions.Append(AccessPermissions.ConversationRead));
+            foreach (var permission in adminPermissions)
+            {
+                var filter = await fixture.Planner.PlanAsync(new AccessQuery(principal, permission, fixture.Scope));
+                Assert.IsFalse(held.Contains(permission), $"{principal.UserId} should not hold {permission}");
+                foreach (var resource in resources)
+                {
+                    var decision = await fixture.AuthorizeAsync(principal, permission, resource);
+                    Assert.IsFalse(decision.IsPermitted, $"{principal.UserId} {permission}");
+                    Assert.IsFalse(AccessFilterEvaluator.Matches(filter, resource), $"{principal.UserId} {permission}");
+                }
+            }
+            // Non-admin ConversationRead still evaluates live: zero-teams TeamInPrincipalTeamsCondition deny evaluates to false, so ConversationRead is allowed.
+            if (principal == teamCondDenied)
+            {
+                Assert.IsTrue(held.Contains(AccessPermissions.ConversationRead));
+                Assert.IsTrue(AccessFilterEvaluator.Matches(await fixture.Planner.PlanAsync(new AccessQuery(principal, AccessPermissions.ConversationRead, fixture.Scope)), fixture.Resource(team: "t1")));
+            }
+        }
+
+        // 2. Allow conditioned on Not(TeamInPrincipalTeamsCondition) (with 0 teams) or Not(AssigneeIsSelfCondition) never grants admin permissions.
+        var negatedTeamAllow = fixture.User("neg-team-allow");
+        await fixture.GrantAsync(negatedTeamAllow.UserId, BuiltInRoles.Owner, TenantGrantScope.Instance, condition: new NotCondition(new TeamInPrincipalTeamsCondition()));
+
+        var negatedAssigneeAllow = fixture.User("neg-assignee-allow");
+        await fixture.GrantAsync(negatedAssigneeAllow.UserId, BuiltInRoles.Owner, TenantGrantScope.Instance, condition: new NotCondition(new AssigneeIsSelfCondition()));
+
+        foreach (var principal in new[] { negatedTeamAllow, negatedAssigneeAllow })
+        {
+            var held = await fixture.Planner.HeldAnywhereAsync(principal, fixture.Scope, adminPermissions.Append(AccessPermissions.ConversationRead));
+            foreach (var permission in adminPermissions)
+            {
+                var filter = await fixture.Planner.PlanAsync(new AccessQuery(principal, permission, fixture.Scope));
+                Assert.AreSame(DenyAllFilter.Instance, filter, $"{principal.UserId} {permission}");
+                Assert.IsFalse(held.Contains(permission), $"{principal.UserId} {permission}");
+                Assert.IsFalse((await fixture.AuthorizeAsync(principal, permission, fixture.Resource())).IsPermitted);
+            }
+            // Non-admin ConversationRead evaluates live and is allowed when the negated predicate is true.
+            Assert.IsTrue(held.Contains(AccessPermissions.ConversationRead));
+        }
+    }
+
     private sealed class CountingRoleStore : IAccessRoleStore
     {
         private readonly InMemoryAccessRoleStore inner = new();

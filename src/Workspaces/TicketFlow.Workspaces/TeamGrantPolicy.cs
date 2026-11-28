@@ -99,6 +99,25 @@ internal sealed class TeamGrantPolicy(IAccessAdministrator administrator, IAcces
         return await CheckRevokeAsync(actor, revoked, cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<TicketFailure?> CheckDeleteAsync(PrincipalRef actor, IReadOnlyCollection<UserId> members, IReadOnlyList<StoredAccessGrant> teamGrants, CancellationToken cancellationToken)
+    {
+        var revoked = new List<AccessGrant>(teamGrants.Count);
+        for (var i = 0; i < teamGrants.Count; i++)
+            revoked.Add(teamGrants[i].Grant);
+        if (members.Count > 0)
+        {
+            var memberGrants = await MemberGrantsAsync(actor, members, cancellationToken).ConfigureAwait(false);
+            var now = time.GetUtcNow();
+            for (var i = 0; i < memberGrants.Count; i++)
+            {
+                var grant = memberGrants[i];
+                if (grant.Effect == GrantEffect.Deny && Live(grant, now) && UsesPrincipalTeams(grant.Condition))
+                    revoked.Add(grant);
+            }
+        }
+        return await CheckRevokeAsync(actor, revoked, cancellationToken).ConfigureAwait(false);
+    }
+
     public async Task<TicketFailure?> CheckRevokeAsync(PrincipalRef actor, IReadOnlyCollection<AccessGrant> revoked, CancellationToken cancellationToken)
     {
         foreach (var batch in revoked.Chunk(CheckBatch))

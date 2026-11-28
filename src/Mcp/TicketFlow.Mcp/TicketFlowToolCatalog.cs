@@ -40,6 +40,12 @@ public sealed record TicketFlowToolDescriptor(
 
     /// <summary>Built-in roles that hold every required permission (any one of them when <see cref="AnyOf"/>).</summary>
     public IReadOnlyList<string> GrantedByBuiltInRoles => grantedByBuiltInRoles ??= TicketFlowToolCatalog.RolesGranting(Permissions, AnyOf);
+
+    /// <summary>
+    /// When true with <see cref="AnyOf"/>, an explicit deny on <c>Permissions[0]</c> blocks falling back to later permissions in
+    /// <see cref="Permissions"/>.
+    /// </summary>
+    public bool PrimaryDenyBlocksFallback { get; init; }
 }
 
 /// <summary>
@@ -172,7 +178,10 @@ public static class TicketFlowToolCatalog
                     services,
                     type,
                     method,
-                    tool.OutputSchemaType ?? throw new InvalidOperationException($"Tool method {type.Name}.{method.Name} needs an OutputSchemaType.")));
+                    tool.OutputSchemaType ?? throw new InvalidOperationException($"Tool method {type.Name}.{method.Name} needs an OutputSchemaType."))
+                {
+                    PrimaryDenyBlocksFallback = entry.PrimaryDenyBlocksFallback,
+                });
             }
         }
         return

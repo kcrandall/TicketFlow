@@ -317,7 +317,7 @@ public sealed class AccessTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "access_list_service_accounts", Title = "List service accounts", ReadOnly = true, Idempotent = true, UseStructuredContent = true, OutputSchemaType = typeof(ToolList<ServiceAccountOutput>))]
     [Description("Lists managed service accounts visible in the workspace (workspace-scoped and tenant-scoped).")]
-    [TicketFlowTool(P.AccessManage, P.AccessManageTenant, AnyOf = true, Service = typeof(IServiceAccountService))]
+    [TicketFlowTool(P.AccessManage, P.AccessManageTenant, AnyOf = true, PrimaryDenyBlocksFallback = true, Service = typeof(IServiceAccountService))]
     public Task<CallToolResult> ListServiceAccounts(
         [Description("Include disabled service accounts (default true).")] bool includeDisabled = true,
         [Description(WorkspaceHelp)] string? workspace = null,
@@ -344,7 +344,7 @@ public sealed class AccessTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "access_set_service_account_enabled", Title = "Enable or disable service account", Destructive = true, Idempotent = true, UseStructuredContent = true, OutputSchemaType = typeof(ServiceAccountOutput))]
     [Description("Enables or disables a managed service account (fenced on optional expectedVersion). Disabling immediately blocks API key authentication and access decisions; audited.")]
-    [TicketFlowTool(P.AccessManage, P.AccessManageTenant, AnyOf = true, Service = typeof(IServiceAccountService))]
+    [TicketFlowTool(P.AccessManage, P.AccessManageTenant, AnyOf = true, PrimaryDenyBlocksFallback = true, Service = typeof(IServiceAccountService))]
     public Task<CallToolResult> SetServiceAccountEnabled(
         [Description("Service account API client id.")] string clientId,
         [Description("True to enable, false to disable.")] bool isEnabled,
@@ -357,7 +357,7 @@ public sealed class AccessTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "access_delete_service_account", Title = "Delete service account", Destructive = true, Idempotent = false, UseStructuredContent = true, OutputSchemaType = typeof(ServiceAccountDeletedOutput))]
     [Description("Deletes a managed service account and revokes all of its API keys and grants (fenced on optional expectedVersion); audited.")]
-    [TicketFlowTool(P.AccessManage, P.AccessManageTenant, AnyOf = true, Service = typeof(IServiceAccountService))]
+    [TicketFlowTool(P.AccessManage, P.AccessManageTenant, AnyOf = true, PrimaryDenyBlocksFallback = true, Service = typeof(IServiceAccountService))]
     public Task<CallToolResult> DeleteServiceAccount(
         [Description("Service account API client id.")] string clientId,
         [Description("Optional expected version for optimistic concurrency.")] long? expectedVersion = null,
@@ -368,7 +368,7 @@ public sealed class AccessTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "access_list_api_keys", Title = "List service account API keys", ReadOnly = true, Idempotent = true, UseStructuredContent = true, OutputSchemaType = typeof(ToolList<ApiKeyOutput>))]
     [Description("Lists API key metadata (prefixes, expiry, usage and revocation status; never plaintext keys or hashes) for a service account.")]
-    [TicketFlowTool(P.AccessManage, P.AccessManageTenant, AnyOf = true, Service = typeof(IServiceAccountService))]
+    [TicketFlowTool(P.AccessManage, P.AccessManageTenant, AnyOf = true, PrimaryDenyBlocksFallback = true, Service = typeof(IServiceAccountService))]
     public Task<CallToolResult> ListApiKeys(
         [Description("Service account API client id.")] string clientId,
         [Description("Include revoked and expired keys (default false).")] bool includeInactive = false,
@@ -379,7 +379,7 @@ public sealed class AccessTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "access_issue_api_key", Title = "Issue service account API key", Destructive = true, Idempotent = false, UseStructuredContent = true, OutputSchemaType = typeof(IssuedApiKeyOutput))]
     [Description("Issues a new tf_sa_* API key for a service account. The plaintext key is returned once in the response and never stored or logged; copy it immediately. Audited.")]
-    [TicketFlowTool(P.AccessManage, P.AccessManageTenant, AnyOf = true, Service = typeof(IServiceAccountService))]
+    [TicketFlowTool(P.AccessManage, P.AccessManageTenant, AnyOf = true, PrimaryDenyBlocksFallback = true, Service = typeof(IServiceAccountService))]
     public Task<CallToolResult> IssueApiKey(
         [Description("Service account API client id.")] string clientId,
         [Description("Descriptive key name.")] string name,
@@ -391,7 +391,7 @@ public sealed class AccessTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "access_revoke_api_key", Title = "Revoke service account API key", Destructive = true, Idempotent = false, UseStructuredContent = true, OutputSchemaType = typeof(ApiKeyOutput))]
     [Description("Revokes a service account API key immediately (fenced on optional expectedVersion); audited.")]
-    [TicketFlowTool(P.AccessManage, P.AccessManageTenant, AnyOf = true, Service = typeof(IServiceAccountService))]
+    [TicketFlowTool(P.AccessManage, P.AccessManageTenant, AnyOf = true, PrimaryDenyBlocksFallback = true, Service = typeof(IServiceAccountService))]
     public Task<CallToolResult> RevokeApiKey(
         [Description("API key id.")] string keyId,
         [Description("Optional revocation reason.")] string? reason = null,
@@ -405,7 +405,7 @@ public sealed class AccessTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "access_list_federation_mappings", Title = "List role federation mappings", ReadOnly = true, Idempotent = true, UseStructuredContent = true, OutputSchemaType = typeof(ToolList<RoleFederationMappingOutput>))]
     [Description("Lists dynamic external-role-to-TicketFlow-role federation mappings visible in the workspace.")]
-    [TicketFlowTool(P.AccessManage, P.AccessManageTenant, AnyOf = true, Service = typeof(IRoleFederationService))]
+    [TicketFlowTool(P.AccessManage, P.AccessManageTenant, AnyOf = true, PrimaryDenyBlocksFallback = true, Service = typeof(IRoleFederationService))]
     public Task<CallToolResult> ListFederationMappings(
         [Description("Include disabled mappings (default true).")] bool includeDisabled = true,
         [Description(WorkspaceHelp)] string? workspace = null,
@@ -439,7 +439,7 @@ public sealed class AccessTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "access_delete_federation_mapping", Title = "Delete role federation mapping", Destructive = true, Idempotent = false, UseStructuredContent = true, OutputSchemaType = typeof(RoleFederationMappingDeletedOutput))]
     [Description("Deletes a dynamic role federation mapping (fenced on optional expectedVersion); enforces anti-escalation rules and is audited.")]
-    [TicketFlowTool(P.AccessManage, P.AccessManageTenant, AnyOf = true, Service = typeof(IRoleFederationService))]
+    [TicketFlowTool(P.AccessManage, P.AccessManageTenant, AnyOf = true, PrimaryDenyBlocksFallback = true, Service = typeof(IRoleFederationService))]
     public Task<CallToolResult> DeleteFederationMapping(
         [Description("Role federation mapping id.")] string mappingId,
         [Description("Optional expected version for optimistic concurrency.")] long? expectedVersion = null,

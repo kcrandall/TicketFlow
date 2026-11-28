@@ -58,7 +58,7 @@ internal sealed class McpTestHost : IAsyncDisposable
     public ConversationId Conversation { get; private set; }
 
     public static async Task<McpTestHost> CreateAsync(Action<TicketFlowMcpOptions>? configure = null, bool features = true, bool assist = true,
-        Action<AccessControlOptions>? configureAccess = null)
+        Action<AccessControlOptions>? configureAccess = null, Action<IServiceCollection>? configureServices = null)
     {
         var scope = TestScopes.Create();
         var services = new ServiceCollection();
@@ -78,6 +78,7 @@ internal sealed class McpTestHost : IAsyncDisposable
                 .AddChannels(options => options.WorkerPrincipal = target => new ApiClientPrincipal(target, new ApiClientId("channels"))).AddInMemoryChannelStores();
         if (features && assist)
             ticketFlow.AddAssist().AddInMemoryAssistStores();
+        configureServices?.Invoke(services);
         services.AddMcpServer().WithTicketFlowTools(options =>
         {
             options.Toolsets = TicketFlowToolsets.All;

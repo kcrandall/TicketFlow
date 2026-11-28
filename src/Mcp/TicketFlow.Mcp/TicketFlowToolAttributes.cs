@@ -24,6 +24,13 @@ public sealed class TicketFlowToolAttribute(params string[] permissions) : Attri
     /// <summary>When true, holding any one of <see cref="Permissions"/> suffices.</summary>
     public bool AnyOf { get; init; }
 
+    /// <summary>
+    /// When true with <see cref="AnyOf"/>, an explicit deny on <c>Permissions[0]</c> blocks falling back to later permissions in
+    /// <see cref="Permissions"/> (matching services whose base authorization refuses explicit <c>access:manage</c> denies before
+    /// checking <c>access:manage-tenant</c>).
+    /// </summary>
+    public bool PrimaryDenyBlocksFallback { get; init; }
+
     /// <summary>Permissions that change what the result contains (for example <c>note:read</c> for timelines) without being required.</summary>
     public string[] Optional { get; init; } = [];
 

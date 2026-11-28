@@ -54,7 +54,7 @@ public sealed class AccessQueryPlanner : IAccessQueryPlanner
             return DenyAllFilter.Instance;
         }
 
-        var context = await engine.LoadAsync(query.Principal, query.Scope, cancellationToken).ConfigureAwait(false);
+        var context = await engine.LoadAsync(query.Principal, query.Scope, cancellationToken, forAdministration: AccessEngine.RequiresTenantAllowOnly(permission)).ConfigureAwait(false);
         return await PlanAsync(query, context, serviceAccount, sensitive, cancellationToken).ConfigureAwait(false);
     }
 
@@ -62,6 +62,13 @@ public sealed class AccessQueryPlanner : IAccessQueryPlanner
     public async Task<IReadOnlySet<Permission>> HeldAnywhereAsync(PrincipalRef principal, TicketScope scope, IEnumerable<Permission> permissions, CancellationToken cancellationToken = default)
     {
         var loaded = AccessDecisionContexts.Validate(principal, scope, permissions);
+        var anyTenantAllowsOnly = false;
+        foreach (var permission in loaded)
+            if (AccessEngine.RequiresTenantAllowOnly(permission))
+            {
+                anyTenantAllowsOnly = true;
+                break;
+            }
         var held = new HashSet<Permission>();
         AccessContext? context = null;
         var serviceAccountChecked = false;
@@ -89,8 +96,8 @@ public sealed class AccessQueryPlanner : IAccessQueryPlanner
                     await RecordAsync(query, DenyAllFilter.Instance, false, saReason, engine.Now, cancellationToken).ConfigureAwait(false);
                 continue;
             }
-            context ??= await engine.LoadAsync(principal, scope, cancellationToken).ConfigureAwait(false);
-            if (await PlanAsync(query, context, serviceAccount, sensitive, cancellationToken).ConfigureAwait(false) is not DenyAllFilter)
+            context ??= await engine.LoadAsync(principal, scope, cancellationToken, forAdministration: anyTenantAllowsOnly).ConfigureAwait(false);
+            if (CanMatchAnyResource(await PlanAsync(query, context, serviceAccount, sensitive, cancellationToken).ConfigureAwait(false)))
                 held.Add(permission);
         }
         return held;
@@ -99,8 +106,10 @@ public sealed class AccessQueryPlanner : IAccessQueryPlanner
     private async Task<AccessFilter> PlanAsync(AccessQuery query, AccessContext context, StoredServiceAccount? serviceAccount, bool sensitive, CancellationToken cancellationToken)
     {
         var permission = query.Permission;
-        var includeBreakGlass = !AccessEngine.IsAdministrativePermission(permission);
+        var isAdmin = AccessEngine.IsAdministrativePermission(permission);
+        var includeBreakGlass = !isAdmin;
         var tenantAllowsOnly = AccessEngine.RequiresTenantAllowOnly(permission);
+        var conditionMode = isAdmin ? ConditionEvaluationMode.ConservativeResources : ConditionEvaluationMode.Live;
         if (tenantAllowsOnly && serviceAccount is not null && !AccessEngine.ScopeContains(serviceAccount.Account.Scope, TenantGrantScope.Instance))
         {
             if (sensitive)
@@ -119,18 +128,23 @@ public sealed class AccessQueryPlanner : IAccessQueryPlanner
             switch (grant.Effect)
             {
                 case GrantEffect.Deny:
+                    if (!tenantAllowsOnly && grant.Workspace is { } grantWorkspace && grantWorkspace != query.Scope.WorkspaceId)
+                        break;
                     if (candidate.Role is null || candidate.Includes(permission))
-                        denies.Add(AccessFilters.Not(AccessFilters.And(ScopeTerm(grant.Scope), Translate(grant.Condition, context))));
+                    {
+                        var denyScope = tenantAllowsOnly ? AllowAllFilter.Instance : ScopeTerm(grant.Scope);
+                        denies.Add(AccessFilters.Not(AccessFilters.And(denyScope, Translate(grant.Condition, context, conditionMode))));
+                    }
                     break;
                 case GrantEffect.Allow:
                     if (tenantAllowsOnly && grant.Scope is not TenantGrantScope)
                         break;
                     if (!candidate.Includes(permission))
                         break;
-                    var term = AccessFilters.And(ScopeTerm(grant.Scope), Translate(grant.Condition, context));
+                    var term = AccessFilters.And(ScopeTerm(grant.Scope), Translate(grant.Condition, context, conditionMode));
                     // Allow terms sit in a positive position under the root conjunction, so an unknown term can never make a row
                     // true and is dropped like false. Deny terms keep unknown: ¬unknown must stay unknown (fail closed).
-                    if (term is DenyAllFilter or UnknownFilter)
+                    if (!CanMatchAnyResource(term))
                         break;
                     allows.Add(term);
                     usedBreakGlass |= grant.Kind == GrantKind.BreakGlass;
@@ -165,28 +179,79 @@ public sealed class AccessQueryPlanner : IAccessQueryPlanner
         InboxGrantScope inbox => new InboxInFilter([inbox.Inbox]),
     };
 
-    private static AccessFilter Translate(AccessCondition? condition, AccessContext context) => condition switch
+    private static AccessFilter Translate(AccessCondition? condition, AccessContext context, ConditionEvaluationMode conditionMode) => condition switch
     {
         null => AllowAllFilter.Instance,
-        AndCondition and => AccessFilters.And(TranslateAll(and.Operands, context)),
-        OrCondition or => AccessFilters.Or(TranslateAll(or.Operands, context)),
-        NotCondition not => AccessFilters.Not(Translate(not.Operand, context)),
-        AssigneeIsSelfCondition => context.User is { } user ? new AssigneeIsFilter(user.UserId) : UnknownFilter.Instance,
-        TeamInPrincipalTeamsCondition => context.User is { } user
-            ? user.Teams.Count == 0 ? DenyAllFilter.Instance : new TeamInFilter(user.Teams)
-            : UnknownFilter.Instance,
+        AndCondition and => AccessFilters.And(TranslateAll(and.Operands, context, conditionMode)),
+        OrCondition or => AccessFilters.Or(TranslateAll(or.Operands, context, conditionMode)),
+        NotCondition not => AccessFilters.Not(Translate(not.Operand, context, conditionMode)),
+        AssigneeIsSelfCondition => conditionMode != ConditionEvaluationMode.Live
+            ? UnknownFilter.Instance
+            : context.User is { } user ? new AssigneeIsFilter(user.UserId) : UnknownFilter.Instance,
+        TeamInPrincipalTeamsCondition => conditionMode != ConditionEvaluationMode.Live
+            ? UnknownFilter.Instance
+            : context.User is { } user
+                ? user.Teams.Count == 0 ? DenyAllFilter.Instance : new TeamInFilter(user.Teams)
+                : UnknownFilter.Instance,
         AttributeEqualsCondition equals => new AttributeEqualsFilter(equals.Key, equals.Value),
         AttributeInCondition @in => new AttributeInFilter(@in.Key, @in.Values),
         HasLabelCondition label => new HasLabelFilter(label.Label),
-        TimeWindowCondition window => window.Contains(context.Now) ? AllowAllFilter.Instance : DenyAllFilter.Instance,
+        TimeWindowCondition window => conditionMode == ConditionEvaluationMode.ConservativeAll
+            ? UnknownFilter.Instance
+            : window.Contains(context.Now) ? AllowAllFilter.Instance : DenyAllFilter.Instance,
     };
 
-    private static AccessFilter[] TranslateAll(IReadOnlyList<AccessCondition> operands, AccessContext context)
+    private static AccessFilter[] TranslateAll(IReadOnlyList<AccessCondition> operands, AccessContext context, ConditionEvaluationMode conditionMode)
     {
         var result = new AccessFilter[operands.Count];
         for (var i = 0; i < operands.Count; i++)
-            result[i] = Translate(operands[i], context);
+            result[i] = Translate(operands[i], context, conditionMode);
         return result;
+    }
+
+    private static bool CanMatchAnyResource(AccessFilter filter) => KleeneRange(filter).CanBeTrue;
+
+    /// <summary>Conservative static Kleene bounds: whether <paramref name="filter"/> can ever evaluate to true or false.</summary>
+    private static (bool CanBeTrue, bool CanBeFalse) KleeneRange(AccessFilter filter) => filter switch
+    {
+        AllowAllFilter => (true, false),
+        DenyAllFilter => (false, true),
+        UnknownFilter => (false, false),
+        NotFilter not => NegateRange(KleeneRange(not.Operand)),
+        AndFilter and => AndRange(and.Operands),
+        OrFilter or => OrRange(or.Operands),
+        TeamInFilter team => (team.Teams.Count > 0, true),
+        InboxInFilter inbox => (inbox.Inboxes.Count > 0, true),
+        _ => (true, true),
+    };
+
+    private static (bool CanBeTrue, bool CanBeFalse) NegateRange((bool CanBeTrue, bool CanBeFalse) range) =>
+        (range.CanBeFalse, range.CanBeTrue);
+
+    private static (bool CanBeTrue, bool CanBeFalse) AndRange(IReadOnlyList<AccessFilter> operands)
+    {
+        var canBeTrue = true;
+        var canBeFalse = false;
+        for (var i = 0; i < operands.Count; i++)
+        {
+            var range = KleeneRange(operands[i]);
+            canBeTrue &= range.CanBeTrue;
+            canBeFalse |= range.CanBeFalse;
+        }
+        return (canBeTrue, canBeFalse);
+    }
+
+    private static (bool CanBeTrue, bool CanBeFalse) OrRange(IReadOnlyList<AccessFilter> operands)
+    {
+        var canBeTrue = false;
+        var canBeFalse = true;
+        for (var i = 0; i < operands.Count; i++)
+        {
+            var range = KleeneRange(operands[i]);
+            canBeTrue |= range.CanBeTrue;
+            canBeFalse &= range.CanBeFalse;
+        }
+        return (canBeTrue, canBeFalse);
     }
 
     private Task RecordAsync(AccessQuery query, AccessFilter filter, bool usedBreakGlass, AccessDenialReason? reason, DateTimeOffset now, CancellationToken cancellationToken) =>

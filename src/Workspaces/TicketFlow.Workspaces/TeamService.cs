@@ -67,8 +67,9 @@ public sealed class TeamService : ITeamService
 
     /// <summary>
     /// Deletes the team and then revokes every grant whose subject is the team through <see cref="IAccessAdministrator"/>. Because the
-    /// deletion revokes them, the actor needs the authority to revoke all of them (checked before anything is written); grants that
-    /// change concurrently after the deletion are left in place.
+    /// deletion revokes those grants and removes every member from the team (lifting any live member deny grants conditioned on
+    /// <see cref="TeamInPrincipalTeamsCondition"/>), the actor needs the authority to revoke all of them (checked before anything is
+    /// written); grants that change concurrently after the deletion are left in place.
     /// </summary>
     public async Task<TicketResult<StoredTeam>> DeleteAsync(PrincipalRef actor, TeamId id, long expectedRevision, CancellationToken cancellationToken = default)
     {
@@ -82,7 +83,7 @@ public sealed class TeamService : ITeamService
         if (Fence(current?.Revision, expectedRevision) is { } fenced)
             return fenced;
         var teamGrants = await policy.TeamGrantsAsync(actor, id, cancellationToken).ConfigureAwait(false);
-        if (await policy.CheckRevokeAsync(actor, [.. teamGrants.Select(entry => entry.Grant)], cancellationToken).ConfigureAwait(false) is { } forbidden)
+        if (await policy.CheckDeleteAsync(actor, current!.Team.Members, teamGrants, cancellationToken).ConfigureAwait(false) is { } forbidden)
             return forbidden;
         var result = await teams.DeleteAsync(actor.Scope, id, expectedRevision, cancellationToken).ConfigureAwait(false);
         if (result.Value is StoreApplied<StoredTeam>)

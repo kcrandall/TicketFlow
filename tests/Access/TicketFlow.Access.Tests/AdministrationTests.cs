@@ -713,4 +713,53 @@ public sealed class AdministrationTests
         Assert.AreEqual("applied", AccessFixture.Describe(await fixture.Admin.RevokeGrantAsync(tenantOwner, denyTenantPerm.Id, 1)));
         Assert.AreEqual("applied", AccessFixture.Describe(await fixture.Admin.DeleteRoleAsync(tenantOwner, tenantMgrRole.Id, 1)));
     }
+
+    [TestMethod]
+    public async Task UpdateRoleRejectsAddingManagementPermissionsWhileReferencedByLiveBreakGlassGrant()
+    {
+        var staffIdentityManage = new Permission("staff-identity:manage");
+        using var fixture = AccessFixture.Create(services => services.AddAccessPermissions(
+            new PermissionDefinition(staffIdentityManage, isSensitive: true, description: "Manage staff identities")));
+        var tenantOwner = fixture.User("tenant-owner");
+        var responder = fixture.User("responder");
+        await fixture.GrantAsync(tenantOwner.UserId, BuiltInRoles.Owner, TenantGrantScope.Instance);
+        var onCall = await fixture.CustomRoleAsync("on-call", AccessPermissions.AccessBreakGlass);
+        await fixture.GrantAsync(responder.UserId, onCall);
+
+        var customRole = new AccessRole(new RoleId("bg-responder"), "Break-glass Responder", [AccessPermissions.ConversationRead]);
+        Assert.AreEqual("applied", AccessFixture.Describe(await fixture.Admin.CreateRoleAsync(tenantOwner, customRole)));
+
+        var breakGlassId = new GrantId("bg-live");
+        Assert.AreEqual("applied", AccessFixture.Describe(await fixture.Admin.ActivateBreakGlassAsync(new BreakGlassRequest(
+            responder,
+            breakGlassId,
+            customRole.Id,
+            new InboxGrantScope(fixture.Scope.WorkspaceId, new InboxId("vip")),
+            TimeSpan.FromMinutes(30),
+            "Incident 99 responder escalation"))));
+
+        // Adding any management permission while referenced by an active break-glass grant returns Conflict (role-in-use).
+        foreach (var forbidden in new[]
+        {
+            AccessPermissions.AccessManage,
+            AccessPermissions.AccessManageTenant,
+            AccessPermissions.AccessBreakGlass,
+            staffIdentityManage,
+        })
+        {
+            var escalated = new AccessRole(customRole.Id, customRole.Name, [AccessPermissions.ConversationRead, forbidden]);
+            var failure = (TicketFailure)(await fixture.Admin.UpdateRoleAsync(tenantOwner, escalated, 1)).Value!;
+            Assert.AreEqual(TicketFailureKind.Conflict, failure.Kind, forbidden.Value);
+            Assert.AreEqual("role-in-use", failure.Code, forbidden.Value);
+        }
+
+        // Adding non-management permissions is still allowed while break-glass is active.
+        var expanded = new AccessRole(customRole.Id, customRole.Name, [AccessPermissions.ConversationRead, AccessPermissions.ConversationReply]);
+        Assert.AreEqual("applied", AccessFixture.Describe(await fixture.Admin.UpdateRoleAsync(tenantOwner, expanded, 1)));
+
+        // Once the break-glass grant expires, adding management permissions is allowed again.
+        fixture.Clock.Advance(TimeSpan.FromMinutes(30));
+        var nowAllowed = new AccessRole(customRole.Id, customRole.Name, [AccessPermissions.ConversationRead, AccessPermissions.ConversationReply, AccessPermissions.AccessManage]);
+        Assert.AreEqual("applied", AccessFixture.Describe(await fixture.Admin.UpdateRoleAsync(tenantOwner, nowAllowed, 2)));
+    }
 }

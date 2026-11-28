@@ -111,6 +111,13 @@ public interface IAccessGrantStore
     /// (across workspace, team and inbox scopes) references <paramref name="role"/>.
     /// </summary>
     Task<bool> HasLiveDenyForRoleAsync(AccessPartition partition, WorkspaceId workspace, RoleId role, DateTimeOffset now, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Returns <see langword="true"/> when at least one live <see cref="GrantKind.BreakGlass"/> grant
+    /// (<c>ValidUntil is null || ValidUntil &gt; now</c>) in <paramref name="partition"/> and <paramref name="workspace"/>
+    /// (across workspace, team and inbox scopes) references <paramref name="role"/>.
+    /// </summary>
+    Task<bool> HasLiveBreakGlassForRoleAsync(AccessPartition partition, WorkspaceId workspace, RoleId role, DateTimeOffset now, CancellationToken cancellationToken = default);
 }
 
 /// <summary>

@@ -165,6 +165,39 @@ public sealed class ReviewRegressionTests
         Assert.AreEqual("TicketFlow.Channels.Abstractions", typeof(IChannelAddressOwnershipValidator).Assembly.GetName().Name);
     }
 
+    [TestMethod]
+    public async Task OutboundDispatchRefusesBlockedAndDeletedContactsEvenWithConversationState()
+    {
+        var email = EmailChannel();
+        await using var host = await HostAsync(email);
+
+        // Inbound conversation seeds ChannelConversationState with state.Recipient.
+        var blockedInbound = Recorded(await host.Pipeline.ReceiveAsync(host.Worker, host.Email("<blocked@x>", from: "blocked@example.com")));
+        var deletedInbound = Recorded(await host.Pipeline.ReceiveAsync(host.Worker, host.Email("<deleted@x>", from: "deleted@example.com")));
+        Assert.IsNotNull(await host.States.GetAsync(host.Scope, blockedInbound.Conversation));
+        Assert.IsNotNull(await host.States.GetAsync(host.Scope, deletedInbound.Conversation));
+
+        var conversations = host.Services.GetRequiredService<IConversationStore>();
+        var blockedContactId = (await conversations.GetAsync(host.Scope, blockedInbound.Conversation))!.Conversation.Contact;
+        var deletedContactId = (await conversations.GetAsync(host.Scope, deletedInbound.Conversation))!.Conversation.Contact;
+
+        var blockedContact = ChannelHost.Is<TicketValue<ContactView>>((await host.Contacts.GetAsync(host.Owner, blockedContactId)).Value).Value;
+        Assert.IsInstanceOfType<TicketValue<ContactView>>((await host.Contacts.UpdateAsync(host.Owner, blockedContactId, blockedContact.Revision, [new SetContactBlocked(true)])).Value);
+
+        var deletedContact = ChannelHost.Is<TicketValue<ContactView>>((await host.Contacts.GetAsync(host.Owner, deletedContactId)).Value).Value;
+        Assert.IsInstanceOfType<TicketValue<ContactId>>((await host.Contacts.DeleteAsync(host.Owner, deletedContactId, deletedContact.Revision)).Value);
+
+        var blockedReply = OutgoingId(Applied(await ReplyAsync(host, blockedInbound.Conversation, "should not send to blocked")));
+        var deletedReply = OutgoingId(Applied(await ReplyAsync(host, deletedInbound.Conversation, "should not send to deleted")));
+        await host.DispatchAsync();
+
+        Assert.IsEmpty(email.Requests);
+        Assert.AreEqual(ChannelDispatchState.Refused, (await host.Dispatches.GetAsync(host.Scope, blockedInbound.Conversation, blockedReply))!.Dispatch.State);
+        Assert.AreEqual("no-recipient", (await MessageAsync(host, blockedInbound.Conversation, blockedReply)).Delivery.FailureCode);
+        Assert.AreEqual(ChannelDispatchState.Refused, (await host.Dispatches.GetAsync(host.Scope, deletedInbound.Conversation, deletedReply))!.Dispatch.State);
+        Assert.AreEqual("no-recipient", (await MessageAsync(host, deletedInbound.Conversation, deletedReply)).Delivery.FailureCode);
+    }
+
     /// <summary>An <see cref="IConversationService"/> whose delivery updates return a fixed outcome.</summary>
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Performance", "CA1852:Seal internal types", Justification = "DispatchProxy requires a non-sealed proxy base type.")]
     internal class StubConversations : DispatchProxy

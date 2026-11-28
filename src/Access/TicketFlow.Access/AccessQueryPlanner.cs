@@ -164,6 +164,8 @@ public sealed class AccessQueryPlanner : IAccessQueryPlanner
             await RecordAsync(query, DenyAllFilter.Instance, false, AccessDenialReason.FilterLimitExceeded, context.Now, cancellationToken).ConfigureAwait(false);
             return DenyAllFilter.Instance;
         }
+        if (!CanMatchAnyResource(filter))
+            filter = DenyAllFilter.Instance;
         if (filter is DenyAllFilter)
             usedBreakGlass = false;
         if (sensitive || usedBreakGlass)

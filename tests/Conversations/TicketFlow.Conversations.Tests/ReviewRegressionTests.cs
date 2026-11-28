@@ -383,6 +383,9 @@ public sealed class ReviewRegressionTests
 
         public Task<bool> HasLiveDenyForRoleAsync(AccessPartition partition, WorkspaceId workspace, RoleId role, DateTimeOffset now, CancellationToken cancellationToken = default) =>
             inner.HasLiveDenyForRoleAsync(partition, workspace, role, now, cancellationToken);
+
+        public Task<bool> HasLiveBreakGlassForRoleAsync(AccessPartition partition, WorkspaceId workspace, RoleId role, DateTimeOffset now, CancellationToken cancellationToken = default) =>
+            inner.HasLiveBreakGlassForRoleAsync(partition, workspace, role, now, cancellationToken);
     }
 
     private sealed class CountingPolicyStore(IAccessFieldPolicyStore inner) : IAccessFieldPolicyStore

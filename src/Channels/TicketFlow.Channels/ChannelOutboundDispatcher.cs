@@ -286,11 +286,11 @@ public sealed partial class ChannelOutboundDispatcher : IConversationOutboxHandl
 
     private async Task<ChannelRecipient?> RecipientAsync(TicketScope scope, Conversation conversation, ChannelConversationState? state, ITicketChannel channel, CancellationToken cancellationToken)
     {
-        if (state is not null && channel.RecipientKinds.Contains(state.Recipient.Kind))
-            return state.Recipient;
         var contact = await contacts.GetAsync(scope, conversation.Contact, cancellationToken).ConfigureAwait(false);
         if (contact is null || contact.Contact.Blocked)
             return null;
+        if (state is not null && channel.RecipientKinds.Contains(state.Recipient.Kind))
+            return state.Recipient;
         for (var k = 0; k < channel.RecipientKinds.Count; k++)
         {
             var kind = channel.RecipientKinds[k];

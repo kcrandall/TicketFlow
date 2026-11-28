@@ -530,8 +530,12 @@ public sealed partial class LiveChatVisitorService : ILiveChatVisitorService
         ArgumentNullException.ThrowIfNull(content);
         if (await RequireLiveAsync(context, cancellationToken).ConfigureAwait(false) is not { } session)
             return Refused<AttachmentRef>(LiveChatRefusal.Unauthenticated);
-        if (await LoadWidgetAsync(session.Scope, session.Session.ConfigurationId, cancellationToken).ConfigureAwait(false) is not { Widget.Widget.Attachments: { } policy }
-            || attachments is null)
+        if (await LoadWidgetAsync(session.Scope, session.Session.ConfigurationId, cancellationToken).ConfigureAwait(false) is not { } found || !found.Inbox.Inbox.Enabled)
+            return Refused<AttachmentRef>(LiveChatRefusal.Unavailable);
+        var widget = found.Widget.Widget;
+        if (widget.Identity.RequireVerified && session.Session.Identity is null)
+            return Refused<AttachmentRef>(LiveChatRefusal.IdentityRequired);
+        if (widget.Attachments is not { } policy || attachments is null)
             return Refused<AttachmentRef>(LiveChatRefusal.Unavailable, "Attachments are disabled.");
         var type = mediaType?.Split(';', 2)[0].Trim().ToLowerInvariant();
         if (type is null || !LiveChatAttachmentPolicy.IsMediaType(type) || !policy.Allows(type))

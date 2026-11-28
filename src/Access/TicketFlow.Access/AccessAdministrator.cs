@@ -79,6 +79,12 @@ public sealed class AccessAdministrator : IAccessAdministrator
                 refusal = new Refusal(TicketFailureKind.Conflict,
                     [$"Cannot remove permissions from custom role '{role.Id.Value}' while referenced by an active Deny grant."],
                     Code: "role-in-use");
+            if (refusal is null
+                && (role.IncludesAllPermissions || role.Permissions.Overlaps(ManagementPermissions))
+                && await grants.HasLiveBreakGlassForRoleAsync(AccessPartition.From(actor.Scope), actor.Scope.WorkspaceId, role.Id, engine.Now, cancellationToken).ConfigureAwait(false))
+                refusal = new Refusal(TicketFailureKind.Conflict,
+                    [$"Cannot grant access-management or break-glass permissions to custom role '{role.Id.Value}' while referenced by an active break-glass grant."],
+                    Code: "role-in-use");
         }
         if (refusal is not null)
             return await RefuseAsync<StoredAccessRole>(change, refusal, cancellationToken).ConfigureAwait(false);

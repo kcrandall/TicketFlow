@@ -84,7 +84,7 @@ public sealed class FilterParityTests
         await fixture.GrantAsync(client.ClientId, BuiltInRoles.Viewer);
         await fixture.GrantAsync(client.ClientId, BuiltInRoles.Viewer, effect: GrantEffect.Deny, condition: new NotCondition(new AssigneeIsSelfCondition()));
         var unknownDeny = await fixture.Planner.PlanAsync(new AccessQuery(client, AccessPermissions.ConversationRead, fixture.Scope));
-        Assert.AreEqual(new AndFilter(new ScopeFilter(fixture.Scope), UnknownFilter.Instance), unknownDeny);
+        Assert.AreSame(DenyAllFilter.Instance, unknownDeny);
         Assert.IsFalse(AccessFilterEvaluator.Matches(unknownDeny, fixture.Resource()));
         Assert.AreSame(DenyAllFilter.Instance, await fixture.Planner.PlanAsync(new AccessQuery(TestPrincipals.Automation(fixture.Scope), AccessPermissions.ConversationRead, fixture.Scope)));
     }

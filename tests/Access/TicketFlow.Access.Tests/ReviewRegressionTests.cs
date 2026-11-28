@@ -277,6 +277,44 @@ public sealed class EngineRegressionTests
         }
     }
 
+    [TestMethod]
+    public async Task PlannerNormalizesUnsatisfiableUnknownDenyToDenyAllAndAuditsDenied()
+    {
+        using var fixture = AccessFixture.Create();
+        var admin = fixture.User("admin");
+        await fixture.GrantAsync(admin.UserId, BuiltInRoles.Owner, TenantGrantScope.Instance);
+        await fixture.GrantAsync(admin.UserId, BuiltInRoles.Owner, effect: GrantEffect.Deny, condition: new AssigneeIsSelfCondition());
+
+        // Sensitive administrative permission with a fail-closed conditional deny producing UnknownFilter at root:
+        // must normalize to DenyAllFilter and audit Denied (never Allowed).
+        var auditBefore = fixture.Audit.Snapshot().Count;
+        var adminFilter = await fixture.Planner.PlanAsync(new AccessQuery(admin, AccessPermissions.AccessManage, fixture.Scope));
+        Assert.AreSame(DenyAllFilter.Instance, adminFilter);
+        var adminAudit = fixture.Audit.Snapshot().Skip(auditBefore).Single();
+        Assert.AreEqual((AccessAuditKind.FilterPlanned, AccessAuditOutcome.Denied, false, AccessDenialReason.NoMatchingGrant),
+            (adminAudit.Kind, adminAudit.Outcome, adminAudit.UsedBreakGlass, adminAudit.DenialReason));
+
+        // API client with a live break-glass grant plus a conditional deny on AssigneeIsSelfCondition (UnknownFilter for non-user):
+        // must normalize to DenyAllFilter, clear usedBreakGlass, and audit Denied for sensitive permission and skip audit for non-sensitive.
+        var client = fixture.Client("bot");
+        var now = fixture.Clock.GetUtcNow();
+        await fixture.SeedAsync(new AccessGrant(new GrantId("bg-client"), fixture.Partition, client.ClientId, BuiltInRoles.Supervisor.Id, fixture.Workspace,
+            validFrom: now, validUntil: now.AddHours(1), justification: "Incident 77 read", kind: GrantKind.BreakGlass));
+        await fixture.GrantAsync(client.ClientId, BuiltInRoles.Supervisor, effect: GrantEffect.Deny, condition: new AssigneeIsSelfCondition());
+
+        var sensitiveBefore = fixture.Audit.Snapshot().Count;
+        var exportFilter = await fixture.Planner.PlanAsync(new AccessQuery(client, AccessPermissions.ContactExport, fixture.Scope));
+        Assert.AreSame(DenyAllFilter.Instance, exportFilter);
+        var exportAudit = fixture.Audit.Snapshot().Skip(sensitiveBefore).Single();
+        Assert.AreEqual((AccessAuditKind.FilterPlanned, AccessAuditOutcome.Denied, false, AccessDenialReason.NoMatchingGrant),
+            (exportAudit.Kind, exportAudit.Outcome, exportAudit.UsedBreakGlass, exportAudit.DenialReason));
+
+        var nonSensitiveBefore = fixture.Audit.Snapshot().Count;
+        var readFilter = await fixture.Planner.PlanAsync(new AccessQuery(client, AccessPermissions.ConversationRead, fixture.Scope));
+        Assert.AreSame(DenyAllFilter.Instance, readFilter);
+        Assert.IsEmpty(fixture.Audit.Snapshot().Skip(nonSensitiveBefore).ToList());
+    }
+
     private sealed class CountingRoleStore : IAccessRoleStore
     {
         private readonly InMemoryAccessRoleStore inner = new();

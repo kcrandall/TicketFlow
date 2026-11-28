@@ -328,4 +328,104 @@ public sealed class ReviewRegressionTests
         Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.UpdateAsync(wsOwner, new Team(tenantOwners, "Tenant Owners", null, [new UserId("bob")]), 1)));
         Assert.AreEqual(2L, Value(await fixture.Teams.AddMemberAsync(tenantOwner, tenantOwners, new UserId("bob"), 1)).Revision);
     }
+
+    [TestMethod]
+    public async Task NegatedTeamInPrincipalTeamsEnforcesAntiEscalationInBothDirections()
+    {
+        using var fixture = Create();
+        var admin = fixture.User("admin");
+        var lead = fixture.User("lead");
+        await fixture.GrantAsync(admin.UserId, BuiltInRoles.Admin);
+        var teamLead = await fixture.CustomRoleAsync("team-lead", AccessPermissions.TeamManage, AccessPermissions.TeamRead);
+        await fixture.GrantAsync(lead.UserId, teamLead);
+        await fixture.GrantAsync(lead.UserId, BuiltInRoles.Agent, fixture.TeamScope("billing"));
+
+        var vip = new TeamId("vip");
+        var billing = new TeamId("billing");
+        var vipDelete = new TeamId("vip-delete");
+        Value(await fixture.Teams.CreateAsync(admin, new Team(vip, "VIP", null, [new UserId("ada")])));
+        Value(await fixture.Teams.CreateAsync(admin, new Team(billing, "Billing", null, [new UserId("ada")])));
+        Value(await fixture.Teams.CreateAsync(admin, new Team(vipDelete, "VIP Delete", null, [new UserId("ada")])));
+
+        // Ada has Allow(Agent) conditioned on Not(TeamInPrincipalTeamsCondition): removing Ada from a team (or deleting it) confers Agent on that team.
+        await fixture.GrantAsync(new UserId("ada"), BuiltInRoles.Agent,
+            condition: new AndCondition(new NotCondition(new TeamInPrincipalTeamsCondition()), new AttributeEqualsCondition("tier", "gold")));
+
+        // Lead lacks Agent on vip and vip-delete, so removal/update/delete are refused.
+        Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.RemoveMemberAsync(lead, vip, new UserId("ada"), 1)));
+        Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.UpdateAsync(lead, new Team(vip, "VIP", null, []), 1)));
+        Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.DeleteAsync(lead, vipDelete, 1)));
+
+        // Lead holds Agent on billing, so removing Ada from billing succeeds; admin succeeds on vip and vip-delete.
+        Assert.AreEqual(2L, Value(await fixture.Teams.RemoveMemberAsync(lead, billing, new UserId("ada"), 1)).Revision);
+        Assert.AreEqual(2L, Value(await fixture.Teams.RemoveMemberAsync(admin, vip, new UserId("ada"), 1)).Revision);
+        Assert.AreEqual("ok", Describe(await fixture.Teams.DeleteAsync(admin, vipDelete, 1)));
+
+        // Bob has live Deny(Viewer) conditioned on Not(TeamInPrincipalTeamsCondition): adding Bob to a team lifts that Deny and needs revoke authority.
+        await fixture.GrantAsync(new UserId("bob"), BuiltInRoles.Viewer, effect: GrantEffect.Deny,
+            condition: new NotCondition(new TeamInPrincipalTeamsCondition()));
+
+        Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.AddMemberAsync(lead, billing, new UserId("bob"), 2)));
+        Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.UpdateAsync(lead, new Team(billing, "Billing", null, [new UserId("bob")]), 2)));
+        Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.CreateAsync(lead, new Team(new TeamId("fresh-neg-deny"), "Fresh", null, [new UserId("bob")]))));
+        Assert.AreEqual(3L, Value(await fixture.Teams.AddMemberAsync(admin, billing, new UserId("bob"), 2)).Revision);
+        Assert.AreEqual("ok", Describe(await fixture.Teams.CreateAsync(admin, new Team(new TeamId("fresh-neg-deny"), "Fresh", null, [new UserId("bob")]))));
+
+        // Double negation Not(Not(TeamInPrincipalTeamsCondition)) has positive polarity: checked on addition, not removal.
+        await fixture.GrantAsync(new UserId("carl"), BuiltInRoles.Agent,
+            condition: new NotCondition(new NotCondition(new TeamInPrincipalTeamsCondition())));
+        Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.AddMemberAsync(lead, vip, new UserId("carl"), 2)));
+        Assert.AreEqual(3L, Value(await fixture.Teams.AddMemberAsync(admin, vip, new UserId("carl"), 2)).Revision);
+        Assert.AreEqual(4L, Value(await fixture.Teams.RemoveMemberAsync(lead, vip, new UserId("carl"), 3)).Revision);
+    }
+
+    [TestMethod]
+    public async Task InboxAndTeamScopedMemberAllowGrantsIntersectWithTargetTeamOnConferral()
+    {
+        using var fixture = Create();
+        var admin = fixture.User("admin");
+        var inboxDeniedAdmin = fixture.User("inbox-denied-admin");
+        var teamLead = fixture.User("team-lead");
+        await fixture.GrantAsync(admin.UserId, BuiltInRoles.Admin);
+        await fixture.GrantAsync(inboxDeniedAdmin.UserId, BuiltInRoles.Admin);
+        await fixture.GrantAsync(inboxDeniedAdmin.UserId, BuiltInRoles.Agent, fixture.InboxScope("inbox-x"), GrantEffect.Deny);
+        var leadRole = await fixture.CustomRoleAsync("lead-only", AccessPermissions.TeamManage, AccessPermissions.TeamRead);
+        await fixture.GrantAsync(teamLead.UserId, leadRole);
+
+        var team1 = new TeamId("team-1");
+        var team2 = new TeamId("team-2");
+        var deleteTeam = new TeamId("team-delete");
+        Value(await fixture.Teams.CreateAsync(admin, new Team(team1, "Team 1")));
+        Value(await fixture.Teams.CreateAsync(admin, new Team(team2, "Team 2")));
+        Value(await fixture.Teams.CreateAsync(admin, new Team(deleteTeam, "Team Delete", null, [new UserId("neg-inbox")])));
+
+        // Positive inbox-scoped member Allow conditioned on TeamInPrincipalTeamsCondition: inbox-denied actor MUST be refused.
+        await fixture.GrantAsync(new UserId("pos-inbox"), BuiltInRoles.Agent, fixture.InboxScope("inbox-x"),
+            condition: new TeamInPrincipalTeamsCondition());
+        Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.AddMemberAsync(inboxDeniedAdmin, team1, new UserId("pos-inbox"), 1)));
+        Assert.AreEqual(2L, Value(await fixture.Teams.AddMemberAsync(admin, team1, new UserId("pos-inbox"), 1)).Revision);
+
+        // Negative inbox-scoped member Allow conditioned on Not(TeamInPrincipalTeamsCondition): inbox-denied actor MUST be refused on removal and deletion.
+        await fixture.GrantAsync(new UserId("neg-inbox"), BuiltInRoles.Agent, fixture.InboxScope("inbox-x"),
+            condition: new NotCondition(new TeamInPrincipalTeamsCondition()));
+        Assert.AreEqual(3L, Value(await fixture.Teams.AddMemberAsync(admin, team1, new UserId("neg-inbox"), 2)).Revision);
+        Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.RemoveMemberAsync(inboxDeniedAdmin, team1, new UserId("neg-inbox"), 3)));
+        Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.DeleteAsync(inboxDeniedAdmin, deleteTeam, 1)));
+        Assert.AreEqual(4L, Value(await fixture.Teams.RemoveMemberAsync(admin, team1, new UserId("neg-inbox"), 3)).Revision);
+        Assert.AreEqual("ok", Describe(await fixture.Teams.DeleteAsync(admin, deleteTeam, 1)));
+
+        // Disjoint TeamGrantScope(team2) member Allow conditioned on TeamInPrincipalTeamsCondition (positive or negative) does NOT confer on team1.
+        await fixture.GrantAsync(new UserId("other-team-pos"), BuiltInRoles.Agent, fixture.TeamScope("team-2"),
+            condition: new TeamInPrincipalTeamsCondition());
+        await fixture.GrantAsync(new UserId("other-team-neg"), BuiltInRoles.Agent, fixture.TeamScope("team-2"),
+            condition: new NotCondition(new TeamInPrincipalTeamsCondition()));
+        Assert.AreEqual(5L, Value(await fixture.Teams.AddMemberAsync(teamLead, team1, new UserId("other-team-pos"), 4)).Revision);
+        Assert.AreEqual(6L, Value(await fixture.Teams.AddMemberAsync(teamLead, team1, new UserId("other-team-neg"), 5)).Revision);
+        Assert.AreEqual(7L, Value(await fixture.Teams.RemoveMemberAsync(teamLead, team1, new UserId("other-team-neg"), 6)).Revision);
+
+        // Matching TeamGrantScope(team2) DOES still enforce conferral on team2.
+        Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.AddMemberAsync(teamLead, team2, new UserId("other-team-pos"), 1)));
+        Assert.AreEqual(2L, Value(await fixture.Teams.AddMemberAsync(admin, team2, new UserId("other-team-neg"), 1)).Revision);
+        Assert.AreEqual("refused:Forbidden", Describe(await fixture.Teams.RemoveMemberAsync(teamLead, team2, new UserId("other-team-neg"), 2)));
+    }
 }

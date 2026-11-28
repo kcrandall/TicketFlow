@@ -41,4 +41,7 @@ internal sealed class FixedGrantStore(params AccessGrant[] grants) : IAccessGran
 
     public Task<bool> HasLiveDenyForRoleAsync(AccessPartition partition, WorkspaceId workspace, RoleId role, DateTimeOffset now, CancellationToken cancellationToken = default) =>
         Task.FromResult(grants.Any(grant => grant.Partition == partition && grant.Workspace == workspace && grant.Effect == GrantEffect.Deny && grant.Role == role && (grant.ValidUntil is not { } until || until > now)));
+
+    public Task<bool> HasLiveBreakGlassForRoleAsync(AccessPartition partition, WorkspaceId workspace, RoleId role, DateTimeOffset now, CancellationToken cancellationToken = default) =>
+        Task.FromResult(grants.Any(grant => grant.Partition == partition && grant.Workspace == workspace && grant.Kind == GrantKind.BreakGlass && grant.Role == role && (grant.ValidUntil is not { } until || until > now)));
 }

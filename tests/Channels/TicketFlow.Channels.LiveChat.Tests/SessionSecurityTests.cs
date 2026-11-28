@@ -4,6 +4,7 @@ using Microsoft.Extensions.DependencyInjection;
 using TicketFlow.Contacts;
 using TicketFlow.Core;
 using TicketFlow.Realtime;
+using TicketFlow.Workspaces;
 using static TicketFlow.Channels.LiveChat.Tests.LiveChatHost;
 
 namespace TicketFlow.Channels.LiveChat.Tests;
@@ -214,5 +215,33 @@ public sealed class SessionSecurityTests
         Assert.AreEqual(LiveChatRefusal.IdentityRequired, Refusal(await host.Visitors.SendMessageAsync(grant.Context, new VisitorMessageDraft("c1", "Hi"))));
         var context = Value(await host.Visitors.IdentifyAsync(grant.Context, new HmacVisitorIdentification("user-1", VisitorIdentityHmac.Compute(Secret, "user-1"))));
         Assert.IsNotNull(Value(await host.Visitors.SendMessageAsync(context, new VisitorMessageDraft("c1", "Hi"))));
+    }
+
+    [TestMethod]
+    public async Task UploadAttachmentEnforcesRequireVerifiedAndEnabledInbox()
+    {
+        var widget = new LiveChatWidget("cfg-chat", new InboxId("chat-inbox"), [Origin],
+            attachments: new LiveChatAttachmentPolicy(1024, ["image/png"]),
+            identity: new LiveChatIdentityPolicy("shop", requireVerified: true));
+        await using var host = await CreateAsync(widget);
+        var grant = Value(await host.Visitors.StartSessionAsync(host.Partition, WidgetKey, Origin));
+
+        // Unverified visitor cannot upload attachments when RequireVerified is enabled; stream is never consumed.
+        using var unverifiedStream = new MemoryStream([1, 2, 3, 4]);
+        Assert.AreEqual(LiveChatRefusal.IdentityRequired, Refusal(await host.Visitors.UploadAttachmentAsync(grant.Context, "a.png", "image/png", unverifiedStream)));
+        Assert.AreEqual(0L, unverifiedStream.Position);
+
+        // Once verified, uploading succeeds.
+        var verified = Value(await host.Visitors.IdentifyAsync(grant.Context, new HmacVisitorIdentification("user-1", VisitorIdentityHmac.Compute(Secret, "user-1"))));
+        var uploaded = Value(await host.Visitors.UploadAttachmentAsync(verified, "a.png", "image/png", new MemoryStream([1, 2, 3, 4])));
+        Assert.AreEqual(4, uploaded.SizeBytes);
+
+        // Disabling the inbox refuses subsequent uploads without reading the stream.
+        var inboxes = host.Host.Services.GetRequiredService<IInboxStore>();
+        Assert.IsInstanceOfType<StoreApplied<StoredInbox>>((await inboxes.UpdateAsync(host.Scope,
+            new Inbox(new InboxId("chat-inbox"), "Chat", new ChannelBinding(new ChannelKind("livechat"), "cfg-chat"), enabled: false), 1)).Value);
+        using var disabledStream = new MemoryStream([5, 6, 7, 8]);
+        Assert.AreEqual(LiveChatRefusal.Unavailable, Refusal(await host.Visitors.UploadAttachmentAsync(verified, "b.png", "image/png", disabledStream)));
+        Assert.AreEqual(0L, disabledStream.Position);
     }
 }

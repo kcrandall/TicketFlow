@@ -180,6 +180,13 @@ public static class AccessStoreContract
         Assert.IsFalse(await competing.HasLiveDenyForRoleAsync(partition, new WorkspaceId("elsewhere"), BuiltInRoles.Agent.Id, TestClock.DefaultStart));
         Assert.IsFalse(await competing.HasLiveDenyForRoleAsync(AccessPartition.From(TestScopes.Create(tenantId: "other")), scope.WorkspaceId, BuiltInRoles.Agent.Id, TestClock.DefaultStart));
 
+        // HasLiveBreakGlassForRoleAsync detects active break-glass grants and ignores standard grants, other workspaces, other partitions and expired break-glass grants.
+        Assert.IsTrue(await competing.HasLiveBreakGlassForRoleAsync(partition, scope.WorkspaceId, BuiltInRoles.Supervisor.Id, TestClock.DefaultStart));
+        Assert.IsFalse(await competing.HasLiveBreakGlassForRoleAsync(partition, scope.WorkspaceId, BuiltInRoles.Supervisor.Id, TestClock.DefaultStart.AddHours(2)));
+        Assert.IsFalse(await competing.HasLiveBreakGlassForRoleAsync(partition, scope.WorkspaceId, BuiltInRoles.Viewer.Id, TestClock.DefaultStart));
+        Assert.IsFalse(await competing.HasLiveBreakGlassForRoleAsync(partition, new WorkspaceId("elsewhere"), BuiltInRoles.Supervisor.Id, TestClock.DefaultStart));
+        Assert.IsFalse(await competing.HasLiveBreakGlassForRoleAsync(AccessPartition.From(TestScopes.Create(tenantId: "other")), scope.WorkspaceId, BuiltInRoles.Supervisor.Id, TestClock.DefaultStart));
+
         foreach (var other in TestScopes.LevelVariants(scope).Skip(1).Take(4))
         {
             var otherPartition = AccessPartition.From(other);

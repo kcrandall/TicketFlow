@@ -315,6 +315,114 @@ public sealed class EngineRegressionTests
         Assert.IsEmpty(fixture.Audit.Snapshot().Skip(nonSensitiveBefore).ToList());
     }
 
+    [TestMethod]
+    public async Task PlannerMatchesEvaluatorForAdministrativeTeamAndInboxDenies()
+    {
+        var staffIdentityManage = new Permission("staff-identity:manage");
+        using var fixture = AccessFixture.Create(services => services.AddAccessPermissions(new PermissionDefinition(staffIdentityManage, isSensitive: true, description: "Manage staff identities")));
+        var permissions = new[]
+        {
+            AccessPermissions.AccessManage,
+            AccessPermissions.AccessBreakGlass,
+            staffIdentityManage,
+        };
+        var ws = fixture.Scope.WorkspaceId;
+        var t1 = new TeamId("t1");
+        var t2 = new TeamId("t2");
+        var t3 = new TeamId("t3");
+        var i1 = new InboxId("i1");
+        var i2 = new InboxId("i2");
+        var targets = new[]
+        {
+            fixture.Resource(),
+            fixture.Resource(team: t1.Value),
+            fixture.Resource(team: t2.Value),
+            fixture.Resource(team: t3.Value),
+            fixture.Resource(inbox: i1.Value),
+            fixture.Resource(inbox: i2.Value),
+        };
+
+        // 1. Workspace Allow + Team(t1) Deny: Workspace, Team(t1), Inbox(i1), Inbox(i2) denied; Team(t2)/Team(t3) allowed -> HeldAnywhere = true.
+        var wsAllowTeamDeny = fixture.User("ws-allow-t1-deny");
+        await fixture.GrantAsync(wsAllowTeamDeny.UserId, BuiltInRoles.Owner);
+        await fixture.GrantAsync(wsAllowTeamDeny.UserId, BuiltInRoles.Owner, new TeamGrantScope(ws, t1), GrantEffect.Deny);
+
+        // 2. Workspace Allow + Inbox(i1) Deny: Workspace, Team(t1), Team(t2), Inbox(i1) denied; Inbox(i2) allowed -> HeldAnywhere = true.
+        var wsAllowInboxDeny = fixture.User("ws-allow-i1-deny");
+        await fixture.GrantAsync(wsAllowInboxDeny.UserId, BuiltInRoles.Owner);
+        await fixture.GrantAsync(wsAllowInboxDeny.UserId, BuiltInRoles.Owner, new InboxGrantScope(ws, i1), GrantEffect.Deny);
+
+        // 3. Team(t1) Allow + Inbox(i1) Deny: no administrative target permitted -> DenyAllFilter & HeldAnywhere = false.
+        var teamAllowInboxDeny = fixture.User("t1-allow-i1-deny");
+        await fixture.GrantAsync(teamAllowInboxDeny.UserId, BuiltInRoles.Owner, new TeamGrantScope(ws, t1));
+        await fixture.GrantAsync(teamAllowInboxDeny.UserId, BuiltInRoles.Owner, new InboxGrantScope(ws, i1), GrantEffect.Deny);
+
+        // 4. Team(t1) Allow + Team(t1) Deny: no administrative target permitted -> DenyAllFilter & HeldAnywhere = false.
+        var teamAllowSameDeny = fixture.User("t1-allow-t1-deny");
+        await fixture.GrantAsync(teamAllowSameDeny.UserId, BuiltInRoles.Owner, new TeamGrantScope(ws, t1));
+        await fixture.GrantAsync(teamAllowSameDeny.UserId, BuiltInRoles.Owner, new TeamGrantScope(ws, t1), GrantEffect.Deny);
+
+        // 5. Workspace Allow + Team(t1) Deny + Inbox(i1) Deny: every Workspace, Team, and Inbox target is blocked -> DenyAllFilter & HeldAnywhere = false.
+        var wsAllowBothDeny = fixture.User("ws-allow-t1-i1-deny");
+        await fixture.GrantAsync(wsAllowBothDeny.UserId, BuiltInRoles.Owner);
+        await fixture.GrantAsync(wsAllowBothDeny.UserId, BuiltInRoles.Owner, new TeamGrantScope(ws, t1), GrantEffect.Deny);
+        await fixture.GrantAsync(wsAllowBothDeny.UserId, BuiltInRoles.Owner, new InboxGrantScope(ws, i1), GrantEffect.Deny);
+
+        // 6. Team(t1) Allow + Team(t2) Deny: Team(t1) allowed; Workspace, Team(t2), Inbox(i1) denied -> HeldAnywhere = true.
+        var teamAllowOtherTeamDeny = fixture.User("t1-allow-t2-deny");
+        await fixture.GrantAsync(teamAllowOtherTeamDeny.UserId, BuiltInRoles.Owner, new TeamGrantScope(ws, t1));
+        await fixture.GrantAsync(teamAllowOtherTeamDeny.UserId, BuiltInRoles.Owner, new TeamGrantScope(ws, t2), GrantEffect.Deny);
+
+        // 7. Team(t1) Allow + conditional Team(t1) Deny (AssigneeIsSelf -> Unknown under ConservativeResources): DenyAllFilter & HeldAnywhere = false.
+        var condSameDeny = fixture.User("t1-allow-cond-t1-deny");
+        await fixture.GrantAsync(condSameDeny.UserId, BuiltInRoles.Owner, new TeamGrantScope(ws, t1));
+        await fixture.GrantAsync(condSameDeny.UserId, BuiltInRoles.Owner, new TeamGrantScope(ws, t1), GrantEffect.Deny, condition: new AssigneeIsSelfCondition());
+
+        // 8. Workspace Allow + conditional Team(t1) Deny (AssigneeIsSelf): Workspace/Team(t1)/Inbox denied; Team(t2) allowed -> HeldAnywhere = true.
+        var condWsTeamDeny = fixture.User("ws-allow-cond-t1-deny");
+        await fixture.GrantAsync(condWsTeamDeny.UserId, BuiltInRoles.Owner);
+        await fixture.GrantAsync(condWsTeamDeny.UserId, BuiltInRoles.Owner, new TeamGrantScope(ws, t1), GrantEffect.Deny, condition: new AssigneeIsSelfCondition());
+
+        // 9. Workspace Allow + Team(t1) Deny + Team(t2) Deny: coalesced Team denies still allow Team(t3) and block Workspace/Team(t1)/Team(t2)/Inbox.
+        var multiTeamDeny = fixture.User("ws-allow-t1-t2-deny");
+        await fixture.GrantAsync(multiTeamDeny.UserId, BuiltInRoles.Owner);
+        await fixture.GrantAsync(multiTeamDeny.UserId, BuiltInRoles.Owner, new TeamGrantScope(ws, t1), GrantEffect.Deny);
+        await fixture.GrantAsync(multiTeamDeny.UserId, BuiltInRoles.Owner, new TeamGrantScope(ws, t2), GrantEffect.Deny);
+
+        var cases = new (UserPrincipal Principal, bool ExpectedHeld, bool ExpectDenyAll)[]
+        {
+            (wsAllowTeamDeny, true, false),
+            (wsAllowInboxDeny, true, false),
+            (teamAllowInboxDeny, false, true),
+            (teamAllowSameDeny, false, true),
+            (wsAllowBothDeny, false, true),
+            (teamAllowOtherTeamDeny, true, false),
+            (condSameDeny, false, true),
+            (condWsTeamDeny, true, false),
+            (multiTeamDeny, true, false),
+        };
+
+        foreach (var (principal, expectedHeld, expectDenyAll) in cases)
+        {
+            var held = await fixture.Planner.HeldAnywhereAsync(principal, fixture.Scope, permissions);
+            foreach (var permission in permissions)
+            {
+                Assert.AreEqual(expectedHeld, held.Contains(permission), $"{principal.UserId} HeldAnywhere({permission})");
+                var filter = await fixture.Planner.PlanAsync(new AccessQuery(principal, permission, fixture.Scope));
+                if (expectDenyAll)
+                    Assert.AreSame(DenyAllFilter.Instance, filter, $"{principal.UserId} PlanAsync({permission}) should fold to DenyAllFilter.");
+                else
+                    Assert.AreNotSame(DenyAllFilter.Instance, filter, $"{principal.UserId} PlanAsync({permission}) should remain satisfiable.");
+                foreach (var target in targets)
+                {
+                    var decision = await fixture.AuthorizeAsync(principal, permission, target);
+                    Assert.AreEqual(decision.IsPermitted, AccessFilterEvaluator.Matches(filter, target),
+                        $"{principal.UserId} {permission} team={target.TeamId?.Value ?? "null"} inbox={target.InboxId?.Value ?? "null"}");
+                }
+            }
+        }
+    }
+
     private sealed class CountingRoleStore : IAccessRoleStore
     {
         private readonly InMemoryAccessRoleStore inner = new();

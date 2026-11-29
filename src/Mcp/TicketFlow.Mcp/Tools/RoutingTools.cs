@@ -43,7 +43,7 @@ public sealed class RoutingTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "routing_list_agents", Title = "List agents", ReadOnly = true, Idempotent = true, UseStructuredContent = true, OutputSchemaType = typeof(ToolPage<AgentProfileOutput>))]
     [Description("Lists agent routing profiles: effective availability status, capacity and skills.")]
-    [TicketFlowTool(P.TeamRead, Service = typeof(IAgentAvailabilityService))]
+    [TicketFlowTool(P.TeamRead, WorkspaceOnly = true, Service = typeof(IAgentAvailabilityService))]
     public Task<CallToolResult> ListAgents(
         [Description("Page size, 1-100 (default 50).")] int limit = 50,
         [Description("The 'next' cursor of a previous page.")] string? cursor = null,
@@ -59,7 +59,7 @@ public sealed class RoutingTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "routing_get_agent", Title = "Get agent", ReadOnly = true, Idempotent = true, UseStructuredContent = true, OutputSchemaType = typeof(AgentProfileOutput))]
     [Description("Reads one agent's routing profile ('me' for the calling user).")]
-    [TicketFlowTool(P.TeamRead, Service = typeof(IAgentAvailabilityService))]
+    [TicketFlowTool(P.TeamRead, WorkspaceOnly = true, Service = typeof(IAgentAvailabilityService))]
     public Task<CallToolResult> GetAgent(
         [Description("Agent user id or 'me'.")] string agentId,
         [Description(WorkspaceHelp)] string? workspace = null,
@@ -69,7 +69,7 @@ public sealed class RoutingTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "routing_set_agent_status", Title = "Set agent status", Destructive = false, Idempotent = true, UseStructuredContent = true, OutputSchemaType = typeof(AgentProfileOutput))]
     [Description("Sets an agent's availability: online, busy, away or offline. Users set their own status with agent-status:update ('me'); changing another agent needs agent-status:manage.")]
-    [TicketFlowTool(P.AgentStatusUpdate, P.AgentStatusManage, AnyOf = true, Service = typeof(IAgentAvailabilityService))]
+    [TicketFlowTool(P.AgentStatusUpdate, P.AgentStatusManage, AnyOf = true, WorkspaceOnly = true, Service = typeof(IAgentAvailabilityService))]
     public Task<CallToolResult> SetAgentStatus(
         [Description("Agent user id or 'me'.")] string agentId,
         [Description("online, busy, away or offline.")] string status,
@@ -80,7 +80,7 @@ public sealed class RoutingTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "routing_list_policies", Title = "List routing policies", ReadOnly = true, Idempotent = true, UseStructuredContent = true, OutputSchemaType = typeof(ToolList<DefinitionOutput>))]
     [Description("Lists routing policies as their versioned v1 definition JSON.")]
-    [TicketFlowTool(P.InboxRead, Service = typeof(IRoutingPolicyService))]
+    [TicketFlowTool(P.InboxRead, WorkspaceOnly = true, Service = typeof(IRoutingPolicyService))]
     public Task<CallToolResult> ListPolicies(
         [Description(WorkspaceHelp)] string? workspace = null,
         CancellationToken cancellationToken = default) =>
@@ -89,7 +89,7 @@ public sealed class RoutingTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "routing_create_policy", Title = "Create routing policy", Destructive = false, Idempotent = false, UseStructuredContent = true, OutputSchemaType = typeof(DefinitionOutput))]
     [Description("Creates a routing policy from its versioned v1 definition JSON.")]
-    [TicketFlowTool(P.RoutingManage, Service = typeof(IRoutingPolicyService))]
+    [TicketFlowTool(P.RoutingManage, WorkspaceOnly = true, Service = typeof(IRoutingPolicyService))]
     public Task<CallToolResult> CreatePolicy(
         [Description("Routing policy id.")] string policyId,
         [Description("Versioned routing policy definition JSON (same format as routing_list_policies).")] string definitionJson,
@@ -100,7 +100,7 @@ public sealed class RoutingTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "routing_update_policy", Title = "Update routing policy", Destructive = true, Idempotent = true, UseStructuredContent = true, OutputSchemaType = typeof(DefinitionOutput))]
     [Description("Replaces a routing policy (fenced on expectedRevision) from its versioned v1 definition JSON.")]
-    [TicketFlowTool(P.RoutingManage, Service = typeof(IRoutingPolicyService))]
+    [TicketFlowTool(P.RoutingManage, WorkspaceOnly = true, Service = typeof(IRoutingPolicyService))]
     public Task<CallToolResult> UpdatePolicy(
         [Description("Routing policy id.")] string policyId,
         [Description("Current routing policy revision.")] long expectedRevision,
@@ -112,7 +112,7 @@ public sealed class RoutingTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "routing_delete_policy", Title = "Delete routing policy", Destructive = true, Idempotent = false, UseStructuredContent = true, OutputSchemaType = typeof(DefinitionOutput))]
     [Description("Deletes a routing policy (fenced on expectedRevision).")]
-    [TicketFlowTool(P.RoutingManage, Service = typeof(IRoutingPolicyService))]
+    [TicketFlowTool(P.RoutingManage, WorkspaceOnly = true, Service = typeof(IRoutingPolicyService))]
     public Task<CallToolResult> DeletePolicy(
         [Description("Routing policy id.")] string policyId,
         [Description("Current routing policy revision.")] long expectedRevision,

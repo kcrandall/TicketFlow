@@ -47,11 +47,13 @@ public sealed record MailboxEndpointConfig
         int maximumAttachmentBytes = DefaultMaximumAttachmentBytes,
         int maximumAttachments = ConversationMessageLimits.MaximumAttachments,
         TimeSpan? connectTimeout = null,
-        bool suppressAutoReplies = true)
+        bool suppressAutoReplies = true,
+        bool allowPrivateNetwork = false,
+        bool allowCleartextAuthentication = false)
     {
         Scope = scope ?? throw new ArgumentNullException(nameof(scope));
         ConfigurationId = TicketScope.RequireIdentifier(configurationId, nameof(configurationId));
-        if (string.IsNullOrWhiteSpace(host) || host.Length > 255 || host.Any(char.IsWhiteSpace))
+        if (string.IsNullOrWhiteSpace(host) || host.Length > 255 || host.Any(static c => char.IsWhiteSpace(c) || char.IsControl(c)))
             throw new ArgumentException("A valid IMAP host is required.", nameof(host));
         if (port is < 1 or > 65535)
             throw new ArgumentOutOfRangeException(nameof(port));
@@ -80,6 +82,8 @@ public sealed record MailboxEndpointConfig
         MaximumAttachments = maximumAttachments;
         ConnectTimeout = timeout;
         SuppressAutoReplies = suppressAutoReplies;
+        AllowPrivateNetwork = allowPrivateNetwork;
+        AllowCleartextAuthentication = allowCleartextAuthentication;
     }
 
     public TicketScope Scope { get; }
@@ -95,6 +99,18 @@ public sealed record MailboxEndpointConfig
     public int MaximumAttachments { get; }
     public TimeSpan ConnectTimeout { get; }
     public bool SuppressAutoReplies { get; }
+
+    /// <summary>
+    /// When <see langword="true"/>, allows connecting to private, loopback or link-local mail relays. Defaults to
+    /// <see langword="false"/> so production endpoints resolve exclusively to globally routable public IP addresses.
+    /// </summary>
+    public bool AllowPrivateNetwork { get; }
+
+    /// <summary>
+    /// Explicit opt-in required before authenticating without TLS when <see cref="RequireTls"/> is <see langword="false"/>.
+    /// Defaults to <see langword="false"/> to prevent silent STARTTLS downgrade and cleartext credential disclosure.
+    /// </summary>
+    public bool AllowCleartextAuthentication { get; }
 
     public override string ToString() => $"MailboxEndpointConfig {{ ConfigurationId = {ConfigurationId}, Host = {Host}, Port = {Port}, Folder = {Folder} }}";
 }

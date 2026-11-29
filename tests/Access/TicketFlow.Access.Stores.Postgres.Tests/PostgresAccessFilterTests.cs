@@ -177,6 +177,13 @@ public sealed class PostgresAccessFilterTranslatorTests
         foreach (var node in new AccessFilter[] { new HasLabelFilter(new LabelId("l")), new AttributeEqualsFilter("k", "v"), new AttributeInFilter("k", ["v"]) })
             Assert.IsInstanceOfType<PostgresAccessFilterUntranslatable>(PostgresAccessFilterTranslator.Translate(new NotFilter(node)).Value);
         Assert.IsInstanceOfType<PostgresAccessFilterUntranslatable>(PostgresAccessFilterTranslator.Translate(new TeamInFilter([new TeamId("t")]), new() { TeamId = null }).Value);
+        Assert.IsInstanceOfType<PostgresAccessFilterUntranslatable>(PostgresAccessFilterTranslator.Translate(HasTeamFilter.Instance, new() { TeamId = null }).Value);
+        Assert.IsInstanceOfType<PostgresAccessFilterUntranslatable>(PostgresAccessFilterTranslator.Translate(HasInboxFilter.Instance, new() { InboxId = null }).Value);
         Assert.IsInstanceOfType<PostgresAccessFilterUntranslatable>(PostgresAccessFilterTranslator.Translate(new AssigneeIsFilter(new UserId("u")), new() { AssigneeId = null }).Value);
+
+        var presentSql = (PostgresAccessFilterSql)PostgresAccessFilterTranslator.Translate(new AndFilter(HasTeamFilter.Instance, new NotFilter(HasInboxFilter.Instance))).Value!;
+        Assert.IsEmpty(presentSql.Parameters);
+        StringAssert.Contains(presentSql.Sql, "\"team_id\" IS NOT NULL", StringComparison.Ordinal);
+        StringAssert.Contains(presentSql.Sql, "\"inbox_id\" IS NOT NULL", StringComparison.Ordinal);
     }
 }

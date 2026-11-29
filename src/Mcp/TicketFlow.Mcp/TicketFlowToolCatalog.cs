@@ -46,6 +46,11 @@ public sealed record TicketFlowToolDescriptor(
     /// <see cref="Permissions"/>.
     /// </summary>
     public bool PrimaryDenyBlocksFallback { get; init; }
+
+    /// <summary>
+    /// When true, the backing service authorizes unconditionally on the workspace resource, so probes evaluate at workspace scope.
+    /// </summary>
+    public bool WorkspaceOnly { get; init; }
 }
 
 /// <summary>
@@ -181,6 +186,7 @@ public static class TicketFlowToolCatalog
                     tool.OutputSchemaType ?? throw new InvalidOperationException($"Tool method {type.Name}.{method.Name} needs an OutputSchemaType."))
                 {
                     PrimaryDenyBlocksFallback = entry.PrimaryDenyBlocksFallback,
+                    WorkspaceOnly = entry.WorkspaceOnly,
                 });
             }
         }

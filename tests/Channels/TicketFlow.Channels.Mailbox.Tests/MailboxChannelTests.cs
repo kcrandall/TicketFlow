@@ -1,4 +1,7 @@
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
+using MailKit.Security;
 using Microsoft.Extensions.DependencyInjection;
 using MimeKit;
 using TicketFlow.Contacts;
@@ -417,6 +420,119 @@ public sealed class MailboxChannelTests
         Assert.AreEqual(4, message.Attachments.Count);
         foreach (var attachment in message.Attachments)
             Assert.AreEqual("attachment", attachment.FileName);
+    }
+
+    [TestMethod]
+    public async Task MailKitClientFactoryEnforcesSsrfAndTransportSecurity()
+    {
+        var creds = new MailboxCredentials("user@example.com", "secret");
+
+        // 1. Public-IP classification blocks loopback, unspecified, RFC 1918, CGNAT, link-local/cloud metadata, Azure WireServer,
+        //    multicast, ULA, documentation ranges, and IPv4-mapped private IPv6, while allowing global unicast.
+        foreach (var blocked in new[]
+        {
+            "0.0.0.0", "127.0.0.1", "127.1.2.3", "10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.1.1",
+            "100.64.0.1", "169.254.169.254", "168.63.129.16", "192.0.2.1", "198.18.0.1", "198.51.100.1", "203.0.113.1",
+            "224.0.0.1", "255.255.255.255", "::", "::1", "fc00::1", "fd12:3456::1", "fe80::1", "ff02::1",
+            "2001:db8::1", "2002:0808:0808::1", "::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:10.0.0.1",
+        })
+            Assert.IsFalse(MailKitMailboxClientFactory.IsPublicAddress(IPAddress.Parse(blocked)), $"{blocked} must not be treated as public.");
+
+        foreach (var allowed in new[] { "8.8.8.8", "1.1.1.1", "2606:4700:4700::1111", "::ffff:8.8.8.8" })
+            Assert.IsTrue(MailKitMailboxClientFactory.IsPublicAddress(IPAddress.Parse(allowed)), $"{allowed} must be treated as public.");
+
+        // 2. Private IP literals, localhost/trailing-dot hostnames, and DNS answers containing any private IP are blocked BEFORE dialing.
+        var dialCalls = 0;
+        var blockedFactory = new MailKitMailboxClientFactory(
+            allowedHosts: null,
+            resolve: (host, _) => host switch
+            {
+                "rebind.example.com" => Task.FromResult(new[] { IPAddress.Parse("8.8.8.8"), IPAddress.Parse("10.0.0.5") }),
+                "meta.example.com" => Task.FromResult(new[] { IPAddress.Parse("169.254.169.254") }),
+                "mapped.example.com" => Task.FromResult(new[] { IPAddress.Parse("::ffff:127.0.0.1") }),
+                _ => Task.FromResult(Array.Empty<IPAddress>()),
+            },
+            connect: (_, _, _, _, _) =>
+            {
+                dialCalls++;
+                return Task.FromResult<IMailboxClient>(new FakeMailboxClient(1, []));
+            });
+
+        foreach (var host in new[] { "127.0.0.1", "169.254.169.254", "[::1]", "[::ffff:127.0.0.1]", "localhost", "mail.localhost", "imap.example.com.", "rebind.example.com", "meta.example.com", "mapped.example.com", "empty.example.com" })
+        {
+            var cfg = new MailboxEndpointConfig(Scope, "imap-ssrf", host);
+            await Assert.ThrowsExactlyAsync<MailboxConnectionBlockedException>(() => blockedFactory.ConnectAsync(cfg, creds));
+        }
+        Assert.AreEqual(0, dialCalls, "Blocked hosts must never reach socket connect.");
+
+        // 3. Explicit AllowPrivateNetwork opt-in permits private relays and passes resolved IP to connect seam.
+        IPAddress? dialedPrivate = null;
+        var privateFactory = new MailKitMailboxClientFactory(
+            allowedHosts: null,
+            resolve: (_, _) => Task.FromResult(new[] { IPAddress.Loopback }),
+            connect: (ip, _, _, _, _) =>
+            {
+                dialedPrivate = ip;
+                return Task.FromResult<IMailboxClient>(new FakeMailboxClient(1, []));
+            });
+        await using (await privateFactory.ConnectAsync(new MailboxEndpointConfig(Scope, "imap-local", "localhost", allowPrivateNetwork: true), creds))
+            Assert.AreEqual(IPAddress.Loopback, dialedPrivate);
+        await using (await privateFactory.ConnectAsync(new MailboxEndpointConfig(Scope, "imap-local-ip", "127.0.0.1", allowPrivateNetwork: true), creds))
+            Assert.AreEqual(IPAddress.Loopback, dialedPrivate);
+
+        // 4. AllowedHosts allow-list rejects wildcards, non-listed hosts, and IP literals, while permitting exact matches.
+        Assert.ThrowsExactly<ArgumentException>(() => new MailKitMailboxClientFactory(["*.example.com"]));
+        var allowListFactory = new MailKitMailboxClientFactory(
+            allowedHosts: ["imap.allowed.example.com"],
+            resolve: (_, _) => Task.FromResult(new[] { IPAddress.Parse("93.184.216.34") }),
+            connect: (_, _, _, _, _) => Task.FromResult<IMailboxClient>(new FakeMailboxClient(1, [])));
+        await Assert.ThrowsExactlyAsync<MailboxConnectionBlockedException>(() => allowListFactory.ConnectAsync(new MailboxEndpointConfig(Scope, "imap-other", "imap.other.example.com"), creds));
+        await Assert.ThrowsExactlyAsync<MailboxConnectionBlockedException>(() => allowListFactory.ConnectAsync(new MailboxEndpointConfig(Scope, "imap-ip", "93.184.216.34"), creds));
+        await using var allowedClient = await allowListFactory.ConnectAsync(new MailboxEndpointConfig(Scope, "imap-ok", "IMAP.ALLOWED.EXAMPLE.COM"), creds);
+        Assert.IsNotNull(allowedClient);
+
+        // 5. Transport security: RequireTls uses SslOnConnect (993) or StartTls (non-993); RequireTls=false refuses cleartext auth
+        //    unless AllowCleartextAuthentication=true, and NEVER uses SecureSocketOptions.Auto.
+        var observedModes = new List<SecureSocketOptions>();
+        var tlsFactory = new MailKitMailboxClientFactory(
+            allowedHosts: null,
+            resolve: (_, _) => Task.FromResult(new[] { IPAddress.Parse("93.184.216.34") }),
+            connect: (_, _, mode, _, _) =>
+            {
+                observedModes.Add(mode);
+                return Task.FromResult<IMailboxClient>(new FakeMailboxClient(1, []));
+            });
+
+        await using (await tlsFactory.ConnectAsync(new MailboxEndpointConfig(Scope, "imap-993", "imap.example.com", port: 993, requireTls: true), creds)) { }
+        await using (await tlsFactory.ConnectAsync(new MailboxEndpointConfig(Scope, "imap-143", "imap.example.com", port: 143, requireTls: true), creds)) { }
+        await Assert.ThrowsExactlyAsync<MailboxConnectionBlockedException>(() =>
+            tlsFactory.ConnectAsync(new MailboxEndpointConfig(Scope, "imap-no-tls", "imap.example.com", port: 143, requireTls: false), creds));
+        await using (await tlsFactory.ConnectAsync(new MailboxEndpointConfig(Scope, "imap-cleartext-optin", "imap.example.com", port: 143, requireTls: false, allowCleartextAuthentication: true), creds)) { }
+
+        CollectionAssert.AreEqual(
+            new[] { SecureSocketOptions.SslOnConnect, SecureSocketOptions.StartTls, SecureSocketOptions.None },
+            observedModes);
+
+        // 6. DNS pinning: resolves once per ConnectAsync and falls back only across validated answers without re-resolving.
+        var resolveCount = 0;
+        var dialedAddresses = new List<IPAddress>();
+        var pinnedFactory = new MailKitMailboxClientFactory(
+            allowedHosts: null,
+            resolve: (_, _) =>
+            {
+                resolveCount++;
+                return Task.FromResult(new[] { IPAddress.Parse("93.184.216.34"), IPAddress.Parse("93.184.216.35") });
+            },
+            connect: (ip, _, _, _, _) =>
+            {
+                dialedAddresses.Add(ip);
+                if (dialedAddresses.Count == 1)
+                    throw new SocketException((int)SocketError.ConnectionRefused);
+                return Task.FromResult<IMailboxClient>(new FakeMailboxClient(1, []));
+            });
+        await using (await pinnedFactory.ConnectAsync(new MailboxEndpointConfig(Scope, "imap-pinned", "imap.example.com"), creds)) { }
+        Assert.AreEqual(1, resolveCount);
+        CollectionAssert.AreEqual(new[] { IPAddress.Parse("93.184.216.34"), IPAddress.Parse("93.184.216.35") }, dialedAddresses);
     }
 
     private sealed class CountingAttachmentStore : IMailboxAttachmentStore

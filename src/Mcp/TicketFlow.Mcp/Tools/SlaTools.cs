@@ -45,7 +45,7 @@ public sealed class SlaTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "sla_list_policies", Title = "List SLA policies", ReadOnly = true, Idempotent = true, UseStructuredContent = true, OutputSchemaType = typeof(ToolList<DefinitionOutput>))]
     [Description("Lists SLA policies as their versioned definition JSON.")]
-    [TicketFlowTool(P.SlaRead, Service = typeof(ISlaPolicyService))]
+    [TicketFlowTool(P.SlaRead, WorkspaceOnly = true, Service = typeof(ISlaPolicyService))]
     public Task<CallToolResult> ListPolicies(
         [Description(WorkspaceHelp)] string? workspace = null,
         CancellationToken cancellationToken = default) =>
@@ -55,7 +55,7 @@ public sealed class SlaTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "sla_create_policy", Title = "Create SLA policy", Destructive = false, Idempotent = false, UseStructuredContent = true, OutputSchemaType = typeof(DefinitionOutput))]
     [Description("Creates an SLA policy from its versioned v1 definition JSON.")]
-    [TicketFlowTool(P.SlaManage, Service = typeof(ISlaPolicyService))]
+    [TicketFlowTool(P.SlaManage, WorkspaceOnly = true, Service = typeof(ISlaPolicyService))]
     public Task<CallToolResult> CreatePolicy(
         [Description("SLA policy id.")] string policyId,
         [Description("Versioned SLA policy definition JSON (same format as sla_list_policies).")] string definitionJson,
@@ -66,7 +66,7 @@ public sealed class SlaTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "sla_update_policy", Title = "Update SLA policy", Destructive = true, Idempotent = true, UseStructuredContent = true, OutputSchemaType = typeof(DefinitionOutput))]
     [Description("Replaces an SLA policy (fenced on expectedRevision) from its versioned v1 definition JSON.")]
-    [TicketFlowTool(P.SlaManage, Service = typeof(ISlaPolicyService))]
+    [TicketFlowTool(P.SlaManage, WorkspaceOnly = true, Service = typeof(ISlaPolicyService))]
     public Task<CallToolResult> UpdatePolicy(
         [Description("SLA policy id.")] string policyId,
         [Description("Current SLA policy revision.")] long expectedRevision,
@@ -78,7 +78,7 @@ public sealed class SlaTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "sla_delete_policy", Title = "Delete SLA policy", Destructive = true, Idempotent = false, UseStructuredContent = true, OutputSchemaType = typeof(DefinitionOutput))]
     [Description("Deletes an SLA policy (fenced on expectedRevision).")]
-    [TicketFlowTool(P.SlaManage, Service = typeof(ISlaPolicyService))]
+    [TicketFlowTool(P.SlaManage, WorkspaceOnly = true, Service = typeof(ISlaPolicyService))]
     public Task<CallToolResult> DeletePolicy(
         [Description("SLA policy id.")] string policyId,
         [Description("Current SLA policy revision.")] long expectedRevision,

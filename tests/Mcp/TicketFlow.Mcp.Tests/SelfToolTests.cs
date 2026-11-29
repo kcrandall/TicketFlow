@@ -455,6 +455,130 @@ public sealed class SelfToolTests
         }
     }
 
+    [TestMethod]
+    public async Task WorkspaceOnlyToolsReflectWorkspaceScopeAcrossToolListAndDescribeTools()
+    {
+        string[] workspaceOnlyAccessTools =
+        [
+            "access_list_roles",
+            "access_list_field_policies",
+            "access_create_role",
+            "access_update_role",
+            "access_delete_role",
+            "access_create_field_policy",
+            "access_update_field_policy",
+            "access_delete_field_policy",
+        ];
+
+        // 1. Workspace Admin with sub-scope Team(team-a) Deny(access:manage) and Team-only Admin both fail workspace-level access:manage.
+        await using (var hideHost = await McpTestHost.CreateAsync(options =>
+        {
+            options.ToolList = TicketFlowToolListMode.HideUnpermitted;
+            options.ProbeSensitivePermissions = true;
+        }))
+        {
+            await SeedWorkspaceOnlyTestUsersAsync(hideHost);
+
+            // Workspace Admin + Team(team-a) Deny(access:manage): all 8 workspace-only role/field-policy tools hidden;
+            // access_list_grants remains visible because Team(other) is still permitted.
+            hideHost.Caller.User = "ws-admin-subscope-deny";
+            var deniedVisible = (await hideHost.Client.ListToolsAsync()).Select(t => t.Name).ToList();
+            foreach (var name in workspaceOnlyAccessTools)
+                CollectionAssert.DoesNotContain(deniedVisible, name, $"{name} must be hidden when sub-scope deny blocks workspace access:manage.");
+            CollectionAssert.Contains(deniedVisible, "access_list_grants");
+
+            var (_, describedDenied) = await hideHost.CallAsync("describe_tools", new() { ["toolset"] = "access", ["includeSensitive"] = true }, user: "ws-admin-subscope-deny");
+            var describedDeniedByName = describedDenied.GetProperty("tools").EnumerateArray().ToDictionary(t => t.GetProperty("name").GetString()!);
+            foreach (var name in workspaceOnlyAccessTools)
+            {
+                Assert.IsFalse(describedDeniedByName[name].GetProperty("callerHasPermissions").GetBoolean(), $"describe_tools should report {name} as not permitted.");
+                Assert.IsFalse(describedDeniedByName[name].GetProperty("requiredPermissions")[0].GetProperty("callerHas").GetBoolean(), $"describe_tools should report workspace access:manage as not held on {name}.");
+            }
+            Assert.IsTrue(describedDeniedByName["access_list_grants"].GetProperty("callerHasPermissions").GetBoolean());
+            Assert.AreEqual("forbidden", McpTestHost.Code((await hideHost.CallAsync("access_list_roles", user: "ws-admin-subscope-deny")).Content));
+
+            // Team-only Admin (Team(team-a) Allow(Admin)): all 8 workspace-only tools hidden; access_list_grants remains visible.
+            hideHost.Caller.User = "team-only-admin";
+            var teamAdminVisible = (await hideHost.Client.ListToolsAsync()).Select(t => t.Name).ToList();
+            foreach (var name in workspaceOnlyAccessTools)
+                CollectionAssert.DoesNotContain(teamAdminVisible, name, $"{name} must be hidden for team-only access:manage holders.");
+            CollectionAssert.Contains(teamAdminVisible, "access_list_grants");
+
+            var (_, describedTeamAdmin) = await hideHost.CallAsync("describe_tools", new() { ["toolset"] = "access", ["includeSensitive"] = true }, user: "team-only-admin");
+            var describedTeamAdminByName = describedTeamAdmin.GetProperty("tools").EnumerateArray().ToDictionary(t => t.GetProperty("name").GetString()!);
+            foreach (var name in workspaceOnlyAccessTools)
+                Assert.IsFalse(describedTeamAdminByName[name].GetProperty("callerHasPermissions").GetBoolean(), $"describe_tools should report {name} as not permitted for team-only admin.");
+            Assert.IsTrue(describedTeamAdminByName["access_list_grants"].GetProperty("callerHasPermissions").GetBoolean());
+            Assert.AreEqual("forbidden", McpTestHost.Code((await hideHost.CallAsync("access_list_roles", user: "team-only-admin")).Content));
+
+            // Full workspace Owner still sees all 8 workspace-only role/field-policy tools.
+            hideHost.Caller.User = "owner";
+            var ownerVisible = (await hideHost.Client.ListToolsAsync()).Select(t => t.Name).ToList();
+            foreach (var name in workspaceOnlyAccessTools)
+                CollectionAssert.Contains(ownerVisible, name);
+
+            // Team-scoped Agent (teamagent) must not see workspace-only non-sensitive tools like admin_get_workspace / sla_list_policies / macros_list.
+            hideHost.Caller.User = "teamagent";
+            var teamAgentVisible = (await hideHost.Client.ListToolsAsync()).Select(t => t.Name).ToList();
+            CollectionAssert.Contains(teamAgentVisible, "conversations_reply");
+            foreach (var wsTool in new[] { "admin_get_workspace", "admin_list_calendars", "sla_list_policies", "routing_list_policies", "automation_list_rules", "macros_list" })
+                CollectionAssert.DoesNotContain(teamAgentVisible, wsTool, $"{wsTool} is workspace-only and must be hidden for team-only Agent.");
+        }
+
+        // 2. ShowAll mode marks _meta["ticketflow/permitted"] = false for workspace-only tools when blocked at workspace scope.
+        await using (var showAllHost = await McpTestHost.CreateAsync(options =>
+        {
+            options.ToolList = TicketFlowToolListMode.ShowAll;
+            options.ProbeSensitivePermissions = true;
+        }))
+        {
+            await SeedWorkspaceOnlyTestUsersAsync(showAllHost);
+            showAllHost.Caller.User = "ws-admin-subscope-deny";
+            var marked = (await showAllHost.Client.ListToolsAsync()).ToDictionary(t => t.Name);
+            foreach (var name in workspaceOnlyAccessTools)
+                Assert.IsFalse(marked[name].ProtocolTool.Meta!["ticketflow/permitted"]!.GetValue<bool>(), $"{name} meta must mark permitted=false.");
+            Assert.IsTrue(marked["access_list_grants"].ProtocolTool.Meta!["ticketflow/permitted"]!.GetValue<bool>());
+        }
+
+        // 3. Sensitive permission gating: when ProbeSensitivePermissions / includeSensitive is false, sensitive WorkspaceOnly tools
+        //    are neither probed nor audited and report null/absent permitted status.
+        await using (var noSensitiveHost = await McpTestHost.CreateAsync(options =>
+        {
+            options.ToolList = TicketFlowToolListMode.ShowAll;
+            options.ProbeSensitivePermissions = false;
+        }))
+        {
+            var auditBefore = await AuditCountAsync(noSensitiveHost);
+            noSensitiveHost.Caller.User = "owner";
+            var listed = (await noSensitiveHost.Client.ListToolsAsync()).ToDictionary(t => t.Name);
+            foreach (var name in workspaceOnlyAccessTools)
+                Assert.IsFalse(listed[name].ProtocolTool.Meta!.ContainsKey("ticketflow/permitted"), $"{name} must not be probed when ProbeSensitivePermissions is false.");
+            var (_, describedNoSensitive) = await noSensitiveHost.CallAsync("describe_tools", new() { ["toolset"] = "access", ["includeSensitive"] = false }, user: "owner");
+            foreach (var tool in describedNoSensitive.GetProperty("tools").EnumerateArray())
+                Assert.IsFalse(tool.TryGetProperty("callerHasPermissions", out var hasPerms) && hasPerms.ValueKind != JsonValueKind.Null,
+                    $"{tool.GetProperty("name").GetString()} must have null/omitted callerHasPermissions when includeSensitive is false.");
+            Assert.AreEqual(auditBefore, await AuditCountAsync(noSensitiveHost), "Sensitive workspace-only permissions must not be probed or audited when includeSensitive is false.");
+        }
+    }
+
+    private static async Task SeedWorkspaceOnlyTestUsersAsync(McpTestHost host)
+    {
+        await using var scope = host.Services.CreateAsyncScope();
+        var roles = scope.ServiceProvider.GetRequiredService<IAccessRoleStore>();
+        var grants = scope.ServiceProvider.GetRequiredService<IAccessGrantStore>();
+        var partition = AccessPartition.From(host.Scope);
+        await roles.CreateAsync(host.Scope, new AccessRole(new RoleId("deny-manage"), "Deny Manage", [AccessPermissions.AccessManage]));
+        var wsAdminSubscopeDeny = new UserId("ws-admin-subscope-deny");
+        await grants.CreateAsync(new AccessGrant(new GrantId("g-wasd-allow"), partition, wsAdminSubscopeDeny, BuiltInRoles.Admin.Id,
+            new WorkspaceGrantScope(host.Scope.WorkspaceId)));
+        await grants.CreateAsync(new AccessGrant(new GrantId("g-wasd-deny"), partition, wsAdminSubscopeDeny, new RoleId("deny-manage"),
+            new TeamGrantScope(host.Scope.WorkspaceId, new TeamId("team-a")), GrantEffect.Deny));
+
+        var teamOnlyAdmin = new UserId("team-only-admin");
+        await grants.CreateAsync(new AccessGrant(new GrantId("g-toa-allow"), partition, teamOnlyAdmin, BuiltInRoles.Admin.Id,
+            new TeamGrantScope(host.Scope.WorkspaceId, new TeamId("team-a"))));
+    }
+
     private static List<string> Strings(JsonElement array) => [.. array.EnumerateArray().Select(item => item.GetString()!)];
 
     private static async Task<int> AuditCountAsync(McpTestHost host)

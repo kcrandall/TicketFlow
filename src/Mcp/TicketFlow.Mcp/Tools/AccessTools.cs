@@ -24,7 +24,7 @@ public sealed class AccessTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "access_list_roles", Title = "List roles", ReadOnly = true, Idempotent = true, UseStructuredContent = true, OutputSchemaType = typeof(ToolList<RoleOutput>))]
     [Description("Lists the built-in roles and the workspace's custom roles with their permissions.")]
-    [TicketFlowTool(P.AccessManage)]
+    [TicketFlowTool(P.AccessManage, WorkspaceOnly = true)]
     public Task<CallToolResult> ListRoles(
         [Description(WorkspaceHelp)] string? workspace = null,
         CancellationToken cancellationToken = default) =>
@@ -75,7 +75,7 @@ public sealed class AccessTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "access_list_field_policies", Title = "List field policies", ReadOnly = true, Idempotent = true, UseStructuredContent = true, OutputSchemaType = typeof(ToolList<FieldPolicyOutput>))]
     [Description("Lists the workspace's field masking policies (which permissions they apply to, which roles see values unmasked, the reveal permission).")]
-    [TicketFlowTool(P.AccessManage)]
+    [TicketFlowTool(P.AccessManage, WorkspaceOnly = true)]
     public Task<CallToolResult> ListFieldPolicies(
         [Description(WorkspaceHelp)] string? workspace = null,
         CancellationToken cancellationToken = default) =>
@@ -118,7 +118,7 @@ public sealed class AccessTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "access_create_role", Title = "Create custom role", Destructive = true, Idempotent = false, UseStructuredContent = true, OutputSchemaType = typeof(RoleOutput))]
     [Description("Creates a custom role with the given permissions. Access enforces no-escalation rules and audits every call.")]
-    [TicketFlowTool(P.AccessManage)]
+    [TicketFlowTool(P.AccessManage, WorkspaceOnly = true)]
     public Task<CallToolResult> CreateRole(
         [Description("Custom role id.")] string roleId,
         [Description("Display name.")] string name,
@@ -133,7 +133,7 @@ public sealed class AccessTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "access_update_role", Title = "Update custom role", Destructive = true, Idempotent = true, UseStructuredContent = true, OutputSchemaType = typeof(RoleOutput))]
     [Description("Updates a custom role's name and permissions (fenced on expectedRevision); audited.")]
-    [TicketFlowTool(P.AccessManage)]
+    [TicketFlowTool(P.AccessManage, WorkspaceOnly = true)]
     public Task<CallToolResult> UpdateRole(
         [Description("Custom role id.")] string roleId,
         [Description("Current role revision.")] long expectedRevision,
@@ -149,7 +149,7 @@ public sealed class AccessTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "access_delete_role", Title = "Delete custom role", Destructive = true, Idempotent = false, UseStructuredContent = true, OutputSchemaType = typeof(RoleOutput))]
     [Description("Deletes a custom role (fenced on expectedRevision); audited.")]
-    [TicketFlowTool(P.AccessManage)]
+    [TicketFlowTool(P.AccessManage, WorkspaceOnly = true)]
     public Task<CallToolResult> DeleteRole(
         [Description("Custom role id.")] string roleId,
         [Description("Current role revision.")] long expectedRevision,
@@ -160,7 +160,7 @@ public sealed class AccessTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "access_create_field_policy", Title = "Create field masking policy", Destructive = true, Idempotent = false, UseStructuredContent = true, OutputSchemaType = typeof(FieldPolicyOutput))]
     [Description("Creates a field masking policy (which permissions mask the field, which roles see it unmasked, optional reveal permission); audited.")]
-    [TicketFlowTool(P.AccessManage)]
+    [TicketFlowTool(P.AccessManage, WorkspaceOnly = true)]
     public Task<CallToolResult> CreateFieldPolicy(
         [Description("Field path (for example contact.email or conversation.attribute.ssn).")] string field,
         [Description("Permissions to which masking applies.")] string[] appliesTo,
@@ -179,7 +179,7 @@ public sealed class AccessTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "access_update_field_policy", Title = "Update field masking policy", Destructive = true, Idempotent = true, UseStructuredContent = true, OutputSchemaType = typeof(FieldPolicyOutput))]
     [Description("Updates a field masking policy (fenced on expectedRevision); audited.")]
-    [TicketFlowTool(P.AccessManage)]
+    [TicketFlowTool(P.AccessManage, WorkspaceOnly = true)]
     public Task<CallToolResult> UpdateFieldPolicy(
         [Description("Field path.")] string field,
         [Description("Current policy revision.")] long expectedRevision,
@@ -199,7 +199,7 @@ public sealed class AccessTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "access_delete_field_policy", Title = "Delete field masking policy", Destructive = true, Idempotent = false, UseStructuredContent = true, OutputSchemaType = typeof(FieldPolicyOutput))]
     [Description("Deletes a field masking policy (fenced on expectedRevision); audited.")]
-    [TicketFlowTool(P.AccessManage)]
+    [TicketFlowTool(P.AccessManage, WorkspaceOnly = true)]
     public Task<CallToolResult> DeleteFieldPolicy(
         [Description("Field path.")] string field,
         [Description("Current policy revision.")] long expectedRevision,

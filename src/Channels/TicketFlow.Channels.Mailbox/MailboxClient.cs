@@ -1,10 +1,16 @@
 using System.Buffers;
+using System.Collections.Frozen;
+using System.Net;
+using System.Net.Sockets;
 using MailKit;
 using MailKit.Net.Imap;
 using MailKit.Search;
 using MailKit.Security;
 
 namespace TicketFlow.Channels.Mailbox;
+
+/// <summary>An IMAP mailbox connection was blocked by the destination or transport-security policy. No credentials were sent.</summary>
+public sealed class MailboxConnectionBlockedException(string message) : InvalidOperationException(message);
 
 /// <summary>Folder identity returned when opening an IMAP folder.</summary>
 public sealed record MailboxFolderState(uint UidValidity, uint UidNext);
@@ -37,28 +43,187 @@ public interface IMailboxClientFactory
     Task<IMailboxClient> ConnectAsync(MailboxEndpointConfig config, MailboxCredentials credentials, CancellationToken cancellationToken = default);
 }
 
-/// <summary>Production <see cref="IMailboxClientFactory"/> backed by MailKit <see cref="ImapClient"/>.</summary>
+/// <summary>
+/// Production <see cref="IMailboxClientFactory"/> backed by MailKit <see cref="ImapClient"/>. Resolves DNS once, rejects private,
+/// loopback, link-local, metadata, multicast and non-global addresses unless <see cref="MailboxEndpointConfig.AllowPrivateNetwork"/>
+/// is set, connects directly to the validated address (preventing DNS rebinding) while preserving TLS SNI/certificate hostname checks,
+/// and never silently downgrades STARTTLS to cleartext authentication.
+/// </summary>
 public sealed class MailKitMailboxClientFactory : IMailboxClientFactory
 {
+    private readonly FrozenSet<string> allowedHosts;
+    private readonly Func<string, CancellationToken, Task<IPAddress[]>>? resolve;
+    private readonly Func<IPAddress, MailboxEndpointConfig, SecureSocketOptions, MailboxCredentials, CancellationToken, Task<IMailboxClient>>? connect;
+
+    public MailKitMailboxClientFactory()
+        : this(allowedHosts: null, resolve: null, connect: null)
+    {
+    }
+
+    public MailKitMailboxClientFactory(IEnumerable<string>? allowedHosts)
+        : this(allowedHosts, resolve: null, connect: null)
+    {
+    }
+
+    internal MailKitMailboxClientFactory(
+        IEnumerable<string>? allowedHosts,
+        Func<string, CancellationToken, Task<IPAddress[]>>? resolve,
+        Func<IPAddress, MailboxEndpointConfig, SecureSocketOptions, MailboxCredentials, CancellationToken, Task<IMailboxClient>>? connect)
+    {
+        var hostSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var host in allowedHosts ?? [])
+        {
+            if (string.IsNullOrWhiteSpace(host) || host.Length > 253 || host.Any(char.IsControl) || host.Contains('*') || host.Contains('/') || host.EndsWith('.')
+                || !Uri.TryCreate("https://" + host, UriKind.Absolute, out var parsed) || parsed.HostNameType != UriHostNameType.Dns
+                || !string.Equals(parsed.Host, host, StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException("Allowed hosts must be exact DNS host names.", nameof(allowedHosts));
+            hostSet.Add(parsed.IdnHost);
+        }
+        this.allowedHosts = hostSet.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+        this.resolve = resolve;
+        this.connect = connect;
+    }
+
+    public IReadOnlyCollection<string> AllowedHosts => allowedHosts;
+
     public async Task<IMailboxClient> ConnectAsync(MailboxEndpointConfig config, MailboxCredentials credentials, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(credentials);
-        var client = new ImapClient { Timeout = (int)config.ConnectTimeout.TotalMilliseconds };
-        try
+        var socketOptions = ResolveSocketOptions(config);
+        var addresses = await ResolveValidatedAddressesAsync(config, cancellationToken).ConfigureAwait(false);
+        SocketException? lastSocketError = null;
+        foreach (var address in addresses.Distinct())
         {
-            var socketOptions = config.RequireTls
-                ? (config.Port == 993 ? SecureSocketOptions.SslOnConnect : SecureSocketOptions.StartTls)
-                : SecureSocketOptions.Auto;
-            await client.ConnectAsync(config.Host, config.Port, socketOptions, cancellationToken).ConfigureAwait(false);
-            await client.AuthenticateAsync(credentials.Username, credentials.Password, cancellationToken).ConfigureAwait(false);
-            return new MailKitMailboxClient(client);
+            if (connect is not null)
+            {
+                try
+                {
+                    return await connect(address, config, socketOptions, credentials, cancellationToken).ConfigureAwait(false);
+                }
+                catch (SocketException ex)
+                {
+                    lastSocketError = ex;
+                    continue;
+                }
+            }
+
+            var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            var socketOwnedByClient = false;
+            try
+            {
+                using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                connectCts.CancelAfter(config.ConnectTimeout);
+                await socket.ConnectAsync(new IPEndPoint(address, config.Port), connectCts.Token).ConfigureAwait(false);
+            }
+            catch (SocketException ex)
+            {
+                socket.Dispose();
+                lastSocketError = ex;
+                continue;
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
+
+            var client = new ImapClient { Timeout = (int)config.ConnectTimeout.TotalMilliseconds };
+            try
+            {
+                await client.ConnectAsync(socket, config.Host, config.Port, socketOptions, cancellationToken).ConfigureAwait(false);
+                socketOwnedByClient = true;
+                if (config.RequireTls && !client.IsSecure)
+                    throw new MailboxConnectionBlockedException("The IMAP server did not establish a TLS session.");
+                await client.AuthenticateAsync(credentials.Username, credentials.Password, cancellationToken).ConfigureAwait(false);
+                return new MailKitMailboxClient(client);
+            }
+            catch
+            {
+                await client.DisposeAsync().ConfigureAwait(false);
+                if (!socketOwnedByClient)
+                    socket.Dispose();
+                throw;
+            }
         }
-        catch
+        if (lastSocketError is not null)
+            throw lastSocketError;
+        throw new MailboxConnectionBlockedException("The mailbox host could not be reached.");
+    }
+
+    internal static SecureSocketOptions ResolveSocketOptions(MailboxEndpointConfig config)
+    {
+        if (config.RequireTls)
+            return config.Port == 993 ? SecureSocketOptions.SslOnConnect : SecureSocketOptions.StartTls;
+        if (!config.AllowCleartextAuthentication)
+            throw new MailboxConnectionBlockedException("Cleartext IMAP authentication is blocked unless AllowCleartextAuthentication is explicitly enabled.");
+        return SecureSocketOptions.None;
+    }
+
+    internal async Task<IPAddress[]> ResolveValidatedAddressesAsync(MailboxEndpointConfig config, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var host = config.Host;
+        var hostSpan = host.AsSpan().Trim(['[', ']']);
+        if (IPAddress.TryParse(hostSpan, out var literal))
         {
-            await client.DisposeAsync().ConfigureAwait(false);
-            throw;
+            if (allowedHosts.Count > 0)
+                throw new MailboxConnectionBlockedException("The mailbox host is not in the configured allow-list.");
+            if (!config.AllowPrivateNetwork && !IsPublicAddress(literal))
+                throw new MailboxConnectionBlockedException("The mailbox host resolves to a prohibited private or non-global network.");
+            return [literal];
         }
+        if (!config.AllowPrivateNetwork && (host.EndsWith('.') || host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+            || host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase)))
+            throw new MailboxConnectionBlockedException("The mailbox host is blocked by the private-network policy.");
+        if (Uri.CheckHostName(host) != UriHostNameType.Dns)
+            throw new MailboxConnectionBlockedException("The mailbox host is not a valid DNS host name.");
+        if (allowedHosts.Count > 0)
+        {
+            if (!Uri.TryCreate($"https://{host}", UriKind.Absolute, out var parsed)
+                || parsed.HostNameType != UriHostNameType.Dns
+                || !allowedHosts.Contains(parsed.IdnHost))
+                throw new MailboxConnectionBlockedException("The mailbox host is not in the configured allow-list.");
+        }
+        var addresses = await (resolve is null
+            ? Dns.GetHostAddressesAsync(host, cancellationToken)
+            : resolve(host, cancellationToken)).ConfigureAwait(false);
+        if (addresses.Length is 0 or > 64)
+            throw new MailboxConnectionBlockedException("The mailbox host resolved to a prohibited or empty address set.");
+        if (!config.AllowPrivateNetwork)
+            for (var i = 0; i < addresses.Length; i++)
+                if (!IsPublicAddress(addresses[i]))
+                    throw new MailboxConnectionBlockedException("The mailbox host resolves to a prohibited private or non-global network.");
+        return addresses;
+    }
+
+    /// <summary>True for globally routable unicast addresses (matching TicketFlow's SSRF destination policy).</summary>
+    public static bool IsPublicAddress(IPAddress address)
+    {
+        ArgumentNullException.ThrowIfNull(address);
+        if (address.IsIPv4MappedToIPv6)
+            address = address.MapToIPv4();
+        Span<byte> bytes = stackalloc byte[16];
+        if (!address.TryWriteBytes(bytes, out var length))
+            return false;
+        if (address.AddressFamily == AddressFamily.InterNetwork && length == 4)
+        {
+            var a = bytes[0];
+            var b = bytes[1];
+            return a is not (0 or 10 or 127) && a < 224
+                && !(a == 100 && b is >= 64 and <= 127)
+                && !(a == 169 && b == 254)
+                && !(a == 172 && b is >= 16 and <= 31)
+                && !(a == 192 && (b == 168 || b == 0 && bytes[2] is 0 or 2 || b == 88 && bytes[2] == 99))
+                && !(a == 198 && (b is 18 or 19 || b == 51 && bytes[2] == 100))
+                && !(a == 203 && b == 0 && bytes[2] == 113)
+                && !(a == 168 && b == 63 && bytes[2] == 129 && bytes[3] == 16);
+        }
+        if (address.AddressFamily != AddressFamily.InterNetworkV6 || length != 16 || address.ScopeId != 0 || (bytes[0] & 0xe0) != 0x20)
+            return false;
+        return !(bytes[0] == 0x20 && bytes[1] == 0x02)
+            && !(bytes[0] == 0x20 && bytes[1] == 0x01 && (bytes[2] == 0 && bytes[3] <= 0x2f || bytes[2] == 0x0d && bytes[3] == 0xb8))
+            && !(bytes[0] == 0x3f && bytes[1] == 0xff && (bytes[2] & 0xf0) == 0);
     }
 }
 

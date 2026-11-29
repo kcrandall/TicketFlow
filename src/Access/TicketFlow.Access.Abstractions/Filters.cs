@@ -134,6 +134,28 @@ public sealed record NotFilter : AccessFilter
     public AccessFilter Operand { get; }
 }
 
+/// <summary>The row has a team (<see cref="AccessResource.TeamId"/> is not <see langword="null"/>).</summary>
+public sealed record HasTeamFilter : AccessFilter
+{
+    private HasTeamFilter()
+        : base(1)
+    {
+    }
+
+    public static HasTeamFilter Instance { get; } = new();
+}
+
+/// <summary>The row has an inbox (<see cref="AccessResource.InboxId"/> is not <see langword="null"/>).</summary>
+public sealed record HasInboxFilter : AccessFilter
+{
+    private HasInboxFilter()
+        : base(1)
+    {
+    }
+
+    public static HasInboxFilter Instance { get; } = new();
+}
+
 /// <summary>The row's team is in <see cref="Teams"/>; false when the row has no team.</summary>
 public sealed record TeamInFilter : AccessFilter
 {
@@ -289,6 +311,8 @@ public static class AccessFilterEvaluator
         AndFilter and => EvaluateAnd(and.Operands, resource),
         OrFilter or => EvaluateOr(or.Operands, resource),
         NotFilter not => !EvaluateCore(not.Operand, resource),
+        HasTeamFilter => resource.TeamId is not null,
+        HasInboxFilter => resource.InboxId is not null,
         TeamInFilter team => resource.TeamId is { } teamId && team.Teams.Contains(teamId),
         InboxInFilter inbox => resource.InboxId is { } inboxId && inbox.Inboxes.Contains(inboxId),
         AssigneeIsFilter assignee => resource.AssigneeId == assignee.Assignee,

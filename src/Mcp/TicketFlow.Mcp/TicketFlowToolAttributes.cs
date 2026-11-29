@@ -31,6 +31,12 @@ public sealed class TicketFlowToolAttribute(params string[] permissions) : Attri
     /// </summary>
     public bool PrimaryDenyBlocksFallback { get; init; }
 
+    /// <summary>
+    /// When true, the tool's backing service authorizes unconditionally on the workspace resource (no team- or inbox-scoped
+    /// variant exists), so permission probes evaluate at workspace scope rather than across any team/inbox scope.
+    /// </summary>
+    public bool WorkspaceOnly { get; init; }
+
     /// <summary>Permissions that change what the result contains (for example <c>note:read</c> for timelines) without being required.</summary>
     public string[] Optional { get; init; } = [];
 

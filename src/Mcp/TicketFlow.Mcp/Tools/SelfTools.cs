@@ -98,7 +98,7 @@ public sealed class SelfTools(TicketFlowToolContext context)
                 principal is { } known ? Principal(known) : null,
                 principal is not null,
                 [.. tools.Select(item => new ToolDescriptionOutput(item.Name, item.Title, item.ToolsetName, item.Description, item.ReadOnly, item.Destructive, item.Idempotent,
-                    [.. item.Permissions.Select(permission => Permission(permission, probe?.Decisions))], item.AnyOf,
+                    [.. item.Permissions.Select(permission => Permission(permission, item.WorkspaceOnly ? probe?.WorkspaceDecisions : probe?.Decisions))], item.AnyOf,
                     [.. item.OptionalPermissions.Select(permission => Permission(permission, probe?.Decisions))], item.GrantedByBuiltInRoles,
                     probe is { } resolved ? TicketFlowPermissionProbe.Satisfies(item, resolved) : null, registry?.IsEnabled(item) ?? false))]), context.Options.MaximumResultBytes);
         }

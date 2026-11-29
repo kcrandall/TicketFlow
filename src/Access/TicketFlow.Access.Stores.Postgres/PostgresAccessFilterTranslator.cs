@@ -162,6 +162,8 @@ public static class PostgresAccessFilterTranslator
         AndFilter and => Join(and.Operands, " AND ", columns, context, sql),
         OrFilter or => Join(or.Operands, " OR ", columns, context, sql),
         NotFilter not => Negate(not.Operand, columns, context, sql),
+        HasTeamFilter => Present(columns.Team, "team", sql),
+        HasInboxFilter => Present(columns.Inbox, "inbox", sql),
         TeamInFilter team => Membership(columns.Team, "team", team.Teams, static id => id.Value, context, sql),
         InboxInFilter inbox => Membership(columns.Inbox, "inbox", inbox.Inboxes, static id => id.Value, context, sql),
         AssigneeIsFilter assignee => WriteAssignee(assignee, columns, context, sql),
@@ -252,6 +254,14 @@ public static class PostgresAccessFilterTranslator
         var reason = Write(operand, columns, context, sql);
         sql.Append(')');
         return reason;
+    }
+
+    private static string? Present(string? column, string name, StringBuilder sql)
+    {
+        if (column is null)
+            return Missing(name);
+        sql.Append('(').Append(column).Append(" IS NOT NULL)");
+        return null;
     }
 
     private static string? Membership<T>(string? column, string name, IReadOnlySet<T> values, Func<T, string> selector, Context context, StringBuilder sql)

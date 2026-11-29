@@ -97,7 +97,7 @@ public sealed class AccessQueryPlanner : IAccessQueryPlanner
                 continue;
             }
             context ??= await engine.LoadAsync(principal, scope, cancellationToken, forAdministration: anyTenantAllowsOnly).ConfigureAwait(false);
-            if (CanMatchAnyResource(await PlanAsync(query, context, serviceAccount, sensitive, cancellationToken).ConfigureAwait(false)))
+            if (await PlanAsync(query, context, serviceAccount, sensitive, cancellationToken).ConfigureAwait(false) is not DenyAllFilter)
                 held.Add(permission);
         }
         return held;
@@ -132,8 +132,8 @@ public sealed class AccessQueryPlanner : IAccessQueryPlanner
                         break;
                     if (candidate.Role is null || candidate.Includes(permission))
                     {
-                        var denyScope = tenantAllowsOnly ? AllowAllFilter.Instance : ScopeTerm(grant.Scope);
-                        denies.Add(AccessFilters.Not(AccessFilters.And(denyScope, Translate(grant.Condition, context, conditionMode))));
+                        var condition = Translate(grant.Condition, context, conditionMode);
+                        denies.Add(DenyTerm(grant.Scope, condition, isAdmin, tenantAllowsOnly));
                     }
                     break;
                 case GrantEffect.Allow:
@@ -144,7 +144,7 @@ public sealed class AccessQueryPlanner : IAccessQueryPlanner
                     var term = AccessFilters.And(ScopeTerm(grant.Scope), Translate(grant.Condition, context, conditionMode));
                     // Allow terms sit in a positive position under the root conjunction, so an unknown term can never make a row
                     // true and is dropped like false. Deny terms keep unknown: ¬unknown must stay unknown (fail closed).
-                    if (!CanMatchAnyResource(term))
+                    if (!(isAdmin ? CanMatchAnyAdminTarget(term) : CanMatchAnyResource(term)))
                         break;
                     allows.Add(term);
                     usedBreakGlass |= grant.Kind == GrantKind.BreakGlass;
@@ -164,13 +164,34 @@ public sealed class AccessQueryPlanner : IAccessQueryPlanner
             await RecordAsync(query, DenyAllFilter.Instance, false, AccessDenialReason.FilterLimitExceeded, context.Now, cancellationToken).ConfigureAwait(false);
             return DenyAllFilter.Instance;
         }
-        if (!CanMatchAnyResource(filter))
+        if (!(isAdmin ? CanMatchAnyAdminTarget(filter) : CanMatchAnyResource(filter)))
             filter = DenyAllFilter.Instance;
         if (filter is DenyAllFilter)
             usedBreakGlass = false;
         if (sensitive || usedBreakGlass)
             await RecordAsync(query, filter, usedBreakGlass, filter is DenyAllFilter ? AccessDenialReason.NoMatchingGrant : null, context.Now, cancellationToken).ConfigureAwait(false);
         return filter;
+    }
+
+    private static AccessFilter DenyTerm(GrantScope scope, AccessFilter condition, bool isAdmin, bool tenantAllowsOnly)
+    {
+        if (condition is DenyAllFilter)
+            return AllowAllFilter.Instance;
+        if (tenantAllowsOnly)
+            return AccessFilters.Not(condition);
+        if (!isAdmin)
+            return AccessFilters.Not(AccessFilters.And(ScopeTerm(scope), condition));
+        return scope switch
+        {
+            TenantGrantScope => AccessFilters.Not(condition),
+            WorkspaceGrantScope => AccessFilters.Not(condition),
+            TeamGrantScope team => condition is AllowAllFilter
+                ? AccessFilters.And(HasTeamFilter.Instance, AccessFilters.Not(new TeamInFilter([team.Team])))
+                : AccessFilters.Not(AccessFilters.And(AccessFilters.Or(AccessFilters.Not(HasTeamFilter.Instance), new TeamInFilter([team.Team])), condition)),
+            InboxGrantScope inbox => condition is AllowAllFilter
+                ? AccessFilters.And(HasInboxFilter.Instance, AccessFilters.Not(new InboxInFilter([inbox.Inbox])))
+                : AccessFilters.Not(AccessFilters.And(AccessFilters.Or(AccessFilters.Not(HasInboxFilter.Instance), new InboxInFilter([inbox.Inbox])), condition)),
+        };
     }
 
     private static AccessFilter ScopeTerm(GrantScope scope) => scope switch
@@ -212,6 +233,118 @@ public sealed class AccessQueryPlanner : IAccessQueryPlanner
     }
 
     private static bool CanMatchAnyResource(AccessFilter filter) => KleeneRange(filter).CanBeTrue;
+
+    /// <summary>
+    /// Exact satisfiability over the administrative target space produced by <see cref="AccessEngine.Target"/>: Workspace
+    /// (<c>TeamId == null, InboxId == null</c>), Team(<c>t</c>) (<c>TeamId == t, InboxId == null</c>), and Inbox(<c>i</c>)
+    /// (<c>TeamId == null, InboxId == i</c>). Evaluates every equivalence class of mentioned and unmentioned team/inbox targets.
+    /// </summary>
+    private static bool CanMatchAnyAdminTarget(AccessFilter filter)
+    {
+        if (!CanMatchAnyResource(filter))
+            return false;
+        HashSet<TeamId>? teams = null;
+        HashSet<InboxId>? inboxes = null;
+        CollectAdminScopeIds(filter, ref teams, ref inboxes);
+        if (KleeneRangeForAdminTarget(filter, AdminTarget.Workspace).CanBeTrue
+            || KleeneRangeForAdminTarget(filter, AdminTarget.OtherTeam).CanBeTrue
+            || KleeneRangeForAdminTarget(filter, AdminTarget.OtherInbox).CanBeTrue)
+            return true;
+        if (teams is not null)
+            foreach (var team in teams)
+                if (KleeneRangeForAdminTarget(filter, AdminTarget.ForTeam(team)).CanBeTrue)
+                    return true;
+        if (inboxes is not null)
+            foreach (var inbox in inboxes)
+                if (KleeneRangeForAdminTarget(filter, AdminTarget.ForInbox(inbox)).CanBeTrue)
+                    return true;
+        return false;
+    }
+
+    private readonly record struct AdminTarget(bool HasTeam, TeamId? Team, bool HasInbox, InboxId? Inbox)
+    {
+        public static AdminTarget Workspace { get; } = new(false, null, false, null);
+        public static AdminTarget OtherTeam { get; } = new(true, null, false, null);
+        public static AdminTarget OtherInbox { get; } = new(false, null, true, null);
+        public static AdminTarget ForTeam(TeamId team) => new(true, team, false, null);
+        public static AdminTarget ForInbox(InboxId inbox) => new(false, null, true, inbox);
+    }
+
+    private static void CollectAdminScopeIds(AccessFilter filter, ref HashSet<TeamId>? teams, ref HashSet<InboxId>? inboxes)
+    {
+        switch (filter)
+        {
+            case NotFilter not:
+                CollectAdminScopeIds(not.Operand, ref teams, ref inboxes);
+                break;
+            case AndFilter and:
+                for (var i = 0; i < and.Operands.Count; i++)
+                    CollectAdminScopeIds(and.Operands[i], ref teams, ref inboxes);
+                break;
+            case OrFilter or:
+                for (var i = 0; i < or.Operands.Count; i++)
+                    CollectAdminScopeIds(or.Operands[i], ref teams, ref inboxes);
+                break;
+            case TeamInFilter team:
+                if (team.Teams.Count > 0)
+                {
+                    teams ??= [];
+                    foreach (var id in team.Teams)
+                        teams.Add(id);
+                }
+                break;
+            case InboxInFilter inbox:
+                if (inbox.Inboxes.Count > 0)
+                {
+                    inboxes ??= [];
+                    foreach (var id in inbox.Inboxes)
+                        inboxes.Add(id);
+                }
+                break;
+        }
+    }
+
+    private static (bool CanBeTrue, bool CanBeFalse) KleeneRangeForAdminTarget(AccessFilter filter, AdminTarget target) => filter switch
+    {
+        AllowAllFilter => (true, false),
+        DenyAllFilter => (false, true),
+        UnknownFilter => (false, false),
+        ScopeFilter => (true, false),
+        NotFilter not => NegateRange(KleeneRangeForAdminTarget(not.Operand, target)),
+        AndFilter and => AndRangeForAdminTarget(and.Operands, target),
+        OrFilter or => OrRangeForAdminTarget(or.Operands, target),
+        HasTeamFilter => target.HasTeam ? (true, false) : (false, true),
+        HasInboxFilter => target.HasInbox ? (true, false) : (false, true),
+        TeamInFilter team => target.Team is { } teamId && team.Teams.Contains(teamId) ? (true, false) : (false, true),
+        InboxInFilter inbox => target.Inbox is { } inboxId && inbox.Inboxes.Contains(inboxId) ? (true, false) : (false, true),
+        _ => (true, true),
+    };
+
+    private static (bool CanBeTrue, bool CanBeFalse) AndRangeForAdminTarget(IReadOnlyList<AccessFilter> operands, AdminTarget target)
+    {
+        var canBeTrue = true;
+        var canBeFalse = false;
+        for (var i = 0; i < operands.Count; i++)
+        {
+            var range = KleeneRangeForAdminTarget(operands[i], target);
+            canBeTrue &= range.CanBeTrue;
+            canBeFalse |= range.CanBeFalse;
+        }
+        return (canBeTrue, canBeFalse);
+    }
+
+    private static (bool CanBeTrue, bool CanBeFalse) OrRangeForAdminTarget(IReadOnlyList<AccessFilter> operands, AdminTarget target)
+    {
+        var canBeTrue = false;
+        var canBeFalse = true;
+        for (var i = 0; i < operands.Count; i++)
+        {
+            var range = KleeneRangeForAdminTarget(operands[i], target);
+            canBeTrue |= range.CanBeTrue;
+            canBeFalse &= range.CanBeFalse;
+        }
+        return (canBeTrue, canBeFalse);
+    }
 
     /// <summary>Conservative static Kleene bounds: whether <paramref name="filter"/> can ever evaluate to true or false.</summary>
     private static (bool CanBeTrue, bool CanBeFalse) KleeneRange(AccessFilter filter) => filter switch

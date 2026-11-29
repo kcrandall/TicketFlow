@@ -17,7 +17,7 @@ public sealed class AdminTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "admin_get_workspace", Title = "Get workspace settings", ReadOnly = true, Idempotent = true, UseStructuredContent = true, OutputSchemaType = typeof(WorkspaceSettingsOutput))]
     [Description("Reads the workspace settings: name, default locale, time zone and feature toggles.")]
-    [TicketFlowTool(P.WorkspaceRead)]
+    [TicketFlowTool(P.WorkspaceRead, WorkspaceOnly = true)]
     public Task<CallToolResult> GetWorkspace(
         [Description(WorkspaceHelp)] string? workspace = null,
         CancellationToken cancellationToken = default) =>
@@ -100,7 +100,7 @@ public sealed class AdminTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "admin_list_calendars", Title = "List business calendars", ReadOnly = true, Idempotent = true, UseStructuredContent = true, OutputSchemaType = typeof(ToolList<CalendarOutput>))]
     [Description("Lists business calendars with their time zone and schedule (versioned calendar JSON).")]
-    [TicketFlowTool(P.WorkspaceRead, Service = typeof(IBusinessCalendarService))]
+    [TicketFlowTool(P.WorkspaceRead, WorkspaceOnly = true, Service = typeof(IBusinessCalendarService))]
     public Task<CallToolResult> ListCalendars(
         [Description(WorkspaceHelp)] string? workspace = null,
         CancellationToken cancellationToken = default) =>

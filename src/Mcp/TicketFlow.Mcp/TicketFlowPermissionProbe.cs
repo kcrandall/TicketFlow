@@ -7,11 +7,13 @@ namespace TicketFlow.Mcp;
 
 internal readonly record struct TicketFlowPermissionProbeResult(
     IReadOnlyDictionary<string, bool?> Decisions,
-    IReadOnlySet<string> ExplicitlyDenied)
+    IReadOnlySet<string> ExplicitlyDenied,
+    IReadOnlyDictionary<string, bool?> WorkspaceDecisions)
 {
     public static TicketFlowPermissionProbeResult Empty { get; } = new(
         new Dictionary<string, bool?>(StringComparer.Ordinal),
-        new HashSet<string>(StringComparer.Ordinal));
+        new HashSet<string>(StringComparer.Ordinal),
+        new Dictionary<string, bool?>(StringComparer.Ordinal));
 }
 
 /// <summary>
@@ -30,11 +32,13 @@ internal static class TicketFlowPermissionProbe
     /// </summary>
     public static async Task<IReadOnlyDictionary<string, bool?>> ProbeAsync(IServiceProvider services, PrincipalRef principal, IEnumerable<string> permissions,
         bool includeSensitive, CancellationToken cancellationToken) =>
-        (await DecideAsync(services, principal, permissions, fallbackGroups: null, includeSensitive, anyScope: true, cancellationToken).ConfigureAwait(false)).Decisions;
+        (await DecideAsync(services, principal, permissions, workspaceOnlyPermissions: null, fallbackGroups: null, includeSensitive, anyScope: true, cancellationToken).ConfigureAwait(false)).Decisions;
 
     /// <summary>
-    /// Probes permissions for <paramref name="tools"/> and also records workspace-level <see cref="AccessDenialReason.ExplicitDeny"/>
-    /// status for primary permissions of tools whose <see cref="TicketFlowToolDescriptor.PrimaryDenyBlocksFallback"/> is true.
+    /// Probes permissions for <paramref name="tools"/>: evaluates <see cref="TicketFlowToolDescriptor.WorkspaceOnly"/> tools at
+    /// workspace scope, other tools across any scope via <see cref="IAccessQueryPlanner"/>, and records workspace-level
+    /// <see cref="AccessDenialReason.ExplicitDeny"/> status for primary permissions of tools whose
+    /// <see cref="TicketFlowToolDescriptor.PrimaryDenyBlocksFallback"/> is true.
     /// </summary>
     public static Task<TicketFlowPermissionProbeResult> ProbeForToolsAsync(
         IServiceProvider services,
@@ -45,11 +49,22 @@ internal static class TicketFlowPermissionProbe
         CancellationToken cancellationToken)
     {
         var permissions = new List<string>();
+        List<string>? workspaceOnlyPermissions = null;
         Dictionary<string, HashSet<string>>? fallbackGroups = null;
         foreach (var tool in tools)
         {
-            for (var i = 0; i < tool.Permissions.Count; i++)
-                permissions.Add(tool.Permissions[i]);
+            if (tool.WorkspaceOnly)
+            {
+                if (tool.Permissions.Count > 0)
+                {
+                    workspaceOnlyPermissions ??= [];
+                    for (var i = 0; i < tool.Permissions.Count; i++)
+                        workspaceOnlyPermissions.Add(tool.Permissions[i]);
+                }
+            }
+            else
+                for (var i = 0; i < tool.Permissions.Count; i++)
+                    permissions.Add(tool.Permissions[i]);
             if (includeOptional)
                 for (var i = 0; i < tool.OptionalPermissions.Count; i++)
                     permissions.Add(tool.OptionalPermissions[i]);
@@ -63,20 +78,21 @@ internal static class TicketFlowPermissionProbe
                     fallbacks.Add(tool.Permissions[i]);
             }
         }
-        return permissions.Count == 0
+        return permissions.Count == 0 && (workspaceOnlyPermissions is null || workspaceOnlyPermissions.Count == 0)
             ? Task.FromResult(TicketFlowPermissionProbeResult.Empty)
-            : DecideAsync(services, principal, permissions, fallbackGroups, includeSensitive, anyScope: true, cancellationToken);
+            : DecideAsync(services, principal, permissions, workspaceOnlyPermissions, fallbackGroups, includeSensitive, anyScope: true, cancellationToken);
     }
 
     /// <summary>Workspace-level decisions only (narrower team/inbox grants are not reflected).</summary>
     public static async Task<IReadOnlyDictionary<string, bool?>> WorkspaceAsync(IServiceProvider services, PrincipalRef principal, IEnumerable<string> permissions,
         bool includeSensitive, CancellationToken cancellationToken) =>
-        (await DecideAsync(services, principal, permissions, fallbackGroups: null, includeSensitive, anyScope: false, cancellationToken).ConfigureAwait(false)).Decisions;
+        (await DecideAsync(services, principal, permissions, workspaceOnlyPermissions: null, fallbackGroups: null, includeSensitive, anyScope: false, cancellationToken).ConfigureAwait(false)).Decisions;
 
     private static async Task<TicketFlowPermissionProbeResult> DecideAsync(
         IServiceProvider services,
         PrincipalRef principal,
         IEnumerable<string> permissions,
+        IReadOnlyList<string>? workspaceOnlyPermissions,
         Dictionary<string, HashSet<string>>? fallbackGroups,
         bool includeSensitive,
         bool anyScope,
@@ -86,38 +102,37 @@ internal static class TicketFlowPermissionProbe
         var explicitlyDenied = new HashSet<string>(StringComparer.Ordinal);
         var evaluator = services.GetService<IAccessEvaluator>();
         var catalog = services.GetService<IPermissionCatalog>();
-        var probe = new List<Permission>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var value in permissions)
+        var planner = anyScope ? services.GetService<IAccessQueryPlanner>() : null;
+        if (planner is null)
         {
-            if (!seen.Add(value))
-                continue;
-            if (evaluator is null || catalog is null)
-            {
-                result[value] = null;
-                continue;
-            }
-            var permission = new Permission(value);
-            if (catalog.Find(permission) is not { } definition)
-                result[value] = false;
-            else if (definition.IsSensitive && !includeSensitive)
-                result[value] = null;
-            else
-                probe.Add(permission);
+            var combined = workspaceOnlyPermissions is null or { Count: 0 }
+                ? permissions
+                : permissions.Concat(workspaceOnlyPermissions);
+            var probe = PrepareProbe(combined, evaluator, catalog, includeSensitive, result);
+            if (evaluator is not null && probe.Count > 0)
+                await EvaluateAtWorkspaceAsync(evaluator, principal, probe, result, explicitlyDenied, cancellationToken).ConfigureAwait(false);
+            return new(result, explicitlyDenied, result);
         }
-        if (evaluator is null || probe.Count == 0)
-            return new(result, explicitlyDenied);
-        if (anyScope && services.GetService<IAccessQueryPlanner>() is { } planner)
+
+        var anyScopeProbe = PrepareProbe(permissions, evaluator, catalog, includeSensitive, result);
+        var workspaceDecisions = new Dictionary<string, bool?>(StringComparer.Ordinal);
+        var workspaceProbe = workspaceOnlyPermissions is { Count: > 0 }
+            ? PrepareProbe(workspaceOnlyPermissions, evaluator, catalog, includeSensitive, workspaceDecisions)
+            : null;
+        if (evaluator is null)
+            return new(result, explicitlyDenied, workspaceDecisions);
+
+        if (anyScopeProbe.Count > 0)
         {
-            if (probe.Count <= Batch)
+            if (anyScopeProbe.Count <= Batch)
             {
-                var held = await planner.HeldAnywhereAsync(principal, principal.Scope, probe, cancellationToken).ConfigureAwait(false);
-                for (var i = 0; i < probe.Count; i++)
-                    result[probe[i].Value] = held.Contains(probe[i]);
+                var held = await planner.HeldAnywhereAsync(principal, principal.Scope, anyScopeProbe, cancellationToken).ConfigureAwait(false);
+                for (var i = 0; i < anyScopeProbe.Count; i++)
+                    result[anyScopeProbe[i].Value] = held.Contains(anyScopeProbe[i]);
             }
             else
             {
-                var chunks = probe.Chunk(Batch).ToArray();
+                var chunks = anyScopeProbe.Chunk(Batch).ToArray();
                 var tasks = new Task<IReadOnlySet<Permission>>[chunks.Length];
                 for (var i = 0; i < chunks.Length; i++)
                     tasks[i] = planner.HeldAnywhereAsync(principal, principal.Scope, chunks[i], cancellationToken);
@@ -130,10 +145,62 @@ internal static class TicketFlowPermissionProbe
                         result[chunk[j].Value] = held.Contains(chunk[j]);
                 }
             }
-            if (fallbackGroups is not null)
-                await CheckPrimaryExplicitDeniesAsync(evaluator, principal, result, fallbackGroups, explicitlyDenied, cancellationToken).ConfigureAwait(false);
-            return new(result, explicitlyDenied);
         }
+
+        HashSet<string>? workspaceEvaluated = null;
+        if (workspaceProbe is { Count: > 0 })
+        {
+            await EvaluateAtWorkspaceAsync(evaluator, principal, workspaceProbe, workspaceDecisions, explicitlyDenied, cancellationToken).ConfigureAwait(false);
+            if (fallbackGroups is not null)
+            {
+                workspaceEvaluated = new HashSet<string>(workspaceProbe.Count, StringComparer.Ordinal);
+                for (var i = 0; i < workspaceProbe.Count; i++)
+                    workspaceEvaluated.Add(workspaceProbe[i].Value);
+            }
+        }
+
+        if (fallbackGroups is not null)
+            await CheckPrimaryExplicitDeniesAsync(evaluator, principal, result, fallbackGroups, workspaceEvaluated, explicitlyDenied, cancellationToken).ConfigureAwait(false);
+        return new(result, explicitlyDenied, workspaceDecisions);
+    }
+
+    private static List<Permission> PrepareProbe(
+        IEnumerable<string> permissions,
+        IAccessEvaluator? evaluator,
+        IPermissionCatalog? catalog,
+        bool includeSensitive,
+        Dictionary<string, bool?> target)
+    {
+        var probe = new List<Permission>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var value in permissions)
+        {
+            if (!seen.Add(value))
+                continue;
+            if (evaluator is null || catalog is null)
+            {
+                target[value] = null;
+                continue;
+            }
+            var permission = new Permission(value);
+            if (catalog.Find(permission) is not { } definition)
+                target[value] = false;
+            else if (definition.IsSensitive && !includeSensitive)
+                target[value] = null;
+            else
+                probe.Add(permission);
+        }
+        return probe;
+    }
+
+    private static async Task EvaluateAtWorkspaceAsync(
+        IAccessEvaluator evaluator,
+        PrincipalRef principal,
+        List<Permission> probe,
+        Dictionary<string, bool?> target,
+        HashSet<string> explicitlyDenied,
+        CancellationToken cancellationToken)
+    {
         var resource = WorkspaceResources.Workspace(principal.Scope);
         if (probe.Count <= Batch)
         {
@@ -141,11 +208,11 @@ internal static class TicketFlowPermissionProbe
             for (var i = 0; i < probe.Count; i++)
             {
                 var decision = await context.DecideAsync(probe[i], resource, cancellationToken).ConfigureAwait(false);
-                result[probe[i].Value] = decision.IsPermitted;
+                target[probe[i].Value] = decision.IsPermitted;
                 if (decision is AccessDenied { Reason: AccessDenialReason.ExplicitDeny })
                     explicitlyDenied.Add(probe[i].Value);
             }
-            return new(result, explicitlyDenied);
+            return;
         }
         var workspaceChunks = probe.Chunk(Batch).ToArray();
         var contextTasks = new Task<IAccessDecisionContext>[workspaceChunks.Length];
@@ -159,12 +226,11 @@ internal static class TicketFlowPermissionProbe
             for (var j = 0; j < chunk.Length; j++)
             {
                 var decision = await context.DecideAsync(chunk[j], resource, cancellationToken).ConfigureAwait(false);
-                result[chunk[j].Value] = decision.IsPermitted;
+                target[chunk[j].Value] = decision.IsPermitted;
                 if (decision is AccessDenied { Reason: AccessDenialReason.ExplicitDeny })
                     explicitlyDenied.Add(chunk[j].Value);
             }
         }
-        return new(result, explicitlyDenied);
     }
 
     private static async Task CheckPrimaryExplicitDeniesAsync(
@@ -172,12 +238,15 @@ internal static class TicketFlowPermissionProbe
         PrincipalRef principal,
         Dictionary<string, bool?> decisions,
         Dictionary<string, HashSet<string>> fallbackGroups,
+        HashSet<string>? alreadyWorkspaceEvaluated,
         HashSet<string> explicitlyDenied,
         CancellationToken cancellationToken)
     {
         AccessResource? workspaceTarget = null;
         foreach (var (primary, fallbacks) in fallbackGroups)
         {
+            if (alreadyWorkspaceEvaluated?.Contains(primary) == true)
+                continue;
             var primaryDecision = decisions.GetValueOrDefault(primary);
             if (primaryDecision is null)
                 continue;
@@ -201,7 +270,7 @@ internal static class TicketFlowPermissionProbe
     /// <summary>Whether the probed decisions satisfy a tool: true, false or <see langword="null"/> (undetermined).</summary>
     public static bool? Satisfies(TicketFlowToolDescriptor tool, TicketFlowPermissionProbeResult probe)
     {
-        var decisions = probe.Decisions;
+        var decisions = tool.WorkspaceOnly ? probe.WorkspaceDecisions : probe.Decisions;
         var count = tool.Permissions.Count;
         if (count == 0)
             return true;

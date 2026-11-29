@@ -6,5 +6,6 @@
     <PackageReference Include="MailKit" />
     <ProjectReference Include="../TicketFlow.Channels.Abstractions/TicketFlow.Channels.Abstractions.csproj" />
     <ProjectReference Include="../../TicketFlow.Core/TicketFlow.Core.csproj" />
+    <InternalsVisibleTo Include="TicketFlow.Channels.Mailbox.Tests" />
   </ItemGroup>
 </Project>

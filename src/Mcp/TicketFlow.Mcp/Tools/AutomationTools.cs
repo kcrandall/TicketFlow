@@ -18,7 +18,7 @@ public sealed class AutomationTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "automation_list_rules", Title = "List automation rules", ReadOnly = true, Idempotent = true, UseStructuredContent = true, OutputSchemaType = typeof(ToolList<AutomationRuleOutput>))]
     [Description("Lists automation rules (name, enabled, priority) with their versioned definition JSON.")]
-    [TicketFlowTool(P.AutomationRead)]
+    [TicketFlowTool(P.AutomationRead, WorkspaceOnly = true)]
     public Task<CallToolResult> ListRules(
         [Description(WorkspaceHelp)] string? workspace = null,
         CancellationToken cancellationToken = default) =>
@@ -27,7 +27,7 @@ public sealed class AutomationTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "automation_create_rule", Title = "Create automation rule", Destructive = false, Idempotent = false, UseStructuredContent = true, OutputSchemaType = typeof(AutomationRuleOutput))]
     [Description("Creates an automation rule from its versioned v1 definition JSON (sensitive: rules act with the automation client's grants).")]
-    [TicketFlowTool(P.AutomationManage)]
+    [TicketFlowTool(P.AutomationManage, WorkspaceOnly = true)]
     public Task<CallToolResult> CreateRule(
         [Description("Rule id.")] string ruleId,
         [Description("Versioned rule definition JSON (same format as automation_list_rules).")] string definitionJson,
@@ -38,7 +38,7 @@ public sealed class AutomationTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "automation_update_rule", Title = "Update automation rule", Destructive = true, Idempotent = true, UseStructuredContent = true, OutputSchemaType = typeof(AutomationRuleOutput))]
     [Description("Replaces an automation rule (fenced on expectedRevision) from its versioned v1 definition JSON.")]
-    [TicketFlowTool(P.AutomationManage)]
+    [TicketFlowTool(P.AutomationManage, WorkspaceOnly = true)]
     public Task<CallToolResult> UpdateRule(
         [Description("Rule id.")] string ruleId,
         [Description("Current rule revision.")] long expectedRevision,
@@ -50,7 +50,7 @@ public sealed class AutomationTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "automation_delete_rule", Title = "Delete automation rule", Destructive = true, Idempotent = false, UseStructuredContent = true, OutputSchemaType = typeof(AutomationRuleOutput))]
     [Description("Deletes an automation rule (fenced on expectedRevision).")]
-    [TicketFlowTool(P.AutomationManage)]
+    [TicketFlowTool(P.AutomationManage, WorkspaceOnly = true)]
     public Task<CallToolResult> DeleteRule(
         [Description("Rule id.")] string ruleId,
         [Description("Current rule revision.")] long expectedRevision,
@@ -97,7 +97,7 @@ public sealed class AutomationTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "macros_list", Title = "List macros", ReadOnly = true, Idempotent = true, UseStructuredContent = true, OutputSchemaType = typeof(ToolList<MacroOutput>))]
     [Description("Lists shared macros plus the caller's personal macros.")]
-    [TicketFlowTool(P.MacroRun, Service = typeof(IMacroService))]
+    [TicketFlowTool(P.MacroRun, WorkspaceOnly = true, Service = typeof(IMacroService))]
     public Task<CallToolResult> ListMacros(
         [Description(WorkspaceHelp)] string? workspace = null,
         CancellationToken cancellationToken = default) =>
@@ -106,7 +106,7 @@ public sealed class AutomationTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "macros_create", Title = "Create macro", Destructive = false, Idempotent = false, UseStructuredContent = true, OutputSchemaType = typeof(MacroOutput))]
     [Description("Creates a shared (macro:manage) or personal (macro:run) macro from its versioned v1 definition JSON.")]
-    [TicketFlowTool(P.MacroManage, P.MacroRun, AnyOf = true, Service = typeof(IMacroService))]
+    [TicketFlowTool(P.MacroManage, P.MacroRun, AnyOf = true, WorkspaceOnly = true, Service = typeof(IMacroService))]
     public Task<CallToolResult> CreateMacro(
         [Description("Macro id.")] string macroId,
         [Description("Versioned macro definition JSON (same format as macros_list).")] string definitionJson,
@@ -117,7 +117,7 @@ public sealed class AutomationTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "macros_update", Title = "Update macro", Destructive = true, Idempotent = true, UseStructuredContent = true, OutputSchemaType = typeof(MacroOutput))]
     [Description("Replaces a macro (fenced on expectedRevision) from its versioned v1 definition JSON.")]
-    [TicketFlowTool(P.MacroManage, P.MacroRun, AnyOf = true, Service = typeof(IMacroService))]
+    [TicketFlowTool(P.MacroManage, P.MacroRun, AnyOf = true, WorkspaceOnly = true, Service = typeof(IMacroService))]
     public Task<CallToolResult> UpdateMacro(
         [Description("Macro id.")] string macroId,
         [Description("Current macro revision.")] long expectedRevision,
@@ -129,7 +129,7 @@ public sealed class AutomationTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "macros_delete", Title = "Delete macro", Destructive = true, Idempotent = false, UseStructuredContent = true, OutputSchemaType = typeof(MacroOutput))]
     [Description("Deletes a macro (fenced on expectedRevision).")]
-    [TicketFlowTool(P.MacroManage, P.MacroRun, AnyOf = true, Service = typeof(IMacroService))]
+    [TicketFlowTool(P.MacroManage, P.MacroRun, AnyOf = true, WorkspaceOnly = true, Service = typeof(IMacroService))]
     public Task<CallToolResult> DeleteMacro(
         [Description("Macro id.")] string macroId,
         [Description("Current macro revision.")] long expectedRevision,
@@ -169,7 +169,7 @@ public sealed class AutomationTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "canned_responses_create", Title = "Create canned response", Destructive = false, Idempotent = false, UseStructuredContent = true, OutputSchemaType = typeof(CannedResponseOutput))]
     [Description("Creates a canned response from its versioned v1 definition JSON.")]
-    [TicketFlowTool(P.CannedResponseManage, Service = typeof(ICannedResponseService))]
+    [TicketFlowTool(P.CannedResponseManage, WorkspaceOnly = true, Service = typeof(ICannedResponseService))]
     public Task<CallToolResult> CreateCannedResponse(
         [Description("Canned response id.")] string responseId,
         [Description("Versioned canned response definition JSON.")] string definitionJson,
@@ -180,7 +180,7 @@ public sealed class AutomationTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "canned_responses_update", Title = "Update canned response", Destructive = true, Idempotent = true, UseStructuredContent = true, OutputSchemaType = typeof(CannedResponseOutput))]
     [Description("Replaces a canned response (fenced on expectedRevision) from its versioned v1 definition JSON.")]
-    [TicketFlowTool(P.CannedResponseManage, Service = typeof(ICannedResponseService))]
+    [TicketFlowTool(P.CannedResponseManage, WorkspaceOnly = true, Service = typeof(ICannedResponseService))]
     public Task<CallToolResult> UpdateCannedResponse(
         [Description("Canned response id.")] string responseId,
         [Description("Current canned response revision.")] long expectedRevision,
@@ -192,7 +192,7 @@ public sealed class AutomationTools(TicketFlowToolContext context)
 
     [McpServerTool(Name = "canned_responses_delete", Title = "Delete canned response", Destructive = true, Idempotent = false, UseStructuredContent = true, OutputSchemaType = typeof(CannedResponseOutput))]
     [Description("Deletes a canned response (fenced on expectedRevision).")]
-    [TicketFlowTool(P.CannedResponseManage, Service = typeof(ICannedResponseService))]
+    [TicketFlowTool(P.CannedResponseManage, WorkspaceOnly = true, Service = typeof(ICannedResponseService))]
     public Task<CallToolResult> DeleteCannedResponse(
         [Description("Canned response id.")] string responseId,
         [Description("Current canned response revision.")] long expectedRevision,

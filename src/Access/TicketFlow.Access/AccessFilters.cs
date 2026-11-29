@@ -10,6 +10,8 @@ public static class AccessFilters
     {
         ArgumentNullException.ThrowIfNull(items);
         var operands = new List<AccessFilter>();
+        var hasTeam = false;
+        var hasInbox = false;
         foreach (var item in items)
         {
             ArgumentNullException.ThrowIfNull(item, nameof(items));
@@ -18,9 +20,10 @@ public static class AccessFilters
             if (item is AllowAllFilter)
                 continue;
             if (item is AndFilter nested)
-                operands.AddRange(nested.Operands);
+                for (var i = 0; i < nested.Operands.Count; i++)
+                    AddAndOperand(operands, nested.Operands[i], ref hasTeam, ref hasInbox);
             else
-                operands.Add(item);
+                AddAndOperand(operands, item, ref hasTeam, ref hasInbox);
         }
         operands = CoalesceNegated(operands);
         return operands.Count switch
@@ -66,6 +69,23 @@ public static class AccessFilters
         if (item is UnknownFilter)
             return UnknownFilter.Instance;
         return item is NotFilter not ? not.Operand : new NotFilter(item);
+    }
+
+    private static void AddAndOperand(List<AccessFilter> operands, AccessFilter operand, ref bool hasTeam, ref bool hasInbox)
+    {
+        if (operand is HasTeamFilter)
+        {
+            if (hasTeam)
+                return;
+            hasTeam = true;
+        }
+        else if (operand is HasInboxFilter)
+        {
+            if (hasInbox)
+                return;
+            hasInbox = true;
+        }
+        operands.Add(operand);
     }
 
     private static List<AccessFilter> CoalesceNegated(List<AccessFilter> operands) =>

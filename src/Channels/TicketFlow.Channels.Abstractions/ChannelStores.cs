@@ -192,8 +192,21 @@ public enum ChannelWriteRejection
 /// </summary>
 public interface IChannelEndpointStore
 {
-    /// <summary>Atomically records or returns the original reception time for an unmatched receipt.</summary>
+    /// <summary>
+    /// Atomically records or returns the original reception time for an unmatched receipt. Records are retained only for correlation
+    /// grace; prune them with <see cref="PruneReceiptTimesAsync"/>. A bounded store may evict its oldest records instead of refusing new ones.
+    /// </summary>
     Task<DateTimeOffset> GetOrAddReceiptTimeAsync(TicketScope scope, string receiptKey, DateTimeOffset now, CancellationToken cancellationToken = default);
+
+    public const int MaximumReceiptPrune = 1000;
+
+    /// <summary>
+    /// Retention for <see cref="GetOrAddReceiptTimeAsync"/>: deletes up to <paramref name="limit"/> (1-<see cref="MaximumReceiptPrune"/>)
+    /// receipt records first seen before <paramref name="before"/>, oldest first — confined to <paramref name="scope"/> when supplied
+    /// (pass <see cref="DateTimeOffset.MaxValue"/> to purge a scope), otherwise across every scope including records written before
+    /// receipts carried their scope. Returns the number deleted.
+    /// </summary>
+    Task<int> PruneReceiptTimesAsync(TicketScope? scope, DateTimeOffset before, int limit, CancellationToken cancellationToken = default);
 
     public const int MaximumPrefixMatches = 100;
 

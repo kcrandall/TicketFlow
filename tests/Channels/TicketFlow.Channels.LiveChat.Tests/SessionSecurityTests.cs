@@ -77,6 +77,37 @@ public sealed class SessionSecurityTests
     }
 
     [TestMethod]
+    public async Task AGraceWindowPreviousTokenCanStillChatButNeverRotateOrElevateTheSession()
+    {
+        await using var host = await CreateAsync(options: options => { options.TokenRotationInterval = TimeSpan.FromHours(1); options.TokenRotationGrace = TimeSpan.FromMinutes(5); });
+        var grant = await host.StartAsync();
+        host.Host.Clock.Advance(TimeSpan.FromHours(2));
+        var rotated = Value(await host.Visitors.RotateTokenAsync(Value(await host.Visitors.AuthenticateAsync(host.Partition, grant.Token, Origin))));
+        Assert.IsNotNull(rotated.Token);
+
+        // The superseded token still authenticates during the grace window for ordinary reads and messages.
+        var stale = Value(await host.Visitors.AuthenticateAsync(host.Partition, grant.Token, Origin));
+        Assert.IsFalse(stale.RotationRecommended);
+        var accepted = Value(await host.Visitors.SendMessageAsync(stale, new VisitorMessageDraft("c1", "still here")));
+        Assert.IsNotNull(Value(await host.Visitors.ReadMessagesAsync(stale, accepted.Conversation)));
+
+        // ...but it can never rotate the session (minting a token for itself) or elevate its identity, even once rotation is due again.
+        var before = rotated.Context.Session.Revision;
+        Assert.AreEqual(LiveChatRefusal.Unauthenticated, Refusal(await host.Visitors.RotateTokenAsync(stale)));
+        Assert.AreEqual(LiveChatRefusal.Unauthenticated, Refusal(await host.Visitors.IdentifyAsync(stale,
+            new HmacVisitorIdentification("user-42", VisitorIdentityHmac.Compute(Secret, "user-42")))));
+        host.Host.Clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.AreEqual(LiveChatRefusal.Unauthenticated, Refusal(await host.Visitors.RotateTokenAsync(Value(await host.Visitors.AuthenticateAsync(host.Partition, grant.Token, Origin)))));
+
+        // The current holder is never locked out.
+        var current = Value(await host.Visitors.AuthenticateAsync(host.Partition, rotated.Token, Origin));
+        Assert.AreEqual(before, current.Session.Revision, "Refused rotations write nothing.");
+        Assert.IsTrue(VisitorSessionTokens.VerifyCurrent(current.Session.Session, VisitorSessionTokens.Parse(rotated.Token)!.Value.SecretHash));
+        Assert.IsFalse(VisitorSessionTokens.VerifyCurrent(current.Session.Session, VisitorSessionTokens.Parse(grant.Token)!.Value.SecretHash),
+            "The grace-window previous token is never the current token.");
+    }
+
+    [TestMethod]
     public async Task ConcurrentTabsDoNotRotateTwice()
     {
         await using var host = await CreateAsync(options: options => options.TokenRotationInterval = TimeSpan.FromHours(1));

@@ -171,7 +171,10 @@ public static class TicketFlowAccessAuthenticationExtensions
 
                 var scope = resolveScope is not null
                     ? await resolveScope(httpContext).ConfigureAwait(false)
-                    : TicketFlowClaimsScopeResolver.FromClaims(httpContext, defaultScope);
+                    : TicketFlowClaimsScopeResolver.FromPrincipal(
+                        httpContext.User,
+                        defaultScope,
+                        httpContext.RequestServices.GetService<IOptions<ClaimsPrincipalResolverOptions>>()?.Value.AuthenticationTypes);
                 if (scope is null)
                     return Results.BadRequest(new { error = "TicketFlow scope could not be resolved." });
 

@@ -108,6 +108,10 @@ constant number of store calls.
   label, priority, status, assignment and attribute writes are idempotent, so no action is duplicated. A `Running` record found at the
   start of a run is taken over compare-and-set (a revision bump) before it is resumed — the loser of a race skips it — and a record a
   concurrent runner has just begun is left to that runner. A runner that loses a progress write stops; the next delivery resumes.
+  A `Running` record written before action plans were persisted has no plan to resume deterministically: once its lease (or, without
+  one, a lease length since it started) has passed it is finished as `Failed` — finished outcomes kept, every unfinished action
+  recorded as `AutomationActionFailed("plan-missing")` — so the occurrence is acknowledged instead of retried until dead-lettered,
+  and lower-priority rules run. `Failed` records are never re-run and do not stop processing.
 - **Cause metadata.** Events written by the automation client carry it as their timeline actor. Every sequence an execution produces
   (actions and its `automation.applied` marker — `{"v":1,"rule","execution","trigger","depth","applied","skipped","refused","failed"}`)
   is written to the cause index (`IAutomationExecutionStore.FindCauseAsync`) atomically with the execution record. The outbox delivers
@@ -136,7 +140,14 @@ most recently active conversations with the listed statuses through `IConversati
 planned `conversation:read` filter inside the query, and runs the rule per conversation with the trigger key `sched:<slot>` (one
 execution per conversation and slot). The next run is the first fire after `max(slot, now)`, so missed slots coalesce. A run with
 failures is released for `ScheduleRetryDelay`; if the release is refused (lease expired or fence moved) the run counts as lost and the
-timer is claimable again once its lease expires. Rule writes reschedule the timer and bump its fence.
+timer is claimable again once its lease expires. Rule writes reschedule the timer and bump its fence. Each rule's run resumes only
+its own interrupted records, so two scheduled rules sharing a slot never adopt, wait on or are stopped by each other's records.
+
+Scheduled slots and contact changes are not redelivered, so every `RunOnceAsync` (and every `CatchUpAsync`, for its scope) ends or
+starts with a recovery pass over `IAutomationExecutionStore.FindInterruptedAsync`: up to 100 `sched:`/`contact:` records whose lease
+expired are resumed from their persisted plans even when the rule was since disabled, changed or removed, or the conversation no
+longer matches (closed, status changed). A recovered record whose conversation is gone or unreadable is finished as `Failed`
+(`conversation-unavailable`); a pre-plan record is failed as above. `AutomationScheduleRunResult.Recovered` counts finished records.
 
 ## Contact updates
 
@@ -227,7 +238,7 @@ locks; schedule timers indexed on `next_run_at` and claimed with `FOR UPDATE SKI
 
 The execution log and cause index grow with every execution. Hosts call `IAutomationExecutionStore.PurgeAsync(before, limit)`
 periodically (for example daily, with a cutoff well beyond the outbox retention and replay window): it deletes, store-wide, up to
-`limit` finished (completed or suppressed) records started before the cutoff together with their cause-index rows. `Running` records
+`limit` finished (completed, suppressed or failed) records started before the cutoff together with their cause-index rows. `Running` records
 are kept. PostgreSQL deletes in `FOR UPDATE SKIP LOCKED` batches, so concurrent purgers and runners never block each other. After a
 purge an old trigger can execute again if its event is redelivered, so keep the cutoff older than any redelivery window.
 

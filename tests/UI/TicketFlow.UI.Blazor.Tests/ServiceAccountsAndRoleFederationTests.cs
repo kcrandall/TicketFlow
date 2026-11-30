@@ -891,6 +891,42 @@ public sealed partial class ServiceAccountsAndRoleFederationTests
         }
     }
 
+    [TestMethod]
+    public async Task UiSessionNeverReadsRolesProviderOrDisplayClaimsFromAnUnauthenticatedSecondaryIdentity()
+    {
+        var partition = new AccessPartition("t1", "p1", "prod", "app1");
+        var workspace = new WorkspaceId("ws1");
+        var services = new ServiceCollection();
+        services.AddTicketFlow()
+            .AddAccessControl()
+            .AddInMemoryAccessStores()
+            .AddTicketFlowEndpoints(o => o.Partition = partition)
+            .AddTicketFlowBlazorUI(o => o.Workspace = workspace);
+        services.AddScoped<ITicketFlowPrincipalResolver, StaffMappedResolver>();
+
+        await using var provider = services.BuildServiceProvider();
+        using var serviceScope = provider.CreateScope();
+        var user = new System.Security.Claims.ClaimsPrincipal(new System.Security.Claims.ClaimsIdentity(
+            [new System.Security.Claims.Claim("sub", "6f9619ff-8b86-d011-b42d-00cf4fc964ff")], "IdentityFlow.Cookie"));
+        user.AddIdentity(new System.Security.Claims.ClaimsIdentity(
+        [
+            new System.Security.Claims.Claim("role", "admin"),
+            new System.Security.Claims.Claim("idp", "evil-idp"),
+            new System.Security.Claims.Claim("display_name", "Mallory"),
+            new System.Security.Claims.Claim("email", "mallory@example.test"),
+        ]));
+        var http = new Microsoft.AspNetCore.Http.DefaultHttpContext { RequestServices = serviceScope.ServiceProvider, User = user };
+
+        var session = await TicketFlow.UI.Blazor.Infrastructure.TicketFlowUISession.ResolvePrincipalAsync(http);
+
+        Assert.AreEqual(TicketFlow.UI.Blazor.Infrastructure.UiSessionState.Ready, session.State);
+        var principal = Assert.IsInstanceOfType<UserPrincipal>(session.Principal);
+        Assert.IsEmpty(principal.ExternalRoles, "Roles on an unauthenticated secondary identity must never be federated.");
+        Assert.IsNull(principal.IdentityProvider);
+        Assert.AreNotEqual("Mallory", session.DisplayName);
+        Assert.IsNull(session.Email);
+    }
+
     private sealed class NullReturningResolver : ITicketFlowPrincipalResolver
     {
         public ValueTask<PrincipalRef?> ResolveAsync(Microsoft.AspNetCore.Http.HttpContext httpContext, TicketScope scope, CancellationToken cancellationToken = default) =>

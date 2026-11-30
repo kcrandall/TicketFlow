@@ -91,5 +91,7 @@ public static class PostgresAutomationMigrations
         CREATE INDEX tf_automation_macros_visibility ON tf_automation_macros (scope_key, visibility, owner_id, macro_id);
         """), new(4, "running-execution-lookup", """
         CREATE INDEX tf_automation_executions_running ON tf_automation_executions (conversation_key, trigger_key) WHERE NOT finished;
+        """), new(5, "interrupted-execution-recovery", """
+        CREATE INDEX tf_automation_executions_unfinished ON tf_automation_executions (started_at, execution_id) WHERE NOT finished;
         """)]);
 }

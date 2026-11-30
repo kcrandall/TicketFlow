@@ -70,6 +70,13 @@ public enum AutomationExecutionStatus
 
     /// <summary>Not executed because a loop guard tripped; see <see cref="AutomationExecution.Suppression"/>.</summary>
     Suppressed = 3,
+
+    /// <summary>
+    /// Abandoned before every planned action finished (for example an interrupted pre-upgrade record without a persisted action plan, or
+    /// a recovered record whose conversation is no longer readable). <see cref="AutomationExecution.Outcomes"/> keeps the actions that did
+    /// finish; every unfinished action is recorded as <see cref="AutomationActionFailed"/> with the abandonment reason. Never re-run.
+    /// </summary>
+    Failed = 4,
 }
 
 /// <summary>Loop guards. Persisted numerically; never renumber.</summary>
@@ -187,12 +194,29 @@ public sealed record AutomationExecution
         { Plan = Plan, RuleRevision = RuleRevision };
     }
 
+    /// <summary>
+    /// Finishes a running execution as <see cref="AutomationExecutionStatus.Failed"/>: finished outcomes are kept and every unfinished action
+    /// is recorded as <see cref="AutomationActionFailed"/> with <paramref name="reason"/>. No marker is attached.
+    /// </summary>
+    public AutomationExecution Fail(DateTimeOffset failedAt, string reason)
+    {
+        if (Status != AutomationExecutionStatus.Running)
+            throw new InvalidOperationException("Only running executions can fail.");
+        var failure = new AutomationActionOutcome(new AutomationActionFailed(reason));
+        var outcomes = new List<AutomationActionOutcome>(ActionCount);
+        outcomes.AddRange(Outcomes);
+        while (outcomes.Count < ActionCount)
+            outcomes.Add(failure);
+        return new AutomationExecution(Id, Rule, Conversation, TriggerKey, EventKind, Depth, AutomationExecutionStatus.Failed, null, StartedAt, failedAt, ActionCount, outcomes, Marker)
+        { Plan = Plan, RuleRevision = RuleRevision };
+    }
+
     /// <summary>Verifies the immutable plan and lifecycle invariants for a new write. Historical records remain readable.</summary>
     public void ValidateWrite()
     {
         if (Plan is { } plan && (plan.Id != Rule || plan.Actions.Count != ActionCount))
             throw new InvalidOperationException("The plan must match the execution rule and action count.");
-        if (Status == AutomationExecutionStatus.Completed && Outcomes.Count != ActionCount)
+        if (Status is (AutomationExecutionStatus.Completed or AutomationExecutionStatus.Failed) && Outcomes.Count != ActionCount)
             throw new InvalidOperationException("All planned actions require an outcome.");
         if (Owner == Guid.Empty || (Owner is null) != (LeaseUntil is null) || Owner is not null && Status != AutomationExecutionStatus.Running)
             throw new InvalidOperationException("Only running executions can carry an owner and lease.");
@@ -200,7 +224,7 @@ public sealed record AutomationExecution
 
     public bool CanWriteWithLease(Guid owner, DateTimeOffset now, bool takeover) =>
         owner != Guid.Empty && (Status == AutomationExecutionStatus.Running && Owner == owner && LeaseUntil > now
-            || !takeover && Status == AutomationExecutionStatus.Completed && Owner is null);
+            || !takeover && Status is (AutomationExecutionStatus.Completed or AutomationExecutionStatus.Failed) && Owner is null);
 
     public AutomationExecution RateLimited() =>
         new(Id, Rule, Conversation, TriggerKey, EventKind, Depth, AutomationExecutionStatus.Suppressed, AutomationSuppression.RateLimited, StartedAt, StartedAt, ActionCount, []);
@@ -238,6 +262,12 @@ public static class AutomationTriggerKeys
 
     /// <summary>A started conversation without a triggering timeline event.</summary>
     public const string Started = "start";
+
+    /// <summary>The prefix of every scheduled fire slot key.</summary>
+    public const string ScheduledPrefix = "sched:";
+
+    /// <summary>The prefix of every contact change log key.</summary>
+    public const string ContactChangePrefix = "contact:";
 
     /// <summary>A scheduled fire slot (<c>sched:&lt;unix seconds&gt;</c>).</summary>
     public static string Scheduled(DateTimeOffset slot) => string.Create(CultureInfo.InvariantCulture, $"sched:{slot.ToUnixTimeSeconds()}");

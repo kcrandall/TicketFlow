@@ -67,5 +67,11 @@ public static class PostgresChannelMigrations
         """),
         new(3, "receipt-first-seen", """
         CREATE TABLE tf_channel_receipt_times (receipt_key bytea PRIMARY KEY, first_seen timestamptz NOT NULL);
+        """),
+        new(4, "receipt-first-seen-scope-retention", """
+        ALTER TABLE tf_channel_receipt_times ADD COLUMN tenant_id text NULL, ADD COLUMN project_id text NULL, ADD COLUMN environment_id text NULL,
+            ADD COLUMN app_id text NULL, ADD COLUMN workspace_id text NULL;
+        CREATE INDEX tf_channel_receipt_times_first_seen ON tf_channel_receipt_times (first_seen);
+        CREATE INDEX tf_channel_receipt_times_scope ON tf_channel_receipt_times (tenant_id, project_id, environment_id, app_id, workspace_id, first_seen);
         """)]);
 }

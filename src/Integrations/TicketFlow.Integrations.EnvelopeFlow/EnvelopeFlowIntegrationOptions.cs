@@ -41,6 +41,12 @@ public sealed class EnvelopeFlowIntegrationOptions
     /// <summary>How long a delivery receipt for a not-yet-correlated message is retried (default 10 minutes from its first unmatched reception by TicketFlow).</summary>
     public TimeSpan ReceiptCorrelationGrace { get; set; } = TimeSpan.FromMinutes(10);
 
+    /// <summary>
+    /// How long past <see cref="ReceiptCorrelationGrace"/> an unmatched receipt's first-reception record is kept before it is pruned
+    /// (default 1 hour, at most 7 days). Recording a new unmatched receipt, or dropping one, prunes the scope's expired records.
+    /// </summary>
+    public TimeSpan ReceiptRetentionMargin { get; set; } = TimeSpan.FromHours(1);
+
     /// <summary>Email subject used when the conversation has none (a <c>Re: </c> prefix is added).</summary>
     public string DefaultEmailSubject { get; set; } = "Your conversation";
 
@@ -52,7 +58,8 @@ public sealed class EnvelopeFlowIntegrationOptions
 
     internal void Validate()
     {
-        if (ReceiptCorrelationGrace < TimeSpan.Zero || ReceiptCorrelationGrace > TimeSpan.FromDays(1) || string.IsNullOrWhiteSpace(DefaultEmailSubject)
+        if (ReceiptCorrelationGrace < TimeSpan.Zero || ReceiptCorrelationGrace > TimeSpan.FromDays(1)
+            || ReceiptRetentionMargin < TimeSpan.Zero || ReceiptRetentionMargin > TimeSpan.FromDays(7) || string.IsNullOrWhiteSpace(DefaultEmailSubject)
             || DefaultEmailSubject.Length > 900 || DefaultEmailSubject.Any(char.IsControl) || ProviderKinds.Values.Any(kind => !kind.IsInitialized))
             throw new InvalidOperationException("EnvelopeFlow integration options are invalid.");
     }

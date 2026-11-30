@@ -139,17 +139,27 @@ public sealed class TicketFlowUISession
         {
             if (displayNameResolved)
                 return cachedDisplayName!;
-            var user = Http.User;
-            cachedDisplayName = ClaimDisplayName(user) ?? (principal is ApiClientPrincipal client ? client.ClientId.Value : UserName(UserId));
+            cachedDisplayName = ClaimDisplayName(Http) ?? (principal is ApiClientPrincipal client ? client.ClientId.Value : UserName(UserId));
             displayNameResolved = true;
             return cachedDisplayName;
         }
     }
 
-    private static string? ClaimDisplayName(ClaimsPrincipal user) =>
-        user.FindFirstValue("display_name") ?? user.FindFirstValue("name") ?? user.FindFirstValue(ClaimTypes.Name) ?? user.Identity?.Name;
+    private static string? ClaimDisplayName(HttpContext http) =>
+        AuthenticatedIdentity(http) is { } user
+            ? user.FindFirst("display_name")?.Value ?? user.FindFirst("name")?.Value ?? user.FindFirst(ClaimTypes.Name)?.Value ?? user.Name
+            : null;
 
-    public string? Email => Http.User.FindFirstValue("email") ?? Http.User.FindFirstValue(ClaimTypes.Email);
+    public string? Email => AuthenticatedIdentity(Http) is { } user ? user.FindFirst("email")?.Value ?? user.FindFirst(ClaimTypes.Email)?.Value : null;
+
+    /// <summary>
+    /// The request's single authenticated identity (filtered by <see cref="ClaimsPrincipalResolverOptions.AuthenticationTypes"/>);
+    /// display, email and scope claims are read only from it so an unauthenticated or secondary identity never contributes claims.
+    /// </summary>
+    private static ClaimsIdentity? AuthenticatedIdentity(HttpContext http) =>
+        AccessPrincipalGuard.SelectAuthenticatedIdentity(
+            http.User,
+            http.RequestServices?.GetService<IOptions<ClaimsPrincipalResolverOptions>>()?.Value.AuthenticationTypes);
 
     /// <summary>Display name of a user identifier (directory lookups are preloaded with <see cref="LoadUsersAsync"/>).</summary>
     public string UserName(UserId? user) => user is null ? "Unassigned" : userNames.TryGetValue(user.Value.Value, out var name) ? name : user.Value.Value;
@@ -244,7 +254,7 @@ public sealed class TicketFlowUISession
             return new TicketFlowUISession(http, options, UiSessionState.NoPrincipal, null, null, none, theme);
         var partition = partitions is not null
             ? await partitions.ResolveAsync(http, http.RequestAborted).ConfigureAwait(false)
-            : PartitionFromClaims(http.User);
+            : PartitionFromClaims(AuthenticatedIdentity(http));
         if (partition is null)
             return new TicketFlowUISession(http, options, UiSessionState.NoPrincipal, null, null, none, theme);
         var resolvedScope = partition.InWorkspace(id);
@@ -317,8 +327,10 @@ public sealed class TicketFlowUISession
         };
     }
 
-    private static AccessPartition? PartitionFromClaims(ClaimsPrincipal user)
+    private static AccessPartition? PartitionFromClaims(ClaimsIdentity? user)
     {
+        if (user is null)
+            return null;
         if (!TryResolveScopeClaim(user, "tenant_id", legacyType: null, out var tenant)
             || !TryResolveScopeClaim(user, "project_id", legacyType: null, out var project)
             || !TryResolveScopeClaim(user, "environment_id", "environment", out var environment)
@@ -336,7 +348,7 @@ public sealed class TicketFlowUISession
         }
     }
 
-    private static bool TryResolveScopeClaim(ClaimsPrincipal user, string primaryType, string? legacyType, out string? value)
+    private static bool TryResolveScopeClaim(ClaimsIdentity user, string primaryType, string? legacyType, out string? value)
     {
         value = null;
         foreach (var claim in user.Claims)
@@ -436,7 +448,7 @@ public sealed class TicketFlowUISession
             }
             held.UnionWith(sensitive);
         }
-        if (ClaimDisplayName(http.User) is null && basic.UserId is { } userId)
+        if (ClaimDisplayName(http) is null && basic.UserId is { } userId)
             await basic.LoadUsersAsync([userId]).ConfigureAwait(false);
         return basic;
     }

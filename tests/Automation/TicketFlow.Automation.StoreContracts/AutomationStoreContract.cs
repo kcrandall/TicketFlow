@@ -216,6 +216,55 @@ public static class AutomationStoreContract
         Assert.IsNull(await primary.GetCheckpointAsync(TestScopes.LevelVariants(scope)[5], "contacts"));
     }
 
+    /// <summary>
+    /// Recovery lookup: unfinished records whose lease expired at or before <c>now</c> (or that never had one) with the trigger key prefix,
+    /// oldest first and bounded — within one scope, or across scopes with each row carrying its own full scope.
+    /// </summary>
+    public static async Task VerifyInterruptedAsync(IAutomationExecutionStore primary, IAutomationExecutionStore competing)
+    {
+        var scope = TestScopes.Create(workspaceId: "recover-" + Guid.NewGuid().ToString("N")[..8]);
+        var old = new DateTimeOffset(2000, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var now = old.AddMinutes(10);
+        AutomationExecution Leased(string rule, string trigger, DateTimeOffset started, DateTimeOffset? lease) =>
+            Execution(rule: rule, trigger: trigger, startedAt: started) with { Plan = Rule(rule), Owner = lease is null ? null : Guid.NewGuid(), LeaseUntil = lease };
+        var expired = Leased("x1", "sched:1", old.AddMinutes(2), now.AddMinutes(-1));
+        var leaseless = Leased("x2", "sched:2", old.AddMinutes(1), null);
+        var boundary = Leased("x3", "sched:3", old.AddMinutes(3), now);
+        var live = Leased("x4", "sched:4", old, now.AddSeconds(1));
+        var otherPrefix = Leased("x5", "contact:1", old, now.AddMinutes(-5));
+        var finished = Execution(rule: "x6", trigger: "sched:6", startedAt: old).WithProgress([new AutomationActionApplied([]), new AutomationActionApplied([])]).Complete(old, null);
+        foreach (var item in new[] { expired, leaseless, boundary, live, otherPrefix, finished })
+            Assert.IsInstanceOfType<AutomationExecutionStarted>((await primary.BeginAsync(scope, item)).Value);
+        var variants = TestScopes.LevelVariants(scope).Skip(1).ToArray();
+        var foreign = new List<(TicketScope Scope, Guid Id)>();
+        for (var i = 0; i < variants.Length; i++)
+        {
+            var row = Leased("x1", "sched:1", old.AddMinutes(4).AddSeconds(i), null);
+            Assert.IsInstanceOfType<AutomationExecutionStarted>((await primary.BeginAsync(variants[i], row)).Value);
+            foreign.Add((variants[i], row.Id));
+        }
+
+        var scoped = await competing.FindInterruptedAsync(scope, AutomationTriggerKeys.ScheduledPrefix, now, 10);
+        CollectionAssert.AreEqual(new[] { leaseless.Id, expired.Id, boundary.Id }, scoped.Select(row => row.Id).ToArray(),
+            "Unfinished, expired (or lease-less) records with the prefix, oldest first; live leases, finished records and other prefixes are excluded.");
+        Assert.IsTrue(scoped.All(row => row.Scope == scope && row.Revision == 1));
+        Assert.AreEqual(expired, scoped[1].Execution);
+        CollectionAssert.AreEqual(new[] { leaseless.Id }, (await competing.FindInterruptedAsync(scope, AutomationTriggerKeys.ScheduledPrefix, now, 1)).Select(row => row.Id).ToArray());
+        Assert.AreEqual(otherPrefix.Id, (await primary.FindInterruptedAsync(scope, AutomationTriggerKeys.ContactChangePrefix, now, 10)).Single().Id);
+        foreach (var (variant, id) in foreign)
+            Assert.AreEqual(id, (await primary.FindInterruptedAsync(variant, AutomationTriggerKeys.ScheduledPrefix, now, 10)).Single().Id, "Scoped lookups stay in their scope.");
+
+        var global = await competing.FindInterruptedAsync(null, AutomationTriggerKeys.ScheduledPrefix, now, IAutomationExecutionStore.MaximumFindInterrupted);
+        var mine = global.Where(row => row.Scope == scope || foreign.Any(item => item.Scope == row.Scope)).ToList();
+        CollectionAssert.AreEqual(new[] { leaseless.Id, expired.Id, boundary.Id }.Concat(foreign.Select(item => item.Id)).ToArray(), mine.Select(row => row.Id).ToArray());
+        foreach (var (variant, id) in foreign)
+            Assert.AreEqual(variant, mine.Single(row => row.Id == id).Scope, "Cross-scope rows carry their own full scope.");
+
+        await Assert.ThrowsExactlyAsync<ArgumentOutOfRangeException>(() => primary.FindInterruptedAsync(scope, AutomationTriggerKeys.ScheduledPrefix, now, 0));
+        await Assert.ThrowsExactlyAsync<ArgumentOutOfRangeException>(() =>
+            primary.FindInterruptedAsync(scope, AutomationTriggerKeys.ScheduledPrefix, now, IAutomationExecutionStore.MaximumFindInterrupted + 1));
+    }
+
     /// <summary>Retention: purges only finished records older than the cutoff, in bounded batches, with their cause rows.</summary>
     public static async Task VerifyPurgeAsync(IAutomationExecutionStore primary, IAutomationExecutionStore competing)
     {

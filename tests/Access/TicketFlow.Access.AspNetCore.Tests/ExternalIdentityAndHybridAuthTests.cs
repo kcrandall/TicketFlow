@@ -900,6 +900,92 @@ public sealed class ExternalIdentityAndHybridAuthTests
         }
     }
 
+    [TestMethod]
+    public void ScopeResolverReadsDimensionsOnlyFromTheSingleAuthenticatedIdentity()
+    {
+        var authenticated = new System.Security.Claims.ClaimsIdentity(
+        [
+            new System.Security.Claims.Claim("tenant_id", "tenant-a"),
+            new System.Security.Claims.Claim("project_id", "proj-a"),
+            new System.Security.Claims.Claim("environment_id", "prod"),
+            new System.Security.Claims.Claim("app_id", "support"),
+        ], "Test");
+        var principal = new System.Security.Claims.ClaimsPrincipal(authenticated);
+        principal.AddIdentity(new System.Security.Claims.ClaimsIdentity([new System.Security.Claims.Claim("workspace_id", "ws-injected")]));
+
+        Assert.AreEqual(DefaultScope, TicketFlowClaimsScopeResolver.FromPrincipal(principal, DefaultScope),
+            "An unauthenticated secondary identity must not supply the workspace dimension.");
+
+        var ambiguous = new System.Security.Claims.ClaimsPrincipal(authenticated);
+        ambiguous.AddIdentity(new System.Security.Claims.ClaimsIdentity([new System.Security.Claims.Claim("workspace_id", "ws-other")], "Other"));
+        Assert.IsNull(TicketFlowClaimsScopeResolver.FromPrincipal(ambiguous, DefaultScope), "Several authenticated identities resolve no scope.");
+        Assert.AreEqual(DefaultScope, TicketFlowClaimsScopeResolver.FromPrincipal(ambiguous, DefaultScope, ["Test"]),
+            "Configured authentication types select the matching identity.");
+    }
+
+    [TestMethod]
+    public async Task RoleCatalogEndpointNeverEnrichesHostPrincipalsFromAnUnauthenticatedSecondaryIdentity()
+    {
+        await using var app = await CreateTestAppAsync(
+            services =>
+            {
+                services.AddScoped<TicketFlow.Hosting.AspNetCore.ITicketFlowPrincipalResolver, ClaimEchoHostPrincipalResolver>();
+                services.AddAuthentication(SecondaryIdentityAuthenticationHandler.SchemeName)
+                    .AddScheme<Microsoft.AspNetCore.Authentication.AuthenticationSchemeOptions, SecondaryIdentityAuthenticationHandler>(
+                        SecondaryIdentityAuthenticationHandler.SchemeName, static _ => { });
+            },
+            configureAccess: options =>
+            {
+                options.RoleFederation.Mode = RoleFederationMode.MergeWithLocalGrants;
+                options.RoleFederation.AllowAdministrativeRoles = true;
+                options.RoleFederation.StaticMappings["admin"] = BuiltInRoles.Owner.Id;
+            },
+            mapRoleCatalog: true,
+            resolveRoleCatalogScope: _ => ValueTask.FromResult<TicketScope?>(DefaultScope));
+
+        using var client = app.GetTestClient();
+
+        // Control: the role on the authenticated identity is federated to Owner and the catalog is readable.
+        using (var request = new HttpRequestMessage(HttpMethod.Get, "/.well-known/ticketflow-roles"))
+        {
+            request.Headers.Add(SecondaryIdentityAuthenticationHandler.PrimaryRoleHeader, "admin");
+            using var response = await client.SendAsync(request);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        }
+
+        // The same role carried only by an unauthenticated secondary identity must not be federated.
+        using (var request = new HttpRequestMessage(HttpMethod.Get, "/.well-known/ticketflow-roles"))
+        {
+            request.Headers.Add(SecondaryIdentityAuthenticationHandler.SecondaryRoleHeader, "admin");
+            using var response = await client.SendAsync(request);
+            Assert.AreEqual(HttpStatusCode.Forbidden, response.StatusCode);
+        }
+    }
+
+    private sealed class SecondaryIdentityAuthenticationHandler(
+        Microsoft.Extensions.Options.IOptionsMonitor<Microsoft.AspNetCore.Authentication.AuthenticationSchemeOptions> options,
+        Microsoft.Extensions.Logging.ILoggerFactory logger,
+        System.Text.Encodings.Web.UrlEncoder encoder)
+        : Microsoft.AspNetCore.Authentication.AuthenticationHandler<Microsoft.AspNetCore.Authentication.AuthenticationSchemeOptions>(options, logger, encoder)
+    {
+        public const string SchemeName = "SecondaryIdentityTest";
+        public const string PrimaryRoleHeader = "X-Test-Primary-Role";
+        public const string SecondaryRoleHeader = "X-Test-Secondary-Role";
+
+        protected override Task<Microsoft.AspNetCore.Authentication.AuthenticateResult> HandleAuthenticateAsync()
+        {
+            var primaryClaims = new List<System.Security.Claims.Claim> { new("sub", "attacker") };
+            if (Request.Headers.TryGetValue(PrimaryRoleHeader, out var primaryRole))
+                primaryClaims.Add(new("role", primaryRole.ToString()));
+            var principal = new System.Security.Claims.ClaimsPrincipal(new System.Security.Claims.ClaimsIdentity(primaryClaims, SchemeName));
+            if (Request.Headers.TryGetValue(SecondaryRoleHeader, out var secondaryRole))
+                principal.AddIdentity(new System.Security.Claims.ClaimsIdentity(
+                    [new System.Security.Claims.Claim("role", secondaryRole.ToString()), new System.Security.Claims.Claim("idp", "evil-idp")]));
+            return Task.FromResult(Microsoft.AspNetCore.Authentication.AuthenticateResult.Success(
+                new Microsoft.AspNetCore.Authentication.AuthenticationTicket(principal, SchemeName)));
+        }
+    }
+
     private sealed class ClaimEchoHostPrincipalResolver : TicketFlow.Hosting.AspNetCore.ITicketFlowPrincipalResolver
     {
         public ValueTask<PrincipalRef?> ResolveAsync(HttpContext httpContext, TicketScope scope, CancellationToken cancellationToken = default)

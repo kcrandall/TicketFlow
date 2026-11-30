@@ -133,6 +133,35 @@ public sealed class HostPrincipalResolverTests
         Assert.IsNull(await claimsResolver.ResolveAsync(new TicketFlowMcpCaller(ClientUser("mcp-sa-scoped"), provider), scope.WorkspaceId));
     }
 
+    [TestMethod]
+    public async Task HostPrincipalsAreNeverEnrichedFromAnUnauthenticatedSecondaryIdentity()
+    {
+        var scope = TestScopes.Create();
+        var accessor = new HttpContextAccessor { HttpContext = new DefaultHttpContext() };
+        var resolver = new HostMcpPrincipalResolver(
+            accessor, new FixedPartition(AccessPartition.From(scope), []), new RolelessUserPrincipals(), accessResolver: new ClaimsPrincipalResolver());
+
+        var caller = new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", "alice")], "IdentityFlow"));
+        caller.AddIdentity(new ClaimsIdentity([new Claim("role", "admin"), new Claim("idp", "evil-idp")]));
+        var user = Assert.IsInstanceOfType<UserPrincipal>(
+            await resolver.ResolveAsync(new TicketFlowMcpCaller(caller, new ServiceCollection().BuildServiceProvider()), scope.WorkspaceId));
+        Assert.IsEmpty(user.ExternalRoles, "Roles on an unauthenticated secondary identity must never be federated.");
+        Assert.IsNull(user.IdentityProvider);
+
+        // Control: roles and provider on the authenticated identity itself are still preserved.
+        var legitimate = new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", "alice"), new Claim("role", "agent"), new Claim("idp", "okta")], "IdentityFlow"));
+        var enriched = Assert.IsInstanceOfType<UserPrincipal>(
+            await resolver.ResolveAsync(new TicketFlowMcpCaller(legitimate, new ServiceCollection().BuildServiceProvider()), scope.WorkspaceId));
+        CollectionAssert.AreEqual(new[] { "agent" }, enriched.ExternalRoles.ToArray());
+        Assert.AreEqual("okta", enriched.IdentityProvider);
+    }
+
+    private sealed class RolelessUserPrincipals : ITicketFlowPrincipalResolver
+    {
+        public ValueTask<PrincipalRef?> ResolveAsync(HttpContext httpContext, TicketScope scope, CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult<PrincipalRef?>(new UserPrincipal(scope, new UserId("alice")));
+    }
+
     private sealed class FixedPartition(AccessPartition partition, List<ClaimsPrincipal> seen) : ITicketFlowPartitionResolver
     {
         public ValueTask<AccessPartition?> ResolveAsync(HttpContext httpContext, CancellationToken cancellationToken = default)

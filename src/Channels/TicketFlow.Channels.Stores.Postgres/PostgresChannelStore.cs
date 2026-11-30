@@ -52,14 +52,39 @@ public sealed class PostgresChannelStore : IChannelEndpointStore, IChannelConver
 
     public async Task<DateTimeOffset> GetOrAddReceiptTimeAsync(TicketScope scope, string receiptKey, DateTimeOffset now, CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(receiptKey);
+        // The key hashes the full scope, so a pre-scope-column row with the same key belongs to this scope: its columns are backfilled.
         await using var command = source.CreateCommand($"""
-            INSERT INTO tf_channel_receipt_times(receipt_key, first_seen) VALUES(tf_key_v1({ScopeArgs}, @receipt), @now)
-            ON CONFLICT (receipt_key) DO UPDATE SET first_seen=tf_channel_receipt_times.first_seen RETURNING first_seen
+            INSERT INTO tf_channel_receipt_times(receipt_key, first_seen, tenant_id, project_id, environment_id, app_id, workspace_id)
+            VALUES(tf_key_v1({ScopeArgs}, @receipt), @now, {ScopeArgs})
+            ON CONFLICT (receipt_key) DO UPDATE SET first_seen=tf_channel_receipt_times.first_seen,
+                tenant_id=EXCLUDED.tenant_id, project_id=EXCLUDED.project_id, environment_id=EXCLUDED.environment_id, app_id=EXCLUDED.app_id,
+                workspace_id=EXCLUDED.workspace_id
+            RETURNING first_seen
             """);
         AddScope(command, scope);
         AddText(command, "receipt", receiptKey);
         AddInstant(command, "now", now);
         return new DateTimeOffset((DateTime)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!);
+    }
+
+    public async Task<int> PruneReceiptTimesAsync(TicketScope? scope, DateTimeOffset before, int limit, CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, IChannelEndpointStore.MaximumReceiptPrune);
+        // SKIP LOCKED: concurrent pruners take disjoint batches and never wait on a receipt being recorded.
+        await using var command = source.CreateCommand($"""
+            WITH victims AS (
+                SELECT receipt_key FROM tf_channel_receipt_times WHERE first_seen < @before {(scope is null ? string.Empty : "AND " + ScopeWhere)}
+                ORDER BY first_seen LIMIT @limit FOR UPDATE SKIP LOCKED)
+            DELETE FROM tf_channel_receipt_times r USING victims v WHERE r.receipt_key=v.receipt_key
+            """);
+        if (scope is not null)
+            AddScope(command, scope);
+        AddInstant(command, "before", before);
+        AddInt64(command, "limit", limit);
+        return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
     // ---- Endpoints ----

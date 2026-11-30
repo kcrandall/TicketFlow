@@ -37,6 +37,13 @@ public sealed class InMemoryAutomationStoreTests
     }
 
     [TestMethod]
+    public Task InterruptedContract()
+    {
+        var store = new InMemoryAutomationExecutionStore();
+        return AutomationStoreContract.VerifyInterruptedAsync(store, store);
+    }
+
+    [TestMethod]
     public Task PurgeContract()
     {
         var store = new InMemoryAutomationExecutionStore();

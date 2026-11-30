@@ -7,6 +7,7 @@ using Microsoft.Extensions.Options;
 using TicketFlow.Channels;
 using TicketFlow.Contacts;
 using TicketFlow.Conversations;
+using TicketFlow.Core;
 using TicketFlow.Workspaces;
 
 namespace TicketFlow.Integrations.EnvelopeFlow;
@@ -216,7 +217,11 @@ public sealed partial class EnvelopeFlowInboundEventHandler : IInboundEventHandl
             case DeliveryReportRejected { Reason: DeliveryReportRejection.MessageNotFound }:
                 var now = time.GetUtcNow();
                 var first = await endpoints.GetOrAddReceiptTimeAsync(endpoint.Scope, inboundEvent.Key.Digest, now, cancellationToken).ConfigureAwait(false);
-                if (now - first < options.ReceiptCorrelationGrace)
+                var pending = now - first < options.ReceiptCorrelationGrace;
+                // A newly recorded or dropped receipt prunes the scope's records already past grace plus the retention margin.
+                if (first == now || !pending)
+                    await PruneReceiptTimesAsync(endpoint.Scope, now, cancellationToken).ConfigureAwait(false);
+                if (pending)
                     throw new EnvelopeFlowReceiptPendingException();
                 LogDroppedReceipt(logger, kind, DeliveryReportRejection.MessageNotFound);
                 return;
@@ -229,6 +234,26 @@ public sealed partial class EnvelopeFlowInboundEventHandler : IInboundEventHandl
                 return;
         }
     }
+
+    /// <summary>The batch of expired receipt records pruned opportunistically per recorded or dropped receipt.</summary>
+    internal const int ReceiptPruneBatch = 100;
+
+    private async Task PruneReceiptTimesAsync(TicketScope scope, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await endpoints.PruneReceiptTimesAsync(scope, now - options.ReceiptCorrelationGrace - options.ReceiptRetentionMargin, ReceiptPruneBatch, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception error) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Retention is best effort: a failed prune never fails or retries the receipt, and later receipts prune again.
+            LogReceiptPruneFailed(logger, error.GetType().Name);
+        }
+    }
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Pruning expired EnvelopeFlow receipt records failed ({ErrorType}).")]
+    private static partial void LogReceiptPruneFailed(ILogger logger, string errorType);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Dropped an EnvelopeFlow event from an unmapped provider.")]
     private static partial void LogUnmappedProvider(ILogger logger);

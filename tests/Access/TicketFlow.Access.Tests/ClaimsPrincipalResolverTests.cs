@@ -199,4 +199,63 @@ public sealed class ClaimsPrincipalResolverTests
         Assert.AreEqual(new ApiClientId("idf-key-subject"), resolvedKey.ClientId);
         Assert.AreEqual("https://id.example.test", resolvedKey.IdentityProvider);
     }
+
+    [TestMethod]
+    public async Task UnauthenticatedSecondaryIdentityCannotInjectRolesTeamsProviderAuthMethodOrClientId()
+    {
+        var resolver = new ClaimsPrincipalResolver();
+        var principal = new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", "alice")], authenticationType: "IdentityFlow"));
+        principal.AddIdentity(new ClaimsIdentity(
+        [
+            new Claim("role", "admin"),
+            new Claim("groups", "tier-admins"),
+            new Claim("idp", "evil-idp"),
+            new Claim("amr", "api_key"),
+            new Claim("client_id", "alice"),
+            new Claim("principal_type", "service_account"),
+            new Claim("display_name", "Mallory"),
+        ]));
+
+        var user = Assert.IsInstanceOfType<UserPrincipal>(await resolver.ResolveAsync(principal, Scope),
+            "An unauthenticated secondary identity must not flip the caller to an API client through amr/client_id/principal_type.");
+        Assert.AreEqual(new UserId("alice"), user.UserId);
+        Assert.IsEmpty(user.Teams);
+        Assert.IsEmpty(user.ExternalRoles);
+        Assert.IsNull(user.IdentityProvider);
+        Assert.IsEmpty(resolver.ExtractExternalRoles(principal));
+        Assert.IsNull(resolver.TryGetIdentityProvider(principal));
+        Assert.IsNull(resolver.TryGetDisplayName(principal));
+    }
+
+    [TestMethod]
+    public async Task ClaimsAreReadOnlyFromTheSingleSelectedAuthenticatedIdentity()
+    {
+        // The authenticated identity need not be the primary one; the unauthenticated primary contributes nothing.
+        var resolver = new ClaimsPrincipalResolver();
+        var unauthenticatedFirst = new ClaimsPrincipal(new ClaimsIdentity([new Claim("role", "admin"), new Claim("sub", "mallory")]));
+        unauthenticatedFirst.AddIdentity(new ClaimsIdentity([new Claim("sub", "alice"), new Claim("role", "agent")], authenticationType: "IdentityFlow"));
+        var alice = Assert.IsInstanceOfType<UserPrincipal>(await resolver.ResolveAsync(unauthenticatedFirst, Scope));
+        Assert.AreEqual(new UserId("alice"), alice.UserId);
+        CollectionAssert.AreEqual(new[] { "agent" }, alice.ExternalRoles.ToArray());
+
+        // Several authenticated identities are ambiguous: nothing is resolved and no roles/provider are extracted.
+        var twoAuthenticated = new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", "alice")], authenticationType: "IdentityFlow"));
+        twoAuthenticated.AddIdentity(new ClaimsIdentity([new Claim("sub", "alice"), new Claim("role", "admin"), new Claim("idp", "other")], authenticationType: "Other"));
+        Assert.IsNull(await resolver.ResolveAsync(twoAuthenticated, Scope));
+        Assert.IsEmpty(resolver.ExtractExternalRoles(twoAuthenticated));
+        Assert.IsNull(resolver.TryGetIdentityProvider(twoAuthenticated));
+
+        // Configured authentication types select the matching identity and ignore the others.
+        var filtered = new ClaimsPrincipalResolverOptions();
+        filtered.AuthenticationTypes.Add("IdentityFlow");
+        var filteredResolver = new ClaimsPrincipalResolver(Options.Create(filtered));
+        var selected = Assert.IsInstanceOfType<UserPrincipal>(await filteredResolver.ResolveAsync(twoAuthenticated, Scope));
+        Assert.AreEqual(new UserId("alice"), selected.UserId);
+        Assert.IsEmpty(selected.ExternalRoles);
+        Assert.IsNull(selected.IdentityProvider);
+
+        var onlyOther = new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", "alice"), new Claim("role", "admin")], authenticationType: "Other"));
+        Assert.IsNull(await filteredResolver.ResolveAsync(onlyOther, Scope), "An authenticated identity of a non-configured type is never resolved.");
+        Assert.IsEmpty(filteredResolver.ExtractExternalRoles(onlyOther));
+    }
 }

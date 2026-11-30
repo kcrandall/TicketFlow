@@ -6,7 +6,11 @@ using TicketFlow.Core;
 namespace TicketFlow.Automation;
 
 /// <summary>Counts from one scheduler run.</summary>
-public sealed record AutomationScheduleRunResult(int Fired, int Conversations, int Retried, int Lost);
+public sealed record AutomationScheduleRunResult(int Fired, int Conversations, int Retried, int Lost)
+{
+    /// <summary>Interrupted scheduled executions finished (resumed or failed) by the run's recovery pass.</summary>
+    public int Recovered { get; init; }
+}
 
 /// <summary>
 /// The cron scheduler: claims due scheduled rules (leased; concurrent schedulers never share a live lease), selects the bounded set of
@@ -14,7 +18,10 @@ public sealed record AutomationScheduleRunResult(int Fired, int Conversations, i
 /// <c>conversation:read</c> filter applied inside the query — and runs the rule for each with the trigger key <c>sched:&lt;slot&gt;</c>,
 /// so a slot executes at most once per conversation. The next run is the first fire instant after <c>max(slot, now)</c>: missed slots
 /// coalesce into one run. A run with failures is released for <see cref="AutomationOptions.ScheduleRetryDelay"/> and retried (finished
-/// executions are skipped). No hosted service is included: hosts call <see cref="RunOnceAsync"/> in their own loop.
+/// executions are skipped). Each rule's run resumes only its own interrupted records, so rules sharing a slot never interfere. Every run ends
+/// with a recovery pass that resumes interrupted scheduled executions (expired lease) from their persisted plans even when their rule was
+/// since disabled or removed or their conversation no longer matches the rule's selection. No hosted service is included: hosts call
+/// <see cref="RunOnceAsync"/> in their own loop.
 /// </summary>
 public sealed class AutomationScheduler
 {
@@ -69,7 +76,7 @@ public sealed class AutomationScheduler
                     try
                     {
                         await runner.RunCompiledAsync(new AutomationOccurrence(claim.Scope, selected[i], AutomationEvent.Scheduled(), triggerKey,
-                            false, null, null), singleRule, contextCache, cancellationToken).ConfigureAwait(false);
+                            false, null, null), singleRule, contextCache, cancellationToken, candidatesOnly: true).ConfigureAwait(false);
                     }
                     catch (Exception) when (!cancellationToken.IsCancellationRequested)
                     {
@@ -105,7 +112,16 @@ public sealed class AutomationScheduler
             else
                 lost++;
         }
-        return new AutomationScheduleRunResult(fired, scanned, retried, lost);
+        var recovered = 0;
+        try
+        {
+            recovered = await runner.RecoverInterruptedAsync(null, AutomationTriggerKeys.ScheduledPrefix, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Exception details are not recorded: they may contain customer data. The next run retries the recovery pass.
+        }
+        return new AutomationScheduleRunResult(fired, scanned, retried, lost) { Recovered = recovered };
     }
 
     private async Task<IReadOnlyList<ConversationId>> SelectAsync(TicketScope scope, ScheduledTrigger trigger, CancellationToken cancellationToken)

@@ -19,19 +19,52 @@ public sealed class InMemoryChannelStore : IChannelEndpointStore, IChannelConver
     private readonly Dictionary<(TicketScope Scope, InboxId Inbox, string Reference), StoredChannelMessageReference> references = [];
     private readonly Dictionary<(TicketScope Scope, ConversationId Conversation, MessageId Message), StoredChannelDispatch> dispatches = [];
     private readonly Dictionary<(TicketScope Scope, string Receipt), DateTimeOffset> receiptTimes = [];
+    private readonly PriorityQueue<(TicketScope Scope, string Receipt), DateTimeOffset> receiptsByAge = new();
     private long nextReference;
 
+    /// <summary>At capacity the oldest receipt records (the ones furthest past their correlation grace) are evicted, never refused.</summary>
     public Task<DateTimeOffset> GetOrAddReceiptTimeAsync(TicketScope scope, string receiptKey, DateTimeOffset now, CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(receiptKey);
         lock (gate)
         {
             if (receiptTimes.TryGetValue((scope, receiptKey), out var first))
                 return Task.FromResult(first);
-            if (receiptTimes.Count >= MaximumRecords)
-                throw new InvalidOperationException("Receipt capacity exceeded.");
+            while (receiptTimes.Count >= MaximumRecords && receiptsByAge.TryDequeue(out var oldest, out var seen))
+                if (receiptTimes.TryGetValue(oldest, out var current) && current == seen)
+                    receiptTimes.Remove(oldest);
             receiptTimes[(scope, receiptKey)] = now;
+            receiptsByAge.Enqueue((scope, receiptKey), now);
+            if (receiptsByAge.Count > 2 * MaximumRecords)
+                RebuildReceiptAges();
             return Task.FromResult(now);
         }
+    }
+
+    public Task<int> PruneReceiptTimesAsync(TicketScope? scope, DateTimeOffset before, int limit, CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, IChannelEndpointStore.MaximumReceiptPrune);
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (gate)
+        {
+            var victims = receiptTimes.Where(pair => pair.Value < before && (scope is null || pair.Key.Scope == scope))
+                .OrderBy(pair => pair.Value).Take(limit).Select(pair => pair.Key).ToList();
+            foreach (var key in victims)
+                receiptTimes.Remove(key);
+            if (victims.Count > 0 && receiptsByAge.Count > 2 * receiptTimes.Count + 1024)
+                RebuildReceiptAges();
+            return Task.FromResult(victims.Count);
+        }
+    }
+
+    // Pruned keys leave stale age entries behind (skipped on dequeue); rebuilding keeps the queue proportional to the live records.
+    private void RebuildReceiptAges()
+    {
+        receiptsByAge.Clear();
+        foreach (var (key, seen) in receiptTimes)
+            receiptsByAge.Enqueue(key, seen);
     }
 
     public Task<StoredChannelEndpoint?> GetAsync(TicketScope scope, ChannelKind kind, string configurationId, CancellationToken cancellationToken = default)

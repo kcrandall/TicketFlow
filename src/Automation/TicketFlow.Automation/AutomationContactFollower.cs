@@ -11,7 +11,9 @@ namespace TicketFlow.Automation;
 /// <see cref="CatchUpAsync"/> reads changes after the scope's checkpoint (stored compare-and-set in the execution store under
 /// <see cref="CheckpointName"/>), and for every <c>Updated</c> change runs the workspace's contact rules on the contact's most recently
 /// active non-closed conversations (at most <see cref="AutomationOptions.MaximumContactConversations"/>, filtered by the automation
-/// client's <c>conversation:read</c> plan) with the trigger key <c>contact:&lt;sequence&gt;</c>. Idempotent; hosts call it per scope in
+/// client's <c>conversation:read</c> plan) with the trigger key <c>contact:&lt;sequence&gt;</c>. Every call first resumes the scope's
+/// interrupted contact executions (expired lease) from their persisted plans, even when no contact rule is enabled any more or the
+/// conversation was closed since, so advancing the checkpoint never strands a half-applied run. Idempotent; hosts call it per scope in
 /// their loop (E11 hosts it).
 /// </summary>
 public sealed class AutomationContactFollower
@@ -49,6 +51,7 @@ public sealed class AutomationContactFollower
         ArgumentNullException.ThrowIfNull(scope);
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, MaximumBatch);
+        await runner.RecoverInterruptedAsync(scope, AutomationTriggerKeys.ContactChangePrefix, cancellationToken).ConfigureAwait(false);
         var checkpoint = await executions.GetCheckpointAsync(scope, CheckpointName, cancellationToken).ConfigureAwait(false);
         var changes = await contacts.ReadChangesAsync(scope, checkpoint ?? 0, limit, cancellationToken).ConfigureAwait(false);
         if (changes.Count == 0)

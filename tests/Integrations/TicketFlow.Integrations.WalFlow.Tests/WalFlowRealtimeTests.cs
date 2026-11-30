@@ -260,17 +260,38 @@ public sealed partial class WalFlowRealtimeTests
     [TestMethod]
     public async Task LogicalReplicationSlotFeedsWalFlowRealtimeSink()
     {
-        await using var db = await PostgresTestDatabase.CreateAsync("tf_walflow_wal_", async storage => storage);
+        var server = await PostgresTestServer.RequireAsync();
+        await using var administration = NpgsqlDataSource.Create(server);
         string walLevel;
-        await using (var cmd = db.First.CreateCommand("SHOW wal_level"))
+        await using (var cmd = administration.CreateCommand("SHOW wal_level"))
             walLevel = (string)(await cmd.ExecuteScalarAsync())!;
         if (!string.Equals(walLevel, "logical", StringComparison.OrdinalIgnoreCase))
             Assert.Inconclusive($"PostgreSQL wal_level is '{walLevel}'; set wal_level=logical to verify logical replication CDC.");
 
-        var store = new PostgresConversationStore(db.First);
+        // A logical slot decodes every change in its database. The shared test database hosts every concurrently running PostgreSQL
+        // suite (one schema each), and decoding their unrelated, concurrently created and dropped relations fails intermittently
+        // ("could not map filenumber ... to relation OID"). A dedicated database confines the slot to this test's own WAL.
+        var databaseName = "tf_walflow_wal_" + Guid.NewGuid().ToString("N");
+        await using (var create = administration.CreateCommand($"CREATE DATABASE {databaseName}"))
+            await create.ExecuteNonQueryAsync();
+        try
+        {
+            await using var source = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(server) { Database = databaseName, MaxPoolSize = 8 }.ConnectionString);
+            await VerifyLogicalReplicationSlotAsync(source, "public");
+        }
+        finally
+        {
+            await using var drop = administration.CreateCommand($"DROP DATABASE IF EXISTS {databaseName} WITH (FORCE)");
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    private static async Task VerifyLogicalReplicationSlotAsync(NpgsqlDataSource source, string schema)
+    {
+        var store = new PostgresConversationStore(source);
         await store.InitializeAsync();
         var slotName = "tf_slot_" + Guid.NewGuid().ToString("N")[..12];
-        await using (var createSlot = db.First.CreateCommand("SELECT pg_create_logical_replication_slot(@slot, 'test_decoding')"))
+        await using (var createSlot = source.CreateCommand("SELECT pg_create_logical_replication_slot(@slot, 'test_decoding')"))
         {
             createSlot.Parameters.AddWithValue("slot", slotName);
             await createSlot.ExecuteNonQueryAsync();
@@ -286,22 +307,22 @@ public sealed partial class WalFlowRealtimeTests
             var bus = new InProcessRealtimeBus();
             var received = new List<RealtimePublication>();
             using var sub = bus.Subscribe((p, _) => { received.Add(p); return Task.CompletedTask; });
-            var sink = new WalFlowRealtimeSink(new BusRealtimePublisher(bus), Options.Create(new WalFlowRealtimeOptions { SchemaName = db.Schema }));
+            var sink = new WalFlowRealtimeSink(new BusRealtimePublisher(bus), Options.Create(new WalFlowRealtimeOptions { SchemaName = schema }));
 
-            await using var readChanges = db.First.CreateCommand("SELECT data FROM pg_logical_slot_get_changes(@slot, NULL, NULL)");
+            await using var readChanges = source.CreateCommand("SELECT data FROM pg_logical_slot_get_changes(@slot, NULL, NULL)");
             readChanges.Parameters.AddWithValue("slot", slotName);
             await using var reader = await readChanges.ExecuteReaderAsync();
             while (await reader.ReadAsync())
             {
                 var line = reader.GetString(0);
-                if (!line.StartsWith($"table {db.Schema}.{ConversationOutboxRowCodec.TableName}: INSERT:", StringComparison.Ordinal))
+                if (!line.StartsWith($"table {schema}.{ConversationOutboxRowCodec.TableName}: INSERT:", StringComparison.Ordinal))
                     continue;
                 var row = ParseTestDecodingInsert(line[(line.IndexOf("INSERT:", StringComparison.Ordinal) + 7)..]);
                 await sink.SendAsync(new DebeziumPayload
                 {
                     Operation = "c",
                     After = row,
-                    Source = new SourceInfo { Schema = db.Schema, Table = ConversationOutboxRowCodec.TableName },
+                    Source = new SourceInfo { Schema = schema, Table = ConversationOutboxRowCodec.TableName },
                 });
             }
 
@@ -312,7 +333,7 @@ public sealed partial class WalFlowRealtimeTests
         }
         finally
         {
-            await using var dropSlot = db.First.CreateCommand("SELECT pg_drop_replication_slot(@slot)");
+            await using var dropSlot = source.CreateCommand("SELECT pg_drop_replication_slot(@slot)");
             dropSlot.Parameters.AddWithValue("slot", slotName);
             await dropSlot.ExecuteNonQueryAsync();
         }

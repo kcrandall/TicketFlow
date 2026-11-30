@@ -41,10 +41,18 @@ public sealed class AutomationExecutionPendingException() : Exception("The autom
 /// Execution records of every firing rule are fetched in one query and the evaluation context is built once per occurrence, rebuilt
 /// only after a rule ran actions (so later rules see earlier rules' changes). A finished record is never re-run; a record left
 /// <see cref="AutomationExecutionStatus.Running"/> is taken over compare-and-set before it is resumed, and a record a concurrent runner just
-/// created is left to that runner, so two runners never execute the same record.
+/// created is left to that runner, so two runners never execute the same record. Occurrences that are never redelivered (scheduled slots,
+/// contact changes) are recovered by a separate pass that resumes expired-lease records from their persisted plans. A record written before
+/// plans were persisted cannot be resumed deterministically and is failed (<see cref="PlanMissingFailure"/>) once its lease has passed.
 /// </summary>
 public sealed class AutomationRunner
 {
+    /// <summary>Failure reason recorded for an interrupted record written before action plans were persisted (it cannot be resumed).</summary>
+    public const string PlanMissingFailure = "plan-missing";
+
+    /// <summary>Failure reason recorded for an interrupted record being recovered whose conversation is no longer readable.</summary>
+    public const string ConversationUnavailableFailure = "conversation-unavailable";
+
     private static readonly TimeSpan Lease = TimeSpan.FromMinutes(2);
 
     private readonly AutomationContextBuilder contexts;
@@ -82,11 +90,16 @@ public sealed class AutomationRunner
         foreach (var rule in ordered)
             if (rule.Enabled && occurrence.Event.Fires(rule.Trigger) && (!occurrence.CausedByAutomation || rule.RunOnAutomationEvents))
                 firing.Add(rule);
-        return RunFiringAsync(occurrence, firing, cache: null, cancellationToken);
+        return RunFiringAsync(occurrence, firing, cache: null, resumeOnly: null, recovering: false, cancellationToken);
     }
 
+    /// <summary>
+    /// Runs the compiled candidates for one occurrence; throws <see cref="AutomationExecutionPendingException"/> while a record is pending.
+    /// With <paramref name="candidatesOnly"/> only running records of the supplied candidates are resumed (the scheduler runs one rule per
+    /// claim, so a slot shared by two scheduled rules never adopts, waits on or is stopped by the other rule's record).
+    /// </summary>
     internal async Task<AutomationRunResult> RunCompiledAsync(AutomationOccurrence occurrence, IReadOnlyList<AutomationRule> orderedEnabledCandidates, AutomationContextCache? cache,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool candidatesOnly = false)
     {
         ArgumentNullException.ThrowIfNull(occurrence);
         var firing = new List<AutomationRule>(orderedEnabledCandidates.Count);
@@ -96,19 +109,76 @@ public sealed class AutomationRunner
             if (rule.Enabled && occurrence.Event.Fires(rule.Trigger) && (!occurrence.CausedByAutomation || rule.RunOnAutomationEvents))
                 firing.Add(rule);
         }
-        var result = await RunFiringAsync(occurrence, firing, cache, cancellationToken).ConfigureAwait(false);
+        HashSet<AutomationRuleId>? resumeOnly = null;
+        if (candidatesOnly)
+        {
+            resumeOnly = [];
+            for (var i = 0; i < orderedEnabledCandidates.Count; i++)
+                resumeOnly.Add(orderedEnabledCandidates[i].Id);
+        }
+        var result = await RunFiringAsync(occurrence, firing, cache, resumeOnly, recovering: false, cancellationToken).ConfigureAwait(false);
         if (result.Pending)
             throw new AutomationExecutionPendingException();
         return result;
     }
 
+    /// <summary>
+    /// Recovery pass for occurrences that are never redelivered (scheduled slots and contact changes): resumes up to
+    /// <see cref="IAutomationExecutionStore.MaximumFindInterrupted"/> running records whose lease expired and whose trigger key starts with
+    /// <paramref name="triggerKeyPrefix"/> (in <paramref name="scope"/>, or every scope) from their persisted plans — even when the rule was
+    /// disabled, changed or removed, or the conversation no longer matches the rule's selection — and fails records that cannot be resumed.
+    /// Returns the number of records finished by this pass.
+    /// </summary>
+    internal async Task<int> RecoverInterruptedAsync(TicketScope? scope, string triggerKeyPrefix, CancellationToken cancellationToken)
+    {
+        var rows = await executions.FindInterruptedAsync(scope, triggerKeyPrefix, time.GetUtcNow(), IAutomationExecutionStore.MaximumFindInterrupted, cancellationToken)
+            .ConfigureAwait(false);
+        var recovered = 0;
+        for (var i = 0; i < rows.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                if (await ResumeInterruptedAsync(rows[i], cancellationToken).ConfigureAwait(false))
+                    recovered++;
+            }
+            catch (Exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                // Exception details are not recorded: they may contain customer data. The record is retried by the next pass.
+            }
+        }
+        return recovered;
+    }
+
+    private async Task<bool> ResumeInterruptedAsync(StoredAutomationExecution row, CancellationToken cancellationToken)
+    {
+        var execution = row.Execution;
+        if (execution.Status != AutomationExecutionStatus.Running || execution.Conversation is not { } conversation)
+            return false;
+        var automationEvent = execution.EventKind switch
+        {
+            AutomationEventKind.Scheduled => AutomationEvent.Scheduled(),
+            AutomationEventKind.ContactUpdated => AutomationEvent.ContactUpdated(),
+            _ => null,
+        };
+        if (automationEvent is null)
+            return false;
+        if (execution.Plan is null)
+            return (execution.LeaseUntil ?? execution.StartedAt + Lease) <= time.GetUtcNow()
+                && await TryFailAsync(row, PlanMissingFailure, cancellationToken).ConfigureAwait(false);
+        var occurrence = new AutomationOccurrence(row.Scope, conversation, automationEvent, execution.TriggerKey, false, null, null);
+        var result = await RunFiringAsync(occurrence, [], cache: null, resumeOnly: [execution.Rule], recovering: true, cancellationToken).ConfigureAwait(false);
+        return !result.Pending && result.Executed > 0;
+    }
+
     private async Task<AutomationRunResult> RunFiringAsync(AutomationOccurrence occurrence, List<AutomationRule> firing, AutomationContextCache? cache,
-        CancellationToken cancellationToken)
+        HashSet<AutomationRuleId>? resumeOnly, bool recovering, CancellationToken cancellationToken)
     {
         var pending = await executions.FindRunningAsync(occurrence.Scope, occurrence.Conversation, occurrence.TriggerKey, cancellationToken).ConfigureAwait(false);
         foreach (var row in pending)
         {
-            if (row.Execution.EventKind != occurrence.Event.Kind || row.Execution.Plan is not { } snapshot)
+            if (row.Execution.EventKind != occurrence.Event.Kind || row.Execution.Plan is not { } snapshot
+                || resumeOnly is not null && !resumeOnly.Contains(row.Execution.Rule))
                 continue;
             firing.RemoveAll(candidate => candidate.Id == snapshot.Id);
             firing.Add(snapshot);
@@ -155,14 +225,30 @@ public sealed class AutomationRunner
                 var (built, failure) = await contexts.BuildInternalAsync(actor, occurrence.Conversation, occurrence.Event, occurrence.Message, combinedNeeds, cache, cancellationToken)
                     .ConfigureAwait(false);
                 if (built is null)
+                {
+                    // A recovered record whose conversation is gone or no longer readable can never finish: fail it so it is not retried forever.
+                    if (recovering && failure is not null && existing is not null)
+                        await TryFailAsync(existing, ConversationUnavailableFailure, cancellationToken).ConfigureAwait(false);
                     return new AutomationRunResult(executed, suppressed, skipped + (failure is null ? 0 : 1));
+                }
                 context = built;
             }
             StoredAutomationExecution record;
             if (existing is not null)
             {
                 var now = time.GetUtcNow();
-                if (existing.Execution.LeaseUntil > now || existing.Execution.Plan is null)
+                if (existing.Execution.Plan is null)
+                {
+                    // A record written before action plans were persisted cannot be resumed deterministically (its rule may have changed).
+                    // Once its lease (or, without one, a lease length since it started) has passed it is failed with PlanMissingFailure instead
+                    // of staying pending forever, so the occurrence is acknowledged and lower-priority rules run.
+                    if ((existing.Execution.LeaseUntil ?? existing.Execution.StartedAt + Lease) > now
+                        || !await TryFailAsync(existing, PlanMissingFailure, cancellationToken).ConfigureAwait(false))
+                        return new AutomationRunResult(executed, suppressed, skipped + 1) { Pending = true };
+                    skipped++;
+                    continue;
+                }
+                if (existing.Execution.LeaseUntil > now)
                     return new AutomationRunResult(executed, suppressed, skipped + 1) { Pending = true };
                 var owned = existing.Execution with { Owner = Guid.NewGuid(), LeaseUntil = now + Lease };
                 var claimed = await SaveProgressAsync(occurrence.Scope, owned, existing.Revision, owned.Owner!.Value, [], cancellationToken, takeover: true).ConfigureAwait(false);
@@ -294,6 +380,19 @@ public sealed class AutomationRunner
             revision = renewed.Value;
             return true;
         }
+    }
+
+    /// <summary>Takes over an interrupted (expired-lease) record compare-and-set and finishes it as failed; false when another runner owns it.</summary>
+    private async Task<bool> TryFailAsync(StoredAutomationExecution existing, string reason, CancellationToken cancellationToken)
+    {
+        if (existing.Execution.Status != AutomationExecutionStatus.Running)
+            return false;
+        var owner = Guid.NewGuid();
+        var owned = existing.Execution with { Owner = owner, LeaseUntil = time.GetUtcNow() + Lease };
+        var claimed = await SaveProgressAsync(existing.Scope, owned, existing.Revision, owner, [], cancellationToken, takeover: true).ConfigureAwait(false);
+        if (claimed is null)
+            return false;
+        return await SaveProgressAsync(existing.Scope, owned.Fail(time.GetUtcNow(), reason), claimed.Value, owner, [], cancellationToken).ConfigureAwait(false) is not null;
     }
 
     private async Task<long?> SaveProgressAsync(TicketScope scope, AutomationExecution execution, long revision, Guid owner, IReadOnlyList<long> newSequences,

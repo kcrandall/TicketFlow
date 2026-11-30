@@ -95,6 +95,22 @@ public sealed class EnvelopeFlowRoundTripTests
     }
 
     [TestMethod]
+    public async Task RecordingANewUnmatchedReceiptPrunesTheScopesExpiredReceiptRecords()
+    {
+        await using var fixture = await EnvelopeFlowFixture.CreateAsync();
+        var stale = fixture.Receipt("twilio", "AC1", "SM-stale", InboundDeliveryState.Delivered, observedAt: DateTimeOffset.UnixEpoch, from: "+19995550000");
+        await Assert.ThrowsExactlyAsync<EnvelopeFlowReceiptPendingException>(() => fixture.Handler.HandleAsync(stale));
+        // Past the correlation grace plus the retention margin, the stale receipt's record is pruned by the next new unmatched receipt.
+        fixture.Host.Clock.Advance(TimeSpan.FromMinutes(10) + TimeSpan.FromHours(1) + TimeSpan.FromMinutes(1));
+        var fresh = fixture.Receipt("twilio", "AC1", "SM-fresh", InboundDeliveryState.Delivered, observedAt: DateTimeOffset.UnixEpoch, from: "+19995550000");
+        await Assert.ThrowsExactlyAsync<EnvelopeFlowReceiptPendingException>(() => fixture.Handler.HandleAsync(fresh));
+        await Assert.ThrowsExactlyAsync<EnvelopeFlowReceiptPendingException>(() => fixture.Handler.HandleAsync(stale),
+            "The stale record was pruned, so a (rare) late redelivery starts a new grace window instead of reading an unbounded table.");
+        fixture.Host.Clock.Advance(TimeSpan.FromMinutes(11));
+        await fixture.Handler.HandleAsync(fresh);
+    }
+
+    [TestMethod]
     public async Task WhatsAppEnforcesTheWindowAndResolvesBindingsFromChannelState()
     {
         await using var fixture = await EnvelopeFlowFixture.CreateAsync();

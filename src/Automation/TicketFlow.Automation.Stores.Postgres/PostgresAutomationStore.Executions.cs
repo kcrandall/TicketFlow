@@ -84,6 +84,31 @@ public sealed partial class PostgresAutomationStore
         return rows;
     }
 
+    public async Task<IReadOnlyList<StoredAutomationExecution>> FindInterruptedAsync(TicketScope? scope, string triggerKeyPrefix, DateTimeOffset now, int limit,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(triggerKeyPrefix);
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, IAutomationExecutionStore.MaximumFindInterrupted);
+        var scoped = scope is not null ? $"AND scope_key=tf_key_v1(@tenant,@project,@environment,@app,@workspace) AND {ScopeWhere}" : string.Empty;
+        await using var command = source.CreateCommand($"""
+            SELECT {ScopeColumns}, {ExecutionColumns} FROM tf_automation_executions
+            WHERE NOT finished {scoped} AND starts_with(trigger_key, @prefix)
+              AND coalesce((state::jsonb ->> 'lease')::timestamptz, '-infinity') <= @now
+            ORDER BY started_at, execution_id LIMIT @limit
+            """);
+        if (scope is not null)
+            AddScope(command, scope);
+        AddText(command, "prefix", triggerKeyPrefix);
+        AddInstant(command, "now", now);
+        AddInt(command, "limit", limit);
+        var rows = new List<StoredAutomationExecution>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            rows.Add(ReadExecution(reader, ReadScope(reader, 0), offset: 5));
+        return rows;
+    }
+
     public Task<AutomationBeginResult> BeginAsync(TicketScope scope, AutomationExecution execution, CancellationToken cancellationToken = default) =>
         BeginCoreAsync(scope, execution, null, 0, cancellationToken);
 
@@ -425,15 +450,15 @@ public sealed partial class PostgresAutomationStore
         AddBool(command, "finished", execution.Status != AutomationExecutionStatus.Running);
     }
 
-    private static StoredAutomationExecution ReadExecution(NpgsqlDataReader reader, TicketScope scope)
+    private static StoredAutomationExecution ReadExecution(NpgsqlDataReader reader, TicketScope scope, int offset = 0)
     {
         try
         {
-            RequireFormat(reader.GetInt16(1));
-            var execution = AutomationCodec.DeserializeExecution(reader.GetString(2));
-            if (execution.Id != reader.GetGuid(0))
+            RequireFormat(reader.GetInt16(offset + 1));
+            var execution = AutomationCodec.DeserializeExecution(reader.GetString(offset + 2));
+            if (execution.Id != reader.GetGuid(offset))
                 throw new FormatException("The execution state belongs to a different record.");
-            return new StoredAutomationExecution(scope, execution, reader.GetInt64(3));
+            return new StoredAutomationExecution(scope, execution, reader.GetInt64(offset + 3));
         }
         catch (Exception error) when (error is ArgumentException or FormatException or InvalidCastException or InvalidOperationException)
         {

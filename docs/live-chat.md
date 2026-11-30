@@ -74,7 +74,9 @@ Persisted as versioned JSON (`LiveChatCodec`, `{"v":1,...}`, unknown properties 
   `RotateTokenAsync` issues a new secret, extends the session and keeps the previous hash valid for `TokenRotationGrace` (default
   2 minutes, half-open) for concurrent tabs. The SignalR visitor hub rotates automatically on connect. When the reloaded session shows
   that another tab rotated within `TokenRotationInterval`, rotation is skipped and `VisitorTokenRotated.Token` is `null` (keep the
-  current token), so concurrent tabs do not rotate twice.
+  current token), so concurrent tabs do not rotate twice. The grace-window previous token still reads and sends, but it can never
+  rotate the session or identify (elevate) it: both require the current token, so a superseded token cannot mint a new one and lock
+  out the current holder.
 - `EndSessionAsync` revokes the session (tokens stop working) and pushes `session.ended`; every connection of the session receives it
   and is then disconnected and closed by the realtime registry. Sessions revoked directly in the store (no event) are refused on
   their next call, and revoked or expired sessions receive no pushes: `LiveChatChannel` and `LiveChatSessionDirectory` skip

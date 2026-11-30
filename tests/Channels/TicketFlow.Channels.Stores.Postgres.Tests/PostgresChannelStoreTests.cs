@@ -49,6 +49,45 @@ public sealed class PostgresChannelStoreTests
     }
 
     [TestMethod]
+    public async Task ReceiptRetentionContract()
+    {
+        await using var database = await Database.CreateAsync();
+        await ChannelStoreContract.VerifyReceiptRetentionAsync(database.Store, database.Competing);
+    }
+
+    [TestMethod]
+    public async Task PreScopeReceiptRecordsArePrunedGloballyAndBackfilledOnReuse()
+    {
+        await using var database = await Database.CreateAsync();
+        var scope = TestScopes.Create();
+        var old = DateTimeOffset.UnixEpoch.AddDays(400);
+        // Rows written before the scope columns existed carry only the scope-hashing key and the first-seen time.
+        foreach (var receipt in new[] { "legacy-reused", "legacy-orphan" })
+            await using (var command = database.Storage.First.CreateCommand(
+                "INSERT INTO tf_channel_receipt_times(receipt_key, first_seen) VALUES(tf_key_v1(@tenant,@project,@environment,@app,@workspace,@receipt), @seen)"))
+            {
+                command.Parameters.AddWithValue("tenant", scope.TenantId);
+                command.Parameters.AddWithValue("project", scope.ProjectId);
+                command.Parameters.AddWithValue("environment", scope.EnvironmentId);
+                command.Parameters.AddWithValue("app", scope.AppId);
+                command.Parameters.AddWithValue("workspace", scope.WorkspaceId.Value);
+                command.Parameters.AddWithValue("receipt", receipt);
+                command.Parameters.AddWithValue("seen", old);
+                await command.ExecuteNonQueryAsync();
+            }
+
+        Assert.AreEqual(0, await database.Store.PruneReceiptTimesAsync(scope, old.AddDays(1), 10), "Unscoped legacy rows never match a scope.");
+        Assert.AreEqual(old, await database.Competing.GetOrAddReceiptTimeAsync(scope, "legacy-reused", old.AddDays(2)), "The legacy first-seen time is kept.");
+        Assert.AreEqual(1, await database.Store.PruneReceiptTimesAsync(scope, old.AddDays(1), 10), "Reuse backfilled the legacy row's scope.");
+        Assert.AreEqual(1, await database.Store.PruneReceiptTimesAsync(null, old.AddDays(1), 10), "Global pruning removes the orphaned legacy row.");
+        await using var count = database.Storage.First.CreateCommand("SELECT count(*) FROM tf_channel_receipt_times");
+        Assert.AreEqual(0L, await count.ExecuteScalarAsync());
+        await using var indexes = database.Storage.First.CreateCommand(
+            "SELECT count(*) FROM pg_indexes WHERE tablename = 'tf_channel_receipt_times' AND indexname IN ('tf_channel_receipt_times_first_seen', 'tf_channel_receipt_times_scope')");
+        Assert.AreEqual(2L, await indexes.ExecuteScalarAsync());
+    }
+
+    [TestMethod]
     public async Task ConversationStateContract()
     {
         await using var database = await Database.CreateAsync();

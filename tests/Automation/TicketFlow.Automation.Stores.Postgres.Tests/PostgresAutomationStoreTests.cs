@@ -64,6 +64,13 @@ public sealed class PostgresAutomationStoreTests
     }
 
     [TestMethod]
+    public async Task InterruptedContractUsesIndependentClients()
+    {
+        await using var database = await Database.CreateAsync();
+        await AutomationStoreContract.VerifyInterruptedAsync(database.Store, database.Competing);
+    }
+
+    [TestMethod]
     public async Task PurgeContractUsesIndependentClients()
     {
         await using var database = await Database.CreateAsync();
@@ -160,7 +167,7 @@ public sealed class PostgresAutomationStoreTests
         await using var database = await Database.CreateAsync();
         await database.Competing.InitializeAsync();
         var inspection = await new PostgresMigrationRunner(database.Storage.First, PostgresAutomationMigrations.Catalog).InspectAsync();
-        Assert.AreEqual(4, inspection.CurrentVersion);
+        Assert.AreEqual(5, inspection.CurrentVersion);
         Assert.AreEqual("ticketflow.automation", inspection.Component);
     }
 }

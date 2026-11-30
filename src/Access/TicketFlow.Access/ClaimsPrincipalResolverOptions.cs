@@ -23,6 +23,13 @@ public sealed class ClaimsPrincipalResolverOptions
     public IList<string> ProviderClaimTypes { get; } = ["idp", "identityflow:provider", "iss"];
 
     /// <summary>
+    /// Authentication types (schemes) whose identities may be resolved. Every claim is read from exactly one authenticated
+    /// identity: when this set is empty the principal must carry a single authenticated identity, otherwise a single
+    /// authenticated identity of one of these types. Unauthenticated or non-matching identities never contribute claims.
+    /// </summary>
+    public ISet<string> AuthenticationTypes { get; } = new HashSet<string>(StringComparer.Ordinal);
+
+    /// <summary>
     /// Internal TicketFlow worker API client identifiers that externally resolved claims can never impersonate.
     /// Hosts can add configured worker identities (for example from <c>TicketFlowServiceIdentities.Collect</c>).
     /// </summary>

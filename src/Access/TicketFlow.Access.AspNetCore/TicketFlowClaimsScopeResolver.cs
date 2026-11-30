@@ -4,7 +4,11 @@ using TicketFlow.Core;
 
 namespace TicketFlow.Access.AspNetCore;
 
-/// <summary>Resolves a <see cref="TicketScope"/> from claims on an authenticated <see cref="ClaimsPrincipal"/>.</summary>
+/// <summary>
+/// Resolves a <see cref="TicketScope"/> from claims on an authenticated <see cref="ClaimsPrincipal"/>. Scope dimensions are read only
+/// from the principal's single authenticated identity (<see cref="AccessPrincipalGuard.SelectAuthenticatedIdentity"/>): unauthenticated
+/// identities never supply dimensions, and a principal with several authenticated identities resolves no scope.
+/// </summary>
 public static class TicketFlowClaimsScopeResolver
 {
     public const string TenantClaimType = "tenant_id";
@@ -22,13 +26,28 @@ public static class TicketFlowClaimsScopeResolver
         return FromPrincipal(http.User, fallbackScope);
     }
 
-    public static TicketScope? FromPrincipal(ClaimsPrincipal? principal, TicketScope? fallbackScope = null)
+    public static TicketScope? FromPrincipal(ClaimsPrincipal? principal, TicketScope? fallbackScope = null) =>
+        FromPrincipal(principal, fallbackScope, authenticationTypes: null);
+
+    /// <summary>
+    /// Resolves the scope from the single authenticated identity of <paramref name="principal"/> whose authentication type is in
+    /// <paramref name="authenticationTypes"/> (any type when <see langword="null"/> or empty).
+    /// </summary>
+    public static TicketScope? FromPrincipal(ClaimsPrincipal? principal, TicketScope? fallbackScope, ICollection<string>? authenticationTypes)
     {
-        if (!TryResolveDimension(principal, TenantClaimType, legacyType: null, out var claimedTenant)
-            || !TryResolveDimension(principal, ProjectClaimType, legacyType: null, out var claimedProject)
-            || !TryResolveDimension(principal, EnvironmentClaimType, LegacyEnvironmentClaimType, out var claimedEnvironment)
-            || !TryResolveDimension(principal, AppClaimType, LegacyAppClaimType, out var claimedApp)
-            || !TryResolveDimension(principal, WorkspaceClaimType, LegacyWorkspaceClaimType, out var claimedWorkspace))
+        ClaimsIdentity? identity = null;
+        if (principal is not null && principal.Identities.Any(static candidate => candidate.IsAuthenticated))
+        {
+            identity = AccessPrincipalGuard.SelectAuthenticatedIdentity(principal, authenticationTypes);
+            if (identity is null)
+                return null;
+        }
+
+        if (!TryResolveDimension(identity, TenantClaimType, legacyType: null, out var claimedTenant)
+            || !TryResolveDimension(identity, ProjectClaimType, legacyType: null, out var claimedProject)
+            || !TryResolveDimension(identity, EnvironmentClaimType, LegacyEnvironmentClaimType, out var claimedEnvironment)
+            || !TryResolveDimension(identity, AppClaimType, LegacyAppClaimType, out var claimedApp)
+            || !TryResolveDimension(identity, WorkspaceClaimType, LegacyWorkspaceClaimType, out var claimedWorkspace))
             return null;
 
         var canInherit = fallbackScope is not null;
@@ -68,13 +87,13 @@ public static class TicketFlowClaimsScopeResolver
         return new TicketScope(tenantId, projectId, environmentId, appId, workspaceId);
     }
 
-    private static bool TryResolveDimension(ClaimsPrincipal? principal, string primaryType, string? legacyType, out string? value)
+    private static bool TryResolveDimension(ClaimsIdentity? identity, string primaryType, string? legacyType, out string? value)
     {
         value = null;
-        if (principal is null)
+        if (identity is null)
             return true;
 
-        foreach (var claim in principal.Claims)
+        foreach (var claim in identity.Claims)
         {
             if (!string.Equals(claim.Type, primaryType, StringComparison.Ordinal)
                 && (legacyType is null || !string.Equals(claim.Type, legacyType, StringComparison.Ordinal)))

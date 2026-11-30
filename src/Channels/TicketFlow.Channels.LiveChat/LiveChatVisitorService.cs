@@ -184,8 +184,13 @@ public sealed partial class LiveChatVisitorService : ILiveChatVisitorService
         if (await RequireLiveAsync(context, cancellationToken).ConfigureAwait(false) is not { } session)
             return Refused<VisitorTokenRotated>(LiveChatRefusal.Unauthenticated);
         var now = time.GetUtcNow();
+        // Another tab rotated moments ago: nothing is written and no token is issued.
         if (context.RotationRecommended && session.Session.TokenIssuedAt > now - options.TokenRotationInterval)
             return Value(new VisitorTokenRotated(new VisitorSessionContext(session, false, context.AuthenticatedTokenHash), null));
+        // Only the current token may mint a new one: a previous token still inside its grace window must never rotate the session
+        // (that would hand its holder the new token and lock out the current holder).
+        if (!VisitorSessionTokens.VerifyCurrent(session.Session, context.AuthenticatedTokenHash.Span))
+            return Refused<VisitorTokenRotated>(LiveChatRefusal.Unauthenticated);
         var token = VisitorSessionTokens.Issue(session.Session.Id);
         var rotated = session.Session.With(tokenHash: token.Hash, tokenIssuedAt: now, expiresAt: now + options.SessionLifetime,
             previous: (session.Session.TokenHash, now + options.TokenRotationGrace));
@@ -200,7 +205,8 @@ public sealed partial class LiveChatVisitorService : ILiveChatVisitorService
     {
         if (identification.Value is null)
             throw new ArgumentException("An identification is required.", nameof(identification));
-        if (await RequireLiveAsync(context, cancellationToken).ConfigureAwait(false) is not { } session)
+        // Identity elevation rotates the token, so like rotation it requires the current token (never a grace-window previous token).
+        if (await RequireLiveAsync(context, cancellationToken, requireCurrentToken: true).ConfigureAwait(false) is not { } session)
             return Refused<VisitorSessionIdentified>(LiveChatRefusal.Unauthenticated);
         if (await LoadWidgetAsync(session.Scope, session.Session.ConfigurationId, cancellationToken).ConfigureAwait(false) is not { } found)
             return Refused<VisitorSessionIdentified>(LiveChatRefusal.Unavailable);
@@ -663,7 +669,11 @@ public sealed partial class LiveChatVisitorService : ILiveChatVisitorService
     private bool OriginAllowed(LiveChatWidget widget, string? origin) =>
         origin is null ? options.AllowMissingOrigin : LiveChatOrigin.IsAllowed(widget, origin);
 
-    private async Task<StoredVisitorSession?> RequireLiveAsync(VisitorSessionContext context, CancellationToken cancellationToken)
+    /// <summary>
+    /// The live stored session when the context's token still authenticates it: the current token, or (unless
+    /// <paramref name="requireCurrentToken"/>) the previous token within its rotation grace window.
+    /// </summary>
+    private async Task<StoredVisitorSession?> RequireLiveAsync(VisitorSessionContext context, CancellationToken cancellationToken, bool requireCurrentToken = false)
     {
         ArgumentNullException.ThrowIfNull(context);
         var now = time.GetUtcNow();
@@ -671,7 +681,9 @@ public sealed partial class LiveChatVisitorService : ILiveChatVisitorService
         return current is not null
             && current.Scope == context.Scope
             && current.Session.IsLive(now)
-            && VisitorSessionTokens.Verify(current.Session, context.AuthenticatedTokenHash.Span, now)
+            && (requireCurrentToken
+                ? VisitorSessionTokens.VerifyCurrent(current.Session, context.AuthenticatedTokenHash.Span)
+                : VisitorSessionTokens.Verify(current.Session, context.AuthenticatedTokenHash.Span, now))
             ? current
             : null;
     }

@@ -63,6 +63,8 @@ public sealed class IdentityFlowVisitorTokenValidator : IVisitorTokenValidator, 
 {
     private readonly IdentityFlowVisitorTokenOptions options;
     private readonly ConfigurationManager<OpenIdConnectConfiguration>? configuration;
+    private readonly string? metadataAddress;
+    private readonly HttpDocumentRetriever? documents;
     private readonly HttpClient? backchannel;
     private readonly JsonWebTokenHandler handler = new() { MapInboundClaims = false };
     private readonly string[]? validTypes;
@@ -99,8 +101,9 @@ public sealed class IdentityFlowVisitorTokenValidator : IVisitorTokenValidator, 
             var metadata = this.options.MetadataAddress ?? (this.options.Authority is { } authority ? authority.TrimEnd('/') + "/.well-known/openid-configuration" : null)
                 ?? throw new InvalidOperationException("IdentityFlowVisitorTokenOptions requires an Authority, a MetadataAddress or static signing keys.");
             backchannel = new HttpClient(this.options.BackchannelHandler ?? CreateDefaultBackchannelHandler(), disposeHandler: this.options.BackchannelHandler is null) { Timeout = TimeSpan.FromSeconds(30) };
-            configuration = new ConfigurationManager<OpenIdConnectConfiguration>(metadata, new OpenIdConnectConfigurationRetriever(),
-                new HttpDocumentRetriever(backchannel) { RequireHttps = this.options.RequireHttpsMetadata })
+            metadataAddress = metadata;
+            documents = new HttpDocumentRetriever(backchannel) { RequireHttps = this.options.RequireHttpsMetadata };
+            configuration = new ConfigurationManager<OpenIdConnectConfiguration>(metadata, new OpenIdConnectConfigurationRetriever(), documents)
             {
                 AutomaticRefreshInterval = this.options.AutomaticRefreshInterval,
                 RefreshInterval = this.options.RefreshInterval,
@@ -155,22 +158,21 @@ public sealed class IdentityFlowVisitorTokenValidator : IVisitorTokenValidator, 
         try
         {
             result = await handler.ValidateTokenAsync(token, parameters).ConfigureAwait(false);
-            // An unknown key identifier may mean the issuer rotated keys: trigger at most one rate-limited refresh per RefreshInterval and retry once.
+            // An unknown key identifier may mean the issuer rotated keys: at most one rate-limited forced refresh per RefreshInterval, then
+            // one retry. ConfigurationManager.RequestRefresh only schedules a background refresh (after a cooldown), so waiting for it races
+            // the thread pool; the retry instead awaits one direct metadata fetch over the same hardened backchannel, and the cached manager
+            // catches up in the background.
             if (configuration is not null && !result.IsValid && result.Exception is SecurityTokenSignatureKeyNotFoundException && TryBeginForcedRefresh())
             {
-                var before = await configuration.GetConfigurationAsync(cancellationToken).ConfigureAwait(false);
                 configuration.RequestRefresh();
-                var current = await configuration.GetConfigurationAsync(cancellationToken).ConfigureAwait(false);
-                // ConfigurationManager enforces a minimum 1-second cooldown after its initial fetch before
-                // honoring RequestRefresh(), so poll up to ~2 seconds while returning immediately once refreshed.
-                for (var attempt = 0; ReferenceEquals(current, before) && attempt < 22; attempt++)
+                if (await FetchConfigurationAsync(cancellationToken).ConfigureAwait(false) is { } fresh)
                 {
-                    await Task.Delay(attempt < 2 ? 10 : attempt < 4 ? 50 : 100, cancellationToken).ConfigureAwait(false);
-                    configuration.RequestRefresh();
-                    current = await configuration.GetConfigurationAsync(cancellationToken).ConfigureAwait(false);
+                    var retry = parameters.Clone();
+                    retry.ConfigurationManager = null;
+                    retry.IssuerSigningKeys = fresh.SigningKeys;
+                    retry.ValidIssuers = validIssuers ?? (fresh.Issuer is { Length: > 0 } issuer ? [issuer] : null);
+                    result = await handler.ValidateTokenAsync(token, retry).ConfigureAwait(false);
                 }
-                if (!ReferenceEquals(current, before))
-                    result = await handler.ValidateTokenAsync(token, parameters).ConfigureAwait(false);
             }
         }
         catch (Exception error) when (error is ArgumentException or SecurityTokenException)
@@ -189,6 +191,19 @@ public sealed class IdentityFlowVisitorTokenValidator : IVisitorTokenValidator, 
         catch (ArgumentException)
         {
             return VisitorTokenRejected.Instance;
+        }
+    }
+
+    private async Task<OpenIdConnectConfiguration?> FetchConfigurationAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await OpenIdConnectConfigurationRetriever.GetAsync(metadataAddress!, documents!, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            // An unreachable or invalid issuer leaves the token rejected; details are never logged.
+            return null;
         }
     }
 

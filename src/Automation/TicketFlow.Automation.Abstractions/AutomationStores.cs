@@ -153,6 +153,7 @@ public interface IAutomationExecutionStore
 {
     public const int MaximumFindMany = IAutomationRuleStore.MaximumRulesPerWorkspace;
     public const int MaximumPurge = 10_000;
+    public const int MaximumFindInterrupted = 100;
 
     Task<IReadOnlyDictionary<AutomationRuleId, StoredAutomationExecution>> FindManyAsync(TicketScope scope, ConversationId? conversation, string triggerKey,
         IReadOnlyCollection<AutomationRuleId> rules, CancellationToken cancellationToken = default);
@@ -161,6 +162,16 @@ public interface IAutomationExecutionStore
 
     /// <summary>Running executions for the occurrence, including executions whose rule has since changed or been removed.</summary>
     Task<IReadOnlyList<StoredAutomationExecution>> FindRunningAsync(TicketScope scope, ConversationId conversation, string triggerKey, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Up to <paramref name="limit"/> (at most <see cref="MaximumFindInterrupted"/>) unfinished executions whose lease expired at or before
+    /// <paramref name="now"/> (or that never carried one) and whose trigger key starts with <paramref name="triggerKeyPrefix"/>, oldest
+    /// <see cref="AutomationExecution.StartedAt"/> first (then by identifier) — confined to <paramref name="scope"/> when supplied, otherwise
+    /// across every scope (each row carries its own full scope). Recovery passes resume these interrupted executions from their persisted
+    /// plans because their occurrence (a scheduled slot or a contact change) is not redelivered.
+    /// </summary>
+    Task<IReadOnlyList<StoredAutomationExecution>> FindInterruptedAsync(TicketScope? scope, string triggerKeyPrefix, DateTimeOffset now, int limit,
+        CancellationToken cancellationToken = default);
 
     /// <summary>Atomically admits a new execution or records rate suppression under the conversation's full scope and occurrence key.</summary>
     Task<AutomationBeginResult> BeginLimitedAsync(TicketScope scope, AutomationExecution execution, DateTimeOffset since, int limit, CancellationToken cancellationToken = default);

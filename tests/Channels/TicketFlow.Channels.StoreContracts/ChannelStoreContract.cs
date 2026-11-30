@@ -16,6 +16,40 @@ public static class ChannelStoreContract
     private static readonly ChannelKind Email = new("email");
     private static readonly ChannelKind Sms = new("sms");
 
+    /// <summary>Receipt first-seen retention: oldest-first bounded pruning, confined to a scope or across scopes, and per-scope purge.</summary>
+    public static async Task VerifyReceiptRetentionAsync(IChannelEndpointStore store, IChannelEndpointStore competing)
+    {
+        var scope = TestScopes.Create(workspaceId: "receipts-" + Guid.NewGuid().ToString("N")[..8]);
+        var other = TestScopes.LevelVariants(scope)[1];
+        var sibling = TestScopes.LevelVariants(scope)[5];
+        var start = DateTimeOffset.UnixEpoch.AddDays(200);
+        await store.GetOrAddReceiptTimeAsync(scope, "r1", start);
+        await store.GetOrAddReceiptTimeAsync(scope, "r2", start.AddHours(1));
+        await store.GetOrAddReceiptTimeAsync(scope, "r4", start.AddHours(3));
+        await store.GetOrAddReceiptTimeAsync(other, "r1", start);
+        await store.GetOrAddReceiptTimeAsync(sibling, "r1", start);
+
+        Assert.AreEqual(1, await competing.PruneReceiptTimesAsync(scope, start.AddHours(2), 1), "Bounded by the limit.");
+        Assert.AreEqual(start.AddHours(1), await store.GetOrAddReceiptTimeAsync(scope, "r2", start.AddHours(9)), "Oldest first: r2 survives the first batch.");
+        Assert.AreEqual(1, await competing.PruneReceiptTimesAsync(scope, start.AddHours(2), 10));
+        Assert.AreEqual(0, await competing.PruneReceiptTimesAsync(scope, start.AddHours(2), 10), "Nothing older than the cutoff is left in the scope.");
+        Assert.AreEqual(start.AddHours(9), await store.GetOrAddReceiptTimeAsync(scope, "r1", start.AddHours(9)), "Pruned records are recorded afresh.");
+        Assert.AreEqual(start.AddHours(3), await store.GetOrAddReceiptTimeAsync(scope, "r4", start.AddHours(9)), "Records at or after the cutoff are kept.");
+        Assert.AreEqual(start, await store.GetOrAddReceiptTimeAsync(other, "r1", start.AddHours(9)), "Scoped pruning never touches other scopes.");
+        Assert.AreEqual(start, await store.GetOrAddReceiptTimeAsync(sibling, "r1", start.AddHours(9)));
+
+        Assert.AreEqual(1, await store.PruneReceiptTimesAsync(sibling, DateTimeOffset.MaxValue, IChannelEndpointStore.MaximumReceiptPrune), "A scope can be purged.");
+        Assert.AreEqual(start.AddHours(10), await store.GetOrAddReceiptTimeAsync(sibling, "r1", start.AddHours(10)));
+        Assert.AreEqual(start, await store.GetOrAddReceiptTimeAsync(other, "r1", start.AddHours(10)));
+
+        Assert.AreEqual(1, await competing.PruneReceiptTimesAsync(null, start.AddHours(2), IChannelEndpointStore.MaximumReceiptPrune));
+        Assert.AreEqual(start.AddHours(11), await store.GetOrAddReceiptTimeAsync(other, "r1", start.AddHours(11)), "Unscoped pruning spans scopes.");
+        Assert.AreEqual(start.AddHours(3), await store.GetOrAddReceiptTimeAsync(scope, "r4", start.AddHours(11)));
+
+        await Assert.ThrowsExactlyAsync<ArgumentOutOfRangeException>(() => store.PruneReceiptTimesAsync(scope, start, 0));
+        await Assert.ThrowsExactlyAsync<ArgumentOutOfRangeException>(() => store.PruneReceiptTimesAsync(scope, start, IChannelEndpointStore.MaximumReceiptPrune + 1));
+    }
+
     public static async Task VerifyEndpointsAsync(IChannelEndpointStore store, IChannelEndpointStore competing)
     {
         var scope = TestScopes.Create(workspaceId: "endpoints");

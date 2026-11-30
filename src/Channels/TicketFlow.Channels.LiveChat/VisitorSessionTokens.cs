@@ -68,6 +68,17 @@ public static class VisitorSessionTokens
         return current | (previous & previousLive);
     }
 
+    /// <summary>
+    /// True only when <paramref name="secretHash"/> matches the session's <em>current</em> token hash (constant time). The previous token
+    /// accepted by <see cref="Verify"/> during the rotation grace window never satisfies this: privileged session mutations (token rotation,
+    /// identity elevation) require it so a superseded token can never mint a new one and lock out the current holder.
+    /// </summary>
+    public static bool VerifyCurrent(VisitorSession session, ReadOnlySpan<byte> secretHash)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        return CryptographicOperations.FixedTimeEquals(session.TokenHash.Span, secretHash);
+    }
+
     private static byte[] Hash(ReadOnlySpan<char> secret)
     {
         Span<byte> ascii = stackalloc byte[SecretCharLength];

@@ -213,6 +213,7 @@ public sealed class InMemoryAutomationExecutionStore(int maximumExecutionsPerSco
     {
         public Dictionary<Guid, StoredAutomationExecution> Executions { get; } = [];
         public PriorityQueue<Guid, DateTimeOffset> FinishedByAge { get; } = new();
+        public HashSet<Guid> Running { get; } = [];
     }
 
     private readonly Lock gate = new();
@@ -226,6 +227,36 @@ public sealed class InMemoryAutomationExecutionStore(int maximumExecutionsPerSco
         lock (gate)
             return Task.FromResult<IReadOnlyList<StoredAutomationExecution>>(scopes.TryGetValue(scope, out var bucket)
                 ? [.. bucket.Executions.Values.Where(row => row.Execution.Status == AutomationExecutionStatus.Running && row.Execution.Conversation == conversation && string.Equals(row.Execution.TriggerKey, triggerKey, StringComparison.Ordinal))] : []);
+    }
+
+    public Task<IReadOnlyList<StoredAutomationExecution>> FindInterruptedAsync(TicketScope? scope, string triggerKeyPrefix, DateTimeOffset now, int limit,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(triggerKeyPrefix);
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, IAutomationExecutionStore.MaximumFindInterrupted);
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (gate)
+        {
+            var found = new List<StoredAutomationExecution>();
+            foreach (var (bucketScope, bucket) in scopes)
+            {
+                if (scope is not null && bucketScope != scope)
+                    continue;
+                foreach (var id in bucket.Running)
+                    if (bucket.Executions.TryGetValue(id, out var row) && row.Execution.Status == AutomationExecutionStatus.Running
+                        && (row.Execution.LeaseUntil is not { } lease || lease <= now) && row.Execution.TriggerKey.StartsWith(triggerKeyPrefix, StringComparison.Ordinal))
+                        found.Add(row);
+            }
+            found.Sort(static (left, right) =>
+            {
+                var order = left.Execution.StartedAt.CompareTo(right.Execution.StartedAt);
+                return order != 0 ? order : string.CompareOrdinal(left.Id.ToString("D"), right.Id.ToString("D"));
+            });
+            if (found.Count > limit)
+                found.RemoveRange(limit, found.Count - limit);
+            return Task.FromResult<IReadOnlyList<StoredAutomationExecution>>(found);
+        }
     }
 
     public Task<AutomationBeginResult> BeginLimitedAsync(TicketScope scope, AutomationExecution execution, DateTimeOffset since, int limit, CancellationToken cancellationToken = default)
@@ -264,6 +295,8 @@ public sealed class InMemoryAutomationExecutionStore(int maximumExecutionsPerSco
             bucket.Executions[execution.Id] = stored;
             if (execution.Status != AutomationExecutionStatus.Running)
                 bucket.FinishedByAge.Enqueue(execution.Id, execution.StartedAt);
+            else
+                bucket.Running.Add(execution.Id);
             keys[key] = execution.Id;
             Index(scope, execution, execution.ProducedSequences);
             return Task.FromResult<AutomationBeginResult>(new AutomationExecutionStarted(stored));
@@ -300,7 +333,10 @@ public sealed class InMemoryAutomationExecutionStore(int maximumExecutionsPerSco
             var stored = new StoredAutomationExecution(scope, execution, existing.Revision + 1);
             bucket.Executions[execution.Id] = stored;
             if (existing.Execution.Status == AutomationExecutionStatus.Running && execution.Status != AutomationExecutionStatus.Running)
+            {
                 bucket.FinishedByAge.Enqueue(execution.Id, execution.StartedAt);
+                bucket.Running.Remove(execution.Id);
+            }
             if (sequences is { Count: > 0 })
                 Index(scope, execution, sequences);
             return Task.FromResult<StoreWriteResult<StoredAutomationExecution, AutomationWriteRejection>>(new StoreApplied<StoredAutomationExecution>(stored));
@@ -475,6 +511,7 @@ public sealed class InMemoryAutomationExecutionStore(int maximumExecutionsPerSco
     private void Remove(ScopeBucket bucket, StoredAutomationExecution stored)
     {
         bucket.Executions.Remove(stored.Id);
+        bucket.Running.Remove(stored.Id);
         keys.Remove(Key(stored.Scope, stored.Execution.Rule, stored.Execution.Conversation, stored.Execution.TriggerKey));
         if (stored.Execution.Conversation is { } conversation)
             foreach (var sequence in stored.Execution.ProducedSequences)

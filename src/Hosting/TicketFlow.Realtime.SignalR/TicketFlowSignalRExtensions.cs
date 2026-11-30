@@ -77,7 +77,7 @@ public static class TicketFlowSignalRExtensions
             {
                 result = await visitors.UploadAttachmentAsync(authenticated.Value, fileName, http.Request.ContentType ?? string.Empty, boundedBody, http.RequestAborted).ConfigureAwait(false);
             }
-            catch (UploadLimitExceededException)
+            catch (AttachmentTooLargeException)
             {
                 return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
             }
@@ -107,8 +107,6 @@ public static class TicketFlowSignalRExtensions
         public long? MaxRequestBodySize { get; } = maxRequestBodySize;
     }
 
-    private sealed class UploadLimitExceededException() : IOException("The upload body exceeds MaximumUploadBytes.");
-
     private sealed class BoundedUploadStream(Stream inner, long maximumBytes) : Stream
     {
         private long read;
@@ -127,13 +125,29 @@ public static class TicketFlowSignalRExtensions
         public override int Read(Span<byte> buffer)
         {
             var cap = SliceForLimit(buffer.Length);
-            return Count(inner.Read(buffer[..cap]));
+            try
+            {
+                return Count(inner.Read(buffer[..cap]));
+            }
+            catch (BadHttpRequestException error) when (error.StatusCode == StatusCodes.Status413PayloadTooLarge)
+            {
+                limitExceeded = true;
+                throw new AttachmentTooLargeException();
+            }
         }
 
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
             var cap = SliceForLimit(buffer.Length);
-            return Count(await inner.ReadAsync(buffer[..cap], cancellationToken).ConfigureAwait(false));
+            try
+            {
+                return Count(await inner.ReadAsync(buffer[..cap], cancellationToken).ConfigureAwait(false));
+            }
+            catch (BadHttpRequestException error) when (error.StatusCode == StatusCodes.Status413PayloadTooLarge)
+            {
+                limitExceeded = true;
+                throw new AttachmentTooLargeException();
+            }
         }
 
         public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
@@ -150,7 +164,7 @@ public static class TicketFlowSignalRExtensions
         private int SliceForLimit(int requested)
         {
             if (limitExceeded)
-                throw new UploadLimitExceededException();
+                throw new AttachmentTooLargeException();
             if (requested <= 0)
                 return 0;
             var remaining = maximumBytes - read;
@@ -163,7 +177,7 @@ public static class TicketFlowSignalRExtensions
             if (read > maximumBytes)
             {
                 limitExceeded = true;
-                throw new UploadLimitExceededException();
+                throw new AttachmentTooLargeException();
             }
             return bytes;
         }

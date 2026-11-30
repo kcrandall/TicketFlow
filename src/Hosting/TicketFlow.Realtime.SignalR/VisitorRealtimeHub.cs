@@ -79,6 +79,10 @@ public sealed class VisitorRealtimeHub(IRealtimeSubscriptions subscriptions, ILi
         await Task.WhenAll(widgetTask, conversationsTask).ConfigureAwait(false);
         var widget = await widgetTask.ConfigureAwait(false);
         var conversations = await conversationsTask.ConfigureAwait(false);
+        if (widget.Value is LiveChatRefused { Reason: LiveChatRefusal.Unauthenticated } widgetRefused)
+            return Failure(widgetRefused);
+        if (conversations.Value is LiveChatRefused { Reason: LiveChatRefusal.Unauthenticated } conversationsRefused)
+            return Failure(conversationsRefused);
         return HubResult.Success(new Dictionary<string, object?>(6, StringComparer.Ordinal)
         {
             ["token"] = issued,
@@ -124,8 +128,13 @@ public sealed class VisitorRealtimeHub(IRealtimeSubscriptions subscriptions, ILi
         switch (await visitors.IdentifyAsync(session, identification, Context.ConnectionAborted).ConfigureAwait(false))
         {
             case TicketValue<VisitorSessionIdentified> identified:
-                if (detached && !await AttachSubscriptionAsync(identified.Value.Context).ConfigureAwait(false))
-                    return HubResult.Failure("limit-reached");
+                if (detached)
+                {
+                    if (!await AttachSubscriptionAsync(identified.Value.Context).ConfigureAwait(false))
+                        return HubResult.Failure("limit-reached");
+                    if ((await visitors.GetSessionWidgetAsync(identified.Value.Context, Context.ConnectionAborted).ConfigureAwait(false)).Value is LiveChatRefused { Reason: LiveChatRefusal.Unauthenticated } staleIdentified)
+                        return Failure(staleIdentified);
+                }
                 Context.Items[ContextKey] = identified.Value.Context;
                 return HubResult.Success(new Dictionary<string, object?>(2, StringComparer.Ordinal)
                 {
@@ -134,14 +143,13 @@ public sealed class VisitorRealtimeHub(IRealtimeSubscriptions subscriptions, ILi
                 });
             case LiveChatRefused refused:
                 if (refused.Reason == LiveChatRefusal.Unauthenticated)
-                {
-                    subscriptions.Disconnect(Context.ConnectionId);
-                    Context.Items.Remove(ContextKey);
-                }
-                else if (detached)
+                    return Failure(refused);
+                if (detached)
                 {
                     if (!await AttachSubscriptionAsync(session).ConfigureAwait(false))
                         return HubResult.Failure("limit-reached");
+                    if ((await visitors.GetSessionWidgetAsync(session, Context.ConnectionAborted).ConfigureAwait(false)).Value is LiveChatRefused { Reason: LiveChatRefusal.Unauthenticated } staleSession)
+                        return Failure(staleSession);
                     Context.Items[ContextKey] = session;
                 }
                 return Failure(refused);
@@ -284,13 +292,21 @@ public sealed class VisitorRealtimeHub(IRealtimeSubscriptions subscriptions, ILi
         return HubResult.Failure("unavailable");
     }
 
-    private static HubResult Simple(TicketResult<bool, LiveChatRefused> result) => result switch
+    private HubResult Simple(TicketResult<bool, LiveChatRefused> result) => result switch
     {
         TicketValue<bool> => HubResult.Success(),
         LiveChatRefused refused => Failure(refused),
     };
 
-    private static HubResult Failure(LiveChatRefused refused) => new(false, RealtimeWireFormat.Token(refused.Reason), refused.Errors.Count > 0 ? refused.Errors : null);
+    private HubResult Failure(LiveChatRefused refused)
+    {
+        if (refused.Reason == LiveChatRefusal.Unauthenticated)
+        {
+            subscriptions.Disconnect(Context.ConnectionId);
+            Context.Items.Remove(ContextKey);
+        }
+        return new(false, RealtimeWireFormat.Token(refused.Reason), refused.Errors.Count > 0 ? refused.Errors : null);
+    }
 
     private static ConversationId? Id(string? value)
     {

@@ -242,17 +242,21 @@ public sealed class SignalRReviewTests
         Assert.AreEqual(16, JsonElement.Parse(await exact.Content.ReadAsStringAsync()).GetProperty("sizeBytes").GetInt64());
         Assert.AreEqual(1, store.StoredCount);
 
-        // One byte over MaximumUploadBytes with no Content-Length returns 413 and leaves no orphan attachment.
+        // One byte over MaximumUploadBytes with no Content-Length returns 413, surfaces AttachmentTooLargeException to the store, and leaves no orphan attachment.
         var oneOver = await client.SendAsync(ChunkedUpload(new byte[17]));
         Assert.IsNull(observedContentLength);
         Assert.AreEqual(HttpStatusCode.RequestEntityTooLarge, oneOver.StatusCode);
         Assert.AreEqual(1, store.StoredCount, "Exceeded chunked upload must not leave an orphan attachment.");
+        Assert.AreEqual(1, store.AttachmentTooLargeCount, "Store must observe the documented AttachmentTooLargeException when MaximumUploadBytes trips first.");
+        Assert.AreEqual(0, store.UnexpectedExceptionCount);
 
-        // Larger chunked payload also returns 413 without storing.
+        // Larger chunked payload also returns 413 with AttachmentTooLargeException and without storing.
         var large = await client.SendAsync(ChunkedUpload(new byte[1024]));
         Assert.IsNull(observedContentLength);
         Assert.AreEqual(HttpStatusCode.RequestEntityTooLarge, large.StatusCode);
         Assert.AreEqual(1, store.StoredCount);
+        Assert.AreEqual(2, store.AttachmentTooLargeCount);
+        Assert.AreEqual(0, store.UnexpectedExceptionCount);
 
         // Fixed Content-Length fast-path still returns 413.
         var fixedOver = new HttpRequestMessage(HttpMethod.Post, "/ticketflow/livechat/attachments") { Content = new ByteArrayContent(new byte[17]) };
@@ -339,6 +343,58 @@ public sealed class SignalRReviewTests
         Assert.AreEqual(conversation, resumed.GetProperty("conversations")[0].GetProperty("conversation").GetString());
     }
 
+    [TestMethod]
+    public async Task VisitorConnectRacingWithIdentifyDetachesStaleSubscriptionAndReceivesNoPostElevationEvents()
+    {
+        var secret = Encoding.UTF8.GetBytes("an-inbox-secret-of-at-least-32-bytes!!");
+        var attackerReachedSubscribe = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseAttackerSubscribe = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pauseNextSubscribe = 0;
+
+        await using var host = await CreateAsync(configureServices: services =>
+        {
+            services.AddSingleton<ILiveChatIdentitySecretResolver>(new FixedIdentitySecretResolver(secret));
+            services.AddSingleton<IRealtimeSubscriptions>(sp => new PausingSubscribeSubscriptions(
+                sp.GetRequiredService<RealtimeSubscriptionRegistry>(),
+                () => Interlocked.CompareExchange(ref pauseNextSubscribe, 0, 1) == 1,
+                attackerReachedSubscribe,
+                releaseAttackerSubscribe));
+        });
+
+        var victimTab = host.Hub(VisitorPath);
+        var victimEvents = SignalRHost.Events(victimTab);
+        await victimTab.StartAsync();
+        var preAuthToken = Ok(await victimTab.InvokeAsync<JsonElement>("Connect", WidgetKey, null)).GetProperty("token").GetString()!;
+
+        // Pause the attacker's Connect right before subscribing (after AuthenticateForWidgetAsync already verified preAuthToken).
+        var attackerTab = host.Hub(VisitorPath);
+        var attackerEvents = SignalRHost.Events(attackerTab);
+        await attackerTab.StartAsync();
+        Volatile.Write(ref pauseNextSubscribe, 1);
+        var attackerConnectTask = attackerTab.InvokeAsync<JsonElement>("Connect", WidgetKey, preAuthToken);
+        await attackerReachedSubscribe.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Victim elevates and rotates the token while the attacker is not yet subscribed (so the attacker misses VisitorSessionEndedEvent).
+        var sig = VisitorIdentityHmac.Compute(secret, "user-race");
+        var identified = Ok(await victimTab.InvokeAsync<JsonElement>("Identify", "hmac", "user-race", sig, "Grace"));
+        Assert.IsTrue(identified.GetProperty("verified").GetBoolean());
+
+        // Release the attacker's subscription; post-subscribe liveness verification must reject Connect and detach the subscription.
+        releaseAttackerSubscribe.TrySetResult();
+        var attackerConnectResult = await attackerConnectTask.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.AreEqual("unauthenticated", Error(attackerConnectResult));
+        Assert.AreEqual("unauthenticated", Error(await attackerTab.InvokeAsync<JsonElement>("SendMessage", "a1", "hijack", null)));
+
+        // Post-elevation messages and agent replies reach only the victim, never the detached attacker.
+        var sent = Ok(await victimTab.InvokeAsync<JsonElement>("SendMessage", "v1", "Secret inquiry", null));
+        var conversation = sent.GetProperty("conversation").GetString()!;
+        Assert.AreEqual("Secret inquiry", (await NextAsync(victimEvents, "message")).GetProperty("data").GetProperty("body").GetString());
+        Assert.IsInstanceOfType<ConversationApplied>((await host.ReplyAsync(conversation, "Confidential answer")).Value);
+        await host.DispatchAsync();
+        Assert.AreEqual("Confidential answer", (await NextAsync(victimEvents, "message")).GetProperty("data").GetProperty("body").GetString());
+        Assert.IsFalse(attackerEvents.Reader.TryRead(out _), "Detached pre-elevation attacker must not receive post-elevation messages.");
+    }
+
     private sealed class ChunkedBytesContent(byte[] bytes) : HttpContent
     {
         protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) => stream.WriteAsync(bytes).AsTask();
@@ -354,18 +410,57 @@ public sealed class SignalRReviewTests
     {
         private readonly InMemoryAttachmentStore inner = new();
         private int stored;
+        private int attachmentTooLarge;
+        private int unexpectedExceptions;
 
         public int StoredCount => Volatile.Read(ref stored);
+        public int AttachmentTooLargeCount => Volatile.Read(ref attachmentTooLarge);
+        public int UnexpectedExceptionCount => Volatile.Read(ref unexpectedExceptions);
 
         public async Task<StoredAttachment> StoreAsync(AttachmentUpload upload, CancellationToken cancellationToken = default)
         {
-            var result = await inner.StoreAsync(upload, cancellationToken).ConfigureAwait(false);
-            Interlocked.Increment(ref stored);
-            return result;
+            try
+            {
+                var result = await inner.StoreAsync(upload, cancellationToken).ConfigureAwait(false);
+                Interlocked.Increment(ref stored);
+                return result;
+            }
+            catch (AttachmentTooLargeException)
+            {
+                Interlocked.Increment(ref attachmentTooLarge);
+                throw;
+            }
+            catch
+            {
+                Interlocked.Increment(ref unexpectedExceptions);
+                throw;
+            }
         }
 
         public Task<AttachmentRef?> FindAsync(TicketScope scope, VisitorSessionId session, string storageRef, CancellationToken cancellationToken = default) =>
             inner.FindAsync(scope, session, storageRef, cancellationToken);
+    }
+
+    private sealed class PausingSubscribeSubscriptions(IRealtimeSubscriptions inner, Func<bool> shouldPause,
+        TaskCompletionSource reached, TaskCompletionSource release) : IRealtimeSubscriptions
+    {
+        public RealtimeConnectResult Connect(IRealtimeConnection connection) => inner.Connect(connection);
+
+        public async Task<RealtimeSubscribeResult> SubscribeAsync(string connectionId, RealtimeTopic topic, CancellationToken cancellationToken = default)
+        {
+            if (shouldPause())
+            {
+                reached.TrySetResult();
+                await release.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            return await inner.SubscribeAsync(connectionId, topic, cancellationToken).ConfigureAwait(false);
+        }
+
+        public bool Unsubscribe(string connectionId, RealtimeTopic topic) => inner.Unsubscribe(connectionId, topic);
+
+        public void Disconnect(string connectionId) => inner.Disconnect(connectionId);
+
+        public IReadOnlyList<RealtimeTopic> Topics(string connectionId) => inner.Topics(connectionId);
     }
 
     private sealed class FixedIdentitySecretResolver(byte[] secret) : ILiveChatIdentitySecretResolver

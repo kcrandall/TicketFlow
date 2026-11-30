@@ -320,9 +320,58 @@ public sealed class EnvelopeFlowRoundTripTests
         Assert.AreEqual(2, services.Count(descriptor => descriptor.ServiceType == typeof(ITicketChannel)));
     }
 
+    [TestMethod]
+    public async Task SubMicrosecondClockStillPrunesScopeAndLegacyReceiptsOnInitialInsert()
+    {
+        await using var fixture = await EnvelopeFlowFixture.CreateAsync();
+        var inner = fixture.Host.Services.GetRequiredService<IChannelEndpointStore>();
+        var recording = new MicrosecondTruncatingEndpointStore(inner);
+        var handler = new EnvelopeFlowInboundEventHandler(recording,
+            fixture.Host.Services.GetRequiredService<IInboundChannelPipeline>(),
+            fixture.Host.Services.GetRequiredService<IChannelDeliveryIngestor>(),
+            fixture.Host.Services.GetRequiredService<IChannelWorkerPrincipalResolver>(),
+            fixture.Host.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<EnvelopeFlowIntegrationOptions>>(), fixture.Host.Clock);
+
+        // Advance clock by 7 sub-microsecond ticks (700 ns) to match Linux/Windows System clock precision vs PostgreSQL timestamptz.
+        fixture.Host.Clock.Advance(TimeSpan.FromTicks(7));
+        await Assert.ThrowsExactlyAsync<EnvelopeFlowReceiptPendingException>(() =>
+            handler.HandleAsync(fixture.Receipt("mailgun", "acct", "<unmatched-subus@x>", InboundDeliveryState.Delivered)));
+
+        Assert.IsTrue(recording.PruneScopes.Any(scope => scope == fixture.Host.Scope), "Initial insert must prune the receipt's scope even with sub-microsecond clock ticks.");
+        Assert.IsTrue(recording.PruneScopes.Any(scope => scope is null), "Initial insert must also run bounded global pruning to drain pre-migration legacy NULL-scope rows.");
+    }
+
     private sealed class ConflictingDeliveries : IChannelDeliveryIngestor
     {
         public Task<DeliveryReportResult> ReportAsync(PrincipalRef actor, ChannelDeliveryReport report, CancellationToken cancellationToken = default) =>
             Task.FromResult<DeliveryReportResult>(new DeliveryReportRejected(DeliveryReportRejection.Conflict));
+    }
+
+    private sealed class MicrosecondTruncatingEndpointStore(IChannelEndpointStore inner) : IChannelEndpointStore
+    {
+        public List<TicketScope?> PruneScopes { get; } = [];
+
+        public Task<StoredChannelEndpoint?> GetAsync(TicketScope scope, TicketFlow.Workspaces.ChannelKind kind, string configurationId, CancellationToken cancellationToken = default) =>
+            inner.GetAsync(scope, kind, configurationId, cancellationToken);
+        public Task<StoredChannelEndpoint?> FindByAddressAsync(TicketFlow.Access.AccessPartition partition, TicketFlow.Workspaces.ChannelKind kind, string address, CancellationToken cancellationToken = default) =>
+            inner.FindByAddressAsync(partition, kind, address, cancellationToken);
+        public Task<IReadOnlyList<StoredChannelEndpoint>> ListByAddressPrefixAsync(TicketFlow.Access.AccessPartition partition, TicketFlow.Workspaces.ChannelKind kind, string addressPrefix, int limit, CancellationToken cancellationToken = default) =>
+            inner.ListByAddressPrefixAsync(partition, kind, addressPrefix, limit, cancellationToken);
+        public Task<StoreWriteResult<StoredChannelEndpoint, ChannelWriteRejection>> CreateAsync(TicketScope scope, ChannelEndpoint endpoint, CancellationToken cancellationToken = default) =>
+            inner.CreateAsync(scope, endpoint, cancellationToken);
+        public Task<StoreWriteResult<StoredChannelEndpoint, ChannelWriteRejection>> UpdateAsync(TicketScope scope, ChannelEndpoint endpoint, long expectedRevision, CancellationToken cancellationToken = default) =>
+            inner.UpdateAsync(scope, endpoint, expectedRevision, cancellationToken);
+        public Task<StoreWriteResult<StoredChannelEndpoint, ChannelWriteRejection>> DeleteAsync(TicketScope scope, TicketFlow.Workspaces.ChannelKind kind, string configurationId, long expectedRevision, CancellationToken cancellationToken = default) =>
+            inner.DeleteAsync(scope, kind, configurationId, expectedRevision, cancellationToken);
+        public Task<DateTimeOffset> GetOrAddReceiptTimeAsync(TicketScope scope, string receiptKey, DateTimeOffset now, CancellationToken cancellationToken = default)
+        {
+            var truncated = new DateTimeOffset(now.UtcTicks - (now.UtcTicks % TimeSpan.TicksPerMicrosecond), TimeSpan.Zero);
+            return inner.GetOrAddReceiptTimeAsync(scope, receiptKey, truncated, cancellationToken);
+        }
+        public Task<int> PruneReceiptTimesAsync(TicketScope? scope, DateTimeOffset before, int limit, CancellationToken cancellationToken = default)
+        {
+            PruneScopes.Add(scope);
+            return inner.PruneReceiptTimesAsync(scope, before, limit, cancellationToken);
+        }
     }
 }

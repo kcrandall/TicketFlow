@@ -215,7 +215,9 @@ public sealed partial class EnvelopeFlowInboundEventHandler : IInboundEventHandl
             case DeliveryReportApplied:
                 return;
             case DeliveryReportRejected { Reason: DeliveryReportRejection.MessageNotFound }:
-                var now = time.GetUtcNow();
+                // Truncate to PostgreSQL timestamptz microsecond precision before persisting and comparing so
+                // sub-microsecond system clock ticks never prevent initial-insert pruning on durable stores.
+                var now = TruncateToMicroseconds(time.GetUtcNow());
                 var first = await endpoints.GetOrAddReceiptTimeAsync(endpoint.Scope, inboundEvent.Key.Digest, now, cancellationToken).ConfigureAwait(false);
                 var pending = now - first < options.ReceiptCorrelationGrace;
                 // A newly recorded or dropped receipt prunes the scope's records already past grace plus the retention margin.
@@ -238,12 +240,23 @@ public sealed partial class EnvelopeFlowInboundEventHandler : IInboundEventHandl
     /// <summary>The batch of expired receipt records pruned opportunistically per recorded or dropped receipt.</summary>
     internal const int ReceiptPruneBatch = 100;
 
+    private static DateTimeOffset TruncateToMicroseconds(DateTimeOffset value)
+    {
+        var utcTicks = value.UtcTicks;
+        return new DateTimeOffset(utcTicks - (utcTicks % TimeSpan.TicksPerMicrosecond), TimeSpan.Zero);
+    }
+
     private async Task PruneReceiptTimesAsync(TicketScope scope, DateTimeOffset now, CancellationToken cancellationToken)
     {
         try
         {
-            await endpoints.PruneReceiptTimesAsync(scope, now - options.ReceiptCorrelationGrace - options.ReceiptRetentionMargin, ReceiptPruneBatch, cancellationToken)
+            var cutoff = now - options.ReceiptCorrelationGrace - options.ReceiptRetentionMargin;
+            var pruned = await endpoints.PruneReceiptTimesAsync(scope, cutoff, ReceiptPruneBatch, cancellationToken)
                 .ConfigureAwait(false);
+            // Also drain any pre-migration-4 legacy rows (whose scope columns are NULL) and expired receipts in bounded batches.
+            if (pruned < ReceiptPruneBatch)
+                await endpoints.PruneReceiptTimesAsync(null, cutoff, ReceiptPruneBatch - pruned, cancellationToken)
+                    .ConfigureAwait(false);
         }
         catch (Exception error) when (!cancellationToken.IsCancellationRequested)
         {

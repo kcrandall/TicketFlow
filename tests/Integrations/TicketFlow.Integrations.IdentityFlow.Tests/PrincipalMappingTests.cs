@@ -19,6 +19,20 @@ public sealed class PrincipalMappingTests
     private const string Subject = "6f9619ff-8b86-d011-b42d-00cf4fc964ff";
 
     [TestMethod]
+    public void TokenScopesMustBelongToTheSelectedAuthenticatedIdentity()
+    {
+        var options = new IdentityFlowPrincipalOptions { AuthenticationTypes = { "trusted" }, RequiredScopes = { "ticketflow" } };
+        var selected = new ClaimsIdentity([new Claim("sub", Subject)], "trusted");
+        var other = new ClaimsIdentity([new Claim("scope", "ticketflow")], "other");
+        var user = new ClaimsPrincipal([other, selected]);
+        Assert.IsNull(IdentityFlowClaimsMapper.Map(user, options));
+        selected.AddClaim(new Claim("scope", "ticketflow"));
+        Assert.AreEqual(Subject, IdentityFlowClaimsMapper.Map(user, options)?.Id);
+        user.AddIdentity(new ClaimsIdentity([], "trusted"));
+        Assert.IsNull(IdentityFlowClaimsMapper.Map(user, options));
+    }
+
+    [TestMethod]
     public void BrowserSessionsAndBearerTokensMapToUsers()
     {
         var options = new IdentityFlowPrincipalOptions();
@@ -208,11 +222,13 @@ public sealed class PrincipalMappingTests
             ("sub", Subject),
             ("role", "idf:support-agents, idf:billing"),
             ("idp", "identityflow"));
+        userClaims.AddIdentity(new ClaimsIdentity([new Claim("role", "untrusted-admin"), new Claim("idp", "untrusted")]));
         var resolvedUser = Assert.IsInstanceOfType<UserPrincipal>(await resolver.ResolveAsync(userClaims, scope));
         Assert.AreEqual(new UserId("agent-ada"), resolvedUser.UserId);
         Assert.IsTrue(resolvedUser.Teams.Contains(new TeamId("tier1")));
         Assert.IsTrue(resolvedUser.ExternalRoles.Contains("idf:support-agents"));
         Assert.IsTrue(resolvedUser.ExternalRoles.Contains("idf:billing"));
+        Assert.IsFalse(resolvedUser.ExternalRoles.Contains("untrusted-admin"));
         Assert.AreEqual("identityflow", resolvedUser.IdentityProvider);
 
         var clientClaims = Authenticated(

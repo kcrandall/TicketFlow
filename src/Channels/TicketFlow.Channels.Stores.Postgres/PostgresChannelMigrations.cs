@@ -64,5 +64,8 @@ public static class PostgresChannelMigrations
         CREATE INDEX tf_channel_conversation_states_thread ON tf_channel_conversation_states (thread_key, conversation_id DESC) WHERE thread_key IS NOT NULL;
         CREATE INDEX tf_channel_endpoints_address_prefix ON tf_channel_endpoints (tenant_id, project_id, environment_id, app_id, channel_kind, address)
             WHERE address IS NOT NULL;
+        """),
+        new(3, "receipt-first-seen", """
+        CREATE TABLE tf_channel_receipt_times (receipt_key bytea PRIMARY KEY, first_seen timestamptz NOT NULL);
         """)]);
 }

@@ -18,7 +18,21 @@ public sealed class InMemoryChannelStore : IChannelEndpointStore, IChannelConver
     private readonly Dictionary<(TicketScope Scope, ConversationId Conversation), StoredChannelConversationState> states = [];
     private readonly Dictionary<(TicketScope Scope, InboxId Inbox, string Reference), StoredChannelMessageReference> references = [];
     private readonly Dictionary<(TicketScope Scope, ConversationId Conversation, MessageId Message), StoredChannelDispatch> dispatches = [];
+    private readonly Dictionary<(TicketScope Scope, string Receipt), DateTimeOffset> receiptTimes = [];
     private long nextReference;
+
+    public Task<DateTimeOffset> GetOrAddReceiptTimeAsync(TicketScope scope, string receiptKey, DateTimeOffset now, CancellationToken cancellationToken = default)
+    {
+        lock (gate)
+        {
+            if (receiptTimes.TryGetValue((scope, receiptKey), out var first))
+                return Task.FromResult(first);
+            if (receiptTimes.Count >= MaximumRecords)
+                throw new InvalidOperationException("Receipt capacity exceeded.");
+            receiptTimes[(scope, receiptKey)] = now;
+            return Task.FromResult(now);
+        }
+    }
 
     public Task<StoredChannelEndpoint?> GetAsync(TicketScope scope, ChannelKind kind, string configurationId, CancellationToken cancellationToken = default)
     {

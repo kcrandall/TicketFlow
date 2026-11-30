@@ -88,9 +88,10 @@ public sealed class EnvelopeFlowRoundTripTests
     public async Task UncorrelatedReceiptsRetryWithinTheGraceWindowThenDrop()
     {
         await using var fixture = await EnvelopeFlowFixture.CreateAsync();
-        await Assert.ThrowsExactlyAsync<EnvelopeFlowReceiptPendingException>(() =>
-            fixture.Handler.HandleAsync(fixture.Receipt("twilio", "AC1", "SM9999", InboundDeliveryState.Delivered, from: "+19995550000")));
-        await fixture.Handler.HandleAsync(fixture.Receipt("twilio", "AC1", "SM9999", InboundDeliveryState.Delivered, observedAt: fixture.Host.Clock.GetUtcNow().AddHours(-1), from: "+19995550000"));
+        var receipt = fixture.Receipt("twilio", "AC1", "SM9999", InboundDeliveryState.Delivered, observedAt: DateTimeOffset.UnixEpoch, from: "+19995550000");
+        await Assert.ThrowsExactlyAsync<EnvelopeFlowReceiptPendingException>(() => fixture.Handler.HandleAsync(receipt));
+        fixture.Host.Clock.Advance(TimeSpan.FromHours(1));
+        await fixture.Handler.HandleAsync(receipt);
     }
 
     [TestMethod]

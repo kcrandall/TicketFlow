@@ -214,6 +214,13 @@ public static class HelpCenterStoreContract
         Assert.IsFalse(revisions.HasMore);
         Assert.AreEqual(1, revisions.Items.Single().Number);
 
+        var narrowed = new Portal(article.Portal, new HelpCenterSlug("help"), "Help", English);
+        Assert.AreEqual("applied:2", P(await competing.UpdatePortalAsync(scope, narrowed, 1)));
+        Assert.AreEqual("rejected:InvalidRevision", A(await primary.UpdateArticleAsync(scope, Published(article, 3), 4, RevisionOf(article, 3))));
+        Assert.AreEqual("rejected:InvalidRevision", A(await primary.UpdateArticleAsync(scope, Published(edited, 1), 4)));
+        Assert.IsNull(await primary.GetRevisionAsync(scope, article.Id, 3));
+        Assert.AreEqual("applied:3", P(await competing.UpdatePortalAsync(scope, SamplePortal(), 2)));
+
         // Pointing back at revision 1 (without appending) serves it again.
         Assert.AreEqual("applied:5", A(await primary.UpdateArticleAsync(scope, Published(edited, 1), 4)));
         Assert.AreEqual(1, (await primary.GetPublishedByIdAsync(scope, article.Id, English))!.RevisionNumber);

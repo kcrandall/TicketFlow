@@ -6,7 +6,7 @@ namespace TicketFlow.Surveys;
 /// <summary>
 /// Default <see cref="ISurveyDispatcher"/>.
 /// <list type="number">
-/// <item>Claims due invitations atomically (<see cref="ISurveyStore.ClaimDueInvitationsAsync"/>): concurrent dispatchers never claim the
+/// <item>Claims due invitations atomically (<see cref="ISurveyStore.ClaimForDispatchAsync"/>): concurrent dispatchers never claim the
 /// same invitation, and each claim holds a lease of <see cref="SurveyOptions.SendLease"/>.</item>
 /// <item>Derives the invitation's token deterministically from <see cref="SurveyOptions.TokenKey"/> (<see cref="SurveyToken.Derive"/>)
 /// and records its hash and expiry on first issue. Retries derive the same token, so a link that already reached the contact (for
@@ -41,13 +41,18 @@ public sealed class SurveyDispatcher : ISurveyDispatcher
         ArgumentNullException.ThrowIfNull(scope);
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, SurveyLimits.MaximumDuePerRead);
-        var claimed = await store.ClaimDueInvitationsAsync(scope, clock.GetUtcNow(), options.SendLease, limit, cancellationToken).ConfigureAwait(false);
+        var claimed = await store.ClaimForDispatchAsync(scope, clock.GetUtcNow(), options.SendLease, limit, options.MaximumSendAttempts, cancellationToken).ConfigureAwait(false);
         var surveys = new Dictionary<SurveyId, SurveyDefinition?>();
         int sent = 0, retrying = 0, failed = 0, cancelled = 0;
         foreach (var stored in claimed)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var invitation = stored.Invitation;
+            if (invitation.State == SurveyInvitationState.Failed)
+            {
+                failed++;
+                continue;
+            }
             var revision = stored.Revision;
             if (!surveys.TryGetValue(invitation.Survey, out var survey))
             {

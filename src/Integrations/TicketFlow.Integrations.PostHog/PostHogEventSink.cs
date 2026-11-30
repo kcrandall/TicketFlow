@@ -9,18 +9,18 @@ using Microsoft.Extensions.Options;
 namespace TicketFlow.Integrations.PostHog;
 
 /// <summary>
-/// How the PostHog <c>distinct_id</c> is chosen. Every id is namespaced so the kinds can never collide: <c>contact:&lt;contact id&gt;</c>,
-/// <c>external:&lt;issuer&gt;:&lt;external user id&gt;</c> and, for events that concern no contact, <c>workspace:&lt;workspace id&gt;</c>. Conversation
+/// How the PostHog <c>distinct_id</c> is chosen. Every id is namespaced so the kinds can never collide: <c>contact:&lt;scope key&gt;&lt;contact id&gt;</c>,
+/// <c>external:&lt;issuer&gt;:&lt;external user id&gt;</c> and, for events that concern no contact, <c>workspace:&lt;scope key&gt;</c>. Conversation
 /// events (messages, SLA, routing, delivery status) use the conversation's contact, so all of a contact's events share one id.
 /// </summary>
 public enum PostHogDistinctIdStrategy
 {
-    /// <summary><c>contact:&lt;id&gt;</c> (default). Works at every privacy level.</summary>
+    /// <summary><c>contact:&lt;scope key&gt;&lt;id&gt;</c> (default). Works at every privacy level.</summary>
     ContactId = 1,
 
     /// <summary>
     /// <c>external:&lt;issuer&gt;:&lt;value&gt;</c> from the contact's first unmasked <c>external-user</c> identity in hydrated content (the event's own
-    /// contact content, or <c>content.contact</c> of conversation events), else <c>contact:&lt;id&gt;</c>. Content is present only for
+    /// contact content, or <c>content.contact</c> of conversation events), else <c>contact:&lt;scope key&gt;&lt;id&gt;</c>. Content is present only for
     /// <c>Content</c> subscriptions, so use one privacy level per project to keep ids consistent; masked identities are never used.
     /// </summary>
     ContactExternalId = 2,
@@ -61,7 +61,7 @@ public sealed class PostHogOptions
 
     public PostHogDistinctIdStrategy DistinctId { get; set; } = PostHogDistinctIdStrategy.ContactId;
 
-    /// <summary>The PostHog group type for workspaces (group analytics; default <c>workspace</c>). Group keys are workspace identifiers.</summary>
+    /// <summary>The PostHog group type for workspaces (group analytics; default <c>workspace</c>). Group keys encode the five scope components in order.</summary>
     public string GroupType { get; set; } = "workspace";
 
     /// <summary>Request timeout (1 second to 2 minutes, default 15 seconds).</summary>
@@ -84,7 +84,7 @@ public sealed class PostHogOptions
 /// event is <c>{"event": CloudEvents type, "distinct_id", "timestamp", "uuid": the event id (PostHog deduplicates on it),
 /// "properties": data plus "$groups", "ticketflow_sequence", "ticketflow_subject", "ticketflow_privacy"}</c>. Properties carry only what the
 /// subscription's privacy level rendered. Distinct ids are namespaced (see <see cref="PostHogDistinctIdStrategy"/>); events without a contact
-/// use <c>workspace:&lt;id&gt;</c> with <c>$process_person_profile: false</c>. Only scopes in the project's allow-list may target it. 2xx is
+/// use <c>workspace:&lt;scope key&gt;</c> with <c>$process_person_profile: false</c>. Only scopes in the project's allow-list may target it. 2xx is
 /// delivered; 413 on a batch splits it; 408/429/5xx retry; other statuses are permanent.
 /// </summary>
 public sealed class PostHogEventSink : Events.IEventSink, IDisposable
@@ -183,7 +183,7 @@ public sealed class PostHogEventSink : Events.IEventSink, IDisposable
         using var document = JsonDocument.Parse(rendered.Json);
         var root = document.RootElement;
         var data = root.GetProperty("data");
-        var workspace = root.GetProperty("workspaceid").GetString()!;
+        var workspace = rendered.Event.WorkspaceGroupKey;
         var distinctId = DistinctId(rendered, data);
         writer.WriteStartObject();
         writer.WriteString("event", root.GetProperty("type").GetString());
@@ -229,7 +229,7 @@ public sealed class PostHogEventSink : Events.IEventSink, IDisposable
             Events.SurveyRespondedData responded => responded.Contact.Value,
             _ => rendered.Event.Resource.Contact?.Value,
         };
-        return contact is null ? null : "contact:" + contact;
+        return contact is null ? null : "contact:" + rendered.Event.WorkspaceGroupKey + contact;
     }
 
     public void Dispose() => client.Dispose();

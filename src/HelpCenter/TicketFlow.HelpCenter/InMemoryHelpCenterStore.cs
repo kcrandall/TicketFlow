@@ -330,6 +330,9 @@ public sealed class InMemoryHelpCenterStore : IHelpCenterStore, IArticleFeedback
             if (record.State == ArticleState.Published)
             {
                 var revision = record.PublishedRevision == revisions.Count + 1 ? appendRevision! : revisions[record.PublishedRevision!.Value - 1];
+                if ((appendRevision is not null || record.PublishedRevision != existing.Record.PublishedRevision || existing.Record.State != ArticleState.Published)
+                    && !state.Portals[article.Portal].Portal.CanPublish(revision.Translations.Select(t => t.Content.Locale)))
+                    return Result<StoredArticle>(new StoreRejected<HelpCenterWriteRejection>(HelpCenterWriteRejection.InvalidRevision));
                 foreach (var translation in revision.Translations)
                 {
                     var content = translation.Content;

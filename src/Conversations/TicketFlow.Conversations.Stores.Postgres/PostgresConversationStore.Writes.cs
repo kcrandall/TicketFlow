@@ -7,6 +7,19 @@ namespace TicketFlow.Conversations.Stores.Postgres;
 
 public sealed partial class PostgresConversationStore
 {
+    public async Task<ConversationMutationReceipt?> FindMutationAsync(TicketScope scope, ConversationId id, string key, CancellationToken cancellationToken = default)
+    {
+        await using var command = source.CreateCommand("""
+            SELECT after_sequence, event_count FROM tf_conversation_mutations
+            WHERE conversation_key=tf_key_v1(@tenant,@project,@environment,@app,@workspace,@conversation) AND mutation_key=tf_key_v1(@key)
+            """);
+        AddScope(command, scope);
+        AddText(command, "conversation", id.Value);
+        AddText(command, "key", key);
+        await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SingleRow, cancellationToken).ConfigureAwait(false);
+        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? new ConversationMutationReceipt(reader.GetInt64(0), reader.GetInt32(1)) : null;
+    }
+
     public async Task<ConversationWriteResult> WriteAsync(TicketScope scope, ConversationWrite write, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(scope);
@@ -32,6 +45,22 @@ public sealed partial class PostgresConversationStore
             if (await put.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not long written)
                 return await MissAsync(connection, transaction, scope, conversation.Id, cancellationToken).ConfigureAwait(false);
             revision = written;
+        }
+
+        if (write.MutationKey is { } key)
+        {
+            await using var receipt = new NpgsqlCommand("""
+                INSERT INTO tf_conversation_mutations(conversation_key, mutation_key, after_sequence, event_count)
+                VALUES(tf_key_v1(@tenant,@project,@environment,@app,@workspace,@conversation), tf_key_v1(@key), @head, @count)
+                ON CONFLICT DO NOTHING
+                """, connection, transaction);
+            AddScope(receipt, scope);
+            AddText(receipt, "conversation", conversation.Id.Value);
+            AddText(receipt, "key", key);
+            AddInt64(receipt, "head", head);
+            AddInt32(receipt, "count", write.Events.Count);
+            if (await receipt.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
+                return new ConversationWriteConflict(revision - 1);
         }
 
         // Everything after the fenced snapshot row goes to the server in one batch: events, label index sync, message rows and the outbox

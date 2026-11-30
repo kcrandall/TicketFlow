@@ -124,7 +124,7 @@ public sealed class PostgresAutomationStoreTests
         await new PostgresMigrationRunner(storage.First, PostgresAutomationMigrations.Catalog).ApplyAsync(targetVersion: 1);
         var scope = TestScopes.Create();
         var old = new DateTimeOffset(2001, 1, 1, 0, 0, 0, TimeSpan.Zero);
-        var finished = AutomationStoreContract.Execution(rule: "u1", startedAt: old).Complete(old.AddSeconds(1), null);
+        var finished = AutomationStoreContract.Execution(rule: "u1", startedAt: old).WithProgress([new AutomationActionApplied([]), new AutomationActionApplied([])]).Complete(old.AddSeconds(1), null);
         var running = AutomationStoreContract.Execution(rule: "u2", startedAt: old);
         await using (var insert = storage.First.CreateCommand("""
             INSERT INTO tf_automation_rules(tenant_id, project_id, environment_id, app_id, workspace_id, rule_id, priority, format_version, definition, revision, fence)
@@ -160,7 +160,7 @@ public sealed class PostgresAutomationStoreTests
         await using var database = await Database.CreateAsync();
         await database.Competing.InitializeAsync();
         var inspection = await new PostgresMigrationRunner(database.Storage.First, PostgresAutomationMigrations.Catalog).InspectAsync();
-        Assert.AreEqual(3, inspection.CurrentVersion);
+        Assert.AreEqual(4, inspection.CurrentVersion);
         Assert.AreEqual("ticketflow.automation", inspection.Component);
     }
 }

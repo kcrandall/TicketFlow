@@ -73,6 +73,8 @@ public sealed class ModelAndCodecTests
             new TeamChanged(new TeamId("a"), new TeamId("b")),
             new StatusChanged(ConversationStatus.Open, ConversationStatus.Snoozed(At)),
             new StatusChanged(ConversationStatus.Pending, ConversationStatus.Resolved),
+            new StatusChanged(ConversationStatus.Open, ConversationStatus.Resolved) { AssignmentAtResolution = new ResolutionAssignment(null, null) },
+            new StatusChanged(ConversationStatus.Open, ConversationStatus.Resolved) { AssignmentAtResolution = new ResolutionAssignment(new TeamId("support"), new UserId("agent")) },
             new PriorityChanged(ConversationPriority.None, ConversationPriority.Urgent),
             new LabelsChanged([new LabelId("vip"), new LabelId("a")], [new LabelId("old")]),
             new AttributeChanged("plan", new ConversationTextValue("free"), new ConversationListValue(["a", "b"])),

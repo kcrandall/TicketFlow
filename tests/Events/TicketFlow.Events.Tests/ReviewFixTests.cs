@@ -121,6 +121,27 @@ public sealed class ReviewFixTests
     }
 
     [TestMethod]
+    public async Task DeliveryCommitsOnlyTheContiguousPrefixOfAPage()
+    {
+        using var fixture = await EventsFixture.CreateAsync();
+        var now = fixture.Clock.GetUtcNow();
+        var log = fixture.Get<IEventLog>();
+        await log.AppendAsync(fixture.Scope, [StoreContracts.EventStoreContract.Draft()], now);
+        await log.AppendAsync(fixture.Scope, [StoreContracts.EventStoreContract.Draft()], now.AddDays(-40));
+        await log.AppendAsync(fixture.Scope, [StoreContracts.EventStoreContract.Draft()], now);
+        EventsFixture.Value(await fixture.SubscribeAsync("gap", start: EventStartAtEarliest.Instance));
+        Assert.AreEqual(1, await log.PruneAsync(now.AddDays(-30), 10));
+        await fixture.DeliverAsync();
+        var subscriptions = fixture.Get<IEventSubscriptionStore>();
+        var id = new EventSubscriptionId("gap");
+        Assert.AreEqual(1L, (await subscriptions.GetStateAsync(fixture.Scope, id))!.Cursor);
+        await fixture.DeliverAsync();
+        var state = (await subscriptions.GetStateAsync(fixture.Scope, id))!;
+        Assert.AreEqual(3L, state.Cursor);
+        Assert.AreEqual("events-pruned-2-2", state.LastError);
+    }
+
+    [TestMethod]
     public async Task RetentionGapsAreRecorded()
     {
         using var fixture = await EventsFixture.CreateAsync();

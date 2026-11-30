@@ -39,6 +39,7 @@ public sealed class AutomationEngineTests
 
         var execution = (await fixture.ExecutionsAsync("c1")).Single().Execution;
         Assert.AreEqual(executionId, execution.Id);
+        Assert.AreEqual(1L, execution.RuleRevision);
         Assert.AreEqual(AutomationExecutionStatus.Completed, execution.Status);
         Assert.AreEqual(AutomationTriggerKeys.TimelineEvent(1), execution.TriggerKey);
         Assert.IsTrue(execution.Outcomes.All(outcome => outcome.Value is AutomationActionApplied));
@@ -109,7 +110,7 @@ public sealed class AutomationEngineTests
         // A crash after the reply was sent but before its outcome was recorded: the resumed execution finds the deterministic message id.
         var store = fixture.Get<IAutomationExecutionStore>();
         var crashed = new AutomationExecution(Guid.NewGuid(), rule.Id, C1, "evt:99", AutomationEventKind.MessageReceived, 1, AutomationExecutionStatus.Running, null,
-            fixture.Clock.GetUtcNow(), null, rule.Actions.Count, []);
+            fixture.Clock.GetUtcNow(), null, rule.Actions.Count, []) { Plan = rule };
         await store.BeginAsync(fixture.Scope, crashed);
         var actor = new ApiClientPrincipal(fixture.Scope, new ApiClientId("automation-worker"));
         await fixture.InScopeAsync(async services =>
@@ -129,6 +130,45 @@ public sealed class AutomationEngineTests
         Assert.AreEqual(afterCrash + 2, timeline.Count, "Only the note and the marker were added on resume.");
         Assert.AreEqual(timeline.Single(item => item.Event.Value is MessageEvent { Direction: MessageDirection.Outgoing } && item.Sequence > before.Count).Sequence,
             ((AutomationActionApplied)resumed.Outcomes[0].Value!).Sequences.Single());
+    }
+
+    [TestMethod]
+    public async Task ReplayingAnAppliedStateChangePreservesSubsequentStaffEdits()
+    {
+        using var fixture = await AutomationFixture.CreateAsync();
+        await fixture.StartAsync("c1");
+        var rule = new AutomationRule(new AutomationRuleId("r"), "Assign", MessageReceivedTrigger.Instance, null, [new AssignUserAction(new UserId("first"))]);
+        var execution = new AutomationExecution(Guid.NewGuid(), rule.Id, C1, "evt:1", AutomationEventKind.MessageReceived, 1, AutomationExecutionStatus.Running,
+            null, fixture.Clock.GetUtcNow(), null, 1, []) { Plan = rule };
+        await fixture.Get<IAutomationExecutionStore>().BeginAsync(fixture.Scope, execution);
+        var original = await fixture.CommandAsync(service => service.WithMutationKey($"{execution.Id:N}-0").AssignAsync(fixture.Worker, C1, new UserId("first")));
+        var sequence = ((ConversationApplied)original.Value!).Events.Single().Sequence;
+        await fixture.CommandAsync(service => service.AssignAsync(fixture.Owner, C1, new UserId("staff-choice")));
+        var occurrence = new AutomationOccurrence(fixture.Scope, C1, AutomationEvent.MessageReceived(1), "evt:1", false, null, null);
+        await fixture.InScopeAsync(services => services.GetRequiredService<AutomationRunner>().RunAsync(occurrence, []));
+        Assert.AreEqual(new UserId("staff-choice"), (await fixture.ConversationAsync("c1")).Assignee);
+        var finished = (await fixture.ExecutionsAsync("c1")).Single().Execution;
+        Assert.AreEqual(sequence, ((AutomationActionApplied)finished.Outcomes.Single().Value!).Sequences.Single());
+    }
+
+    [TestMethod]
+    public async Task RecoveryFindsAnAppliedMarkerBeyondTheTimelineTail()
+    {
+        using var fixture = await AutomationFixture.CreateAsync();
+        await fixture.StartAsync("c1");
+        var rule = new AutomationRule(new AutomationRuleId("r"), "R", MessageReceivedTrigger.Instance, null, [new AddNoteAction(new AutomationTemplate("note"))]);
+        var execution = new AutomationExecution(Guid.NewGuid(), rule.Id, C1, "evt:1", AutomationEventKind.MessageReceived, 1,
+            AutomationExecutionStatus.Running, null, fixture.Clock.GetUtcNow(), null, 1, [new AutomationActionApplied([])]) { Plan = rule };
+        var store = fixture.Get<IAutomationExecutionStore>();
+        await store.BeginAsync(fixture.Scope, execution);
+        var marker = (ConversationApplied)(await fixture.CommandAsync(service => service.AppendExtensionAsync(fixture.Worker, C1,
+            AutomationEventCodec.Applied(execution, execution.Outcomes)))).Value!;
+        for (var index = 0; index < 40; index++)
+            await fixture.CommandAsync(service => service.AddNoteAsync(fixture.Owner, C1, new NoteDraft("later")));
+        var occurrence = new AutomationOccurrence(fixture.Scope, C1, AutomationEvent.MessageReceived(1), "evt:1", false, null, null);
+        await fixture.InScopeAsync(services => services.GetRequiredService<AutomationRunner>().RunAsync(occurrence, []));
+        Assert.AreEqual(marker.Events.Single().Sequence, (await store.GetAsync(fixture.Scope, execution.Id))!.Execution.Marker);
+        Assert.AreEqual(1, (await fixture.TimelineAsync("c1")).Count(item => item.Event.Value is ExtensionEvent { Kind: AutomationEventCodec.AppliedKind }));
     }
 
     [TestMethod]

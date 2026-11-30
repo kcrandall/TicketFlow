@@ -44,37 +44,38 @@ public sealed class AutomationActionExecutor
     {
         ArgumentNullException.ThrowIfNull(request);
         var id = request.Context.Conversation.Id;
+        var commands = request.Rule is null ? conversations : conversations.WithMutationKey(request.IdempotencyKey);
         switch (request.Action)
         {
             case AssignUserAction assign:
-                return Map(await conversations.AssignAsync(actor, id, assign.User, cancellationToken: cancellationToken).ConfigureAwait(false));
+                return Map(await commands.AssignAsync(actor, id, assign.User, cancellationToken: cancellationToken).ConfigureAwait(false));
             case AssignTeamAction team:
-                return Map(await conversations.SetTeamAsync(actor, id, team.Team, cancellationToken: cancellationToken).ConfigureAwait(false));
+                return Map(await commands.SetTeamAsync(actor, id, team.Team, cancellationToken: cancellationToken).ConfigureAwait(false));
             case AssignToRoutingAction routing:
             {
                 var sequences = new List<long>();
                 if (routing.Team is { } routingTeam)
                 {
-                    var teamResult = Map(await conversations.SetTeamAsync(actor, id, routingTeam, cancellationToken: cancellationToken).ConfigureAwait(false));
+                    var teamResult = Map(await commands.SetTeamAsync(actor, id, routingTeam, cancellationToken: cancellationToken).ConfigureAwait(false));
                     if (teamResult.Value is not AutomationActionApplied teamApplied)
                         return teamResult;
                     sequences.AddRange(teamApplied.Sequences);
                 }
-                var unassign = Map(await conversations.AssignAsync(actor, id, null, cancellationToken: cancellationToken).ConfigureAwait(false));
+                var unassign = Map(await commands.AssignAsync(actor, id, null, cancellationToken: cancellationToken).ConfigureAwait(false));
                 return unassign.Value is AutomationActionApplied unassigned ? new AutomationActionApplied(sequences.Concat(unassigned.Sequences)) : unassign;
             }
             case AddLabelsAction add:
-                return Map(await conversations.UpdateLabelsAsync(actor, id, add.Labels, [], cancellationToken: cancellationToken).ConfigureAwait(false));
+                return Map(await commands.UpdateLabelsAsync(actor, id, add.Labels, [], cancellationToken: cancellationToken).ConfigureAwait(false));
             case RemoveLabelsAction remove:
-                return Map(await conversations.UpdateLabelsAsync(actor, id, [], remove.Labels, cancellationToken: cancellationToken).ConfigureAwait(false));
+                return Map(await commands.UpdateLabelsAsync(actor, id, [], remove.Labels, cancellationToken: cancellationToken).ConfigureAwait(false));
             case SetPriorityAction priority:
-                return Map(await conversations.SetPriorityAsync(actor, id, priority.Priority, cancellationToken: cancellationToken).ConfigureAwait(false));
+                return Map(await commands.SetPriorityAsync(actor, id, priority.Priority, cancellationToken: cancellationToken).ConfigureAwait(false));
             case SetStatusAction status:
-                return Map(await conversations.ChangeStatusAsync(actor, id, ConversationStatus.FromKind(status.Status, null), cancellationToken: cancellationToken).ConfigureAwait(false));
+                return Map(await commands.ChangeStatusAsync(actor, id, ConversationStatus.FromKind(status.Status, null), cancellationToken: cancellationToken).ConfigureAwait(false));
             case SnoozeAction snooze:
-                return Map(await conversations.SnoozeAsync(actor, id, time.GetUtcNow() + snooze.Duration, cancellationToken: cancellationToken).ConfigureAwait(false));
+                return Map(await commands.SnoozeAsync(actor, id, time.GetUtcNow() + snooze.Duration, cancellationToken: cancellationToken).ConfigureAwait(false));
             case SetAttributeAction attribute:
-                return Map(await conversations.UpdateAttributesAsync(actor, id, new Dictionary<string, ConversationAttributeValue?>(StringComparer.Ordinal) { [attribute.Key] = attribute.Value },
+                return Map(await commands.UpdateAttributesAsync(actor, id, new Dictionary<string, ConversationAttributeValue?>(StringComparer.Ordinal) { [attribute.Key] = attribute.Value },
                     cancellationToken: cancellationToken).ConfigureAwait(false));
             case SendReplyAction reply:
             {
@@ -84,7 +85,7 @@ public sealed class AutomationActionExecutor
                 var (body, contentType, note) = await RenderReplyAsync(actor.Scope, reply, request.Context, request.AgentName, cancellationToken).ConfigureAwait(false);
                 if (body is null)
                     return string.Equals(note, "template-output-too-large", StringComparison.Ordinal) ? new AutomationActionFailed(note!) : new AutomationActionSkipped(note!);
-                return Map(await conversations.ReplyAsync(actor, id, new OutgoingMessageDraft(body, contentType, Id: messageId), cancellationToken: cancellationToken).ConfigureAwait(false));
+                return Map(await commands.ReplyAsync(actor, id, new OutgoingMessageDraft(body, contentType, Id: messageId), cancellationToken: cancellationToken).ConfigureAwait(false));
             }
             case AddNoteAction noteAction:
             {
@@ -96,7 +97,7 @@ public sealed class AutomationActionExecutor
                     return new AutomationActionFailed("template-output-too-large");
                 if (string.IsNullOrWhiteSpace(body))
                     return new AutomationActionSkipped("empty-render");
-                return Map(await conversations.AddNoteAsync(actor, id, new NoteDraft(body, Id: messageId), cancellationToken: cancellationToken).ConfigureAwait(false));
+                return Map(await commands.AddNoteAsync(actor, id, new NoteDraft(body, Id: messageId), cancellationToken: cancellationToken).ConfigureAwait(false));
             }
             case SendWebhookAction webhook:
             {
@@ -122,7 +123,7 @@ public sealed class AutomationActionExecutor
                 };
             }
             case ExecuteSlaEscalationAction:
-                return await EscalateAsync(actor, request.Context, cancellationToken).ConfigureAwait(false);
+                return await EscalateAsync(actor, request, cancellationToken).ConfigureAwait(false);
         }
         throw new ArgumentException("An action is required.", nameof(request));
     }
@@ -172,19 +173,22 @@ public sealed class AutomationActionExecutor
         return (body, response.ContentType, null);
     }
 
-    private async Task<AutomationActionOutcome> EscalateAsync(PrincipalRef actor, AutomationContext context, CancellationToken cancellationToken)
+    private async Task<AutomationActionOutcome> EscalateAsync(PrincipalRef actor, AutomationActionRequest request, CancellationToken cancellationToken)
     {
+        var context = request.Context;
         var sequences = new List<long>();
         var executed = false;
         var priority = context.Conversation.Priority;
-        foreach (var slaAction in context.Event.SlaActions)
+        for (var i = 0; i < context.Event.SlaActions.Count; i++)
         {
+            var slaAction = context.Event.SlaActions[i];
+            var commands = conversations.WithMutationKey(FormattableString.Invariant($"{request.IdempotencyKey}-sla-{i}"));
             AutomationActionOutcome? outcome = slaAction switch
             {
                 RaisePriorityAction raise when raise.Priority > priority =>
-                    Map(await conversations.SetPriorityAsync(actor, context.Conversation.Id, raise.Priority, cancellationToken: cancellationToken).ConfigureAwait(false)),
+                    Map(await commands.SetPriorityAsync(actor, context.Conversation.Id, raise.Priority, cancellationToken: cancellationToken).ConfigureAwait(false)),
                 RaisePriorityAction => new AutomationActionApplied([]),
-                ReassignTeamAction reassign => Map(await conversations.SetTeamAsync(actor, context.Conversation.Id, reassign.Team, cancellationToken: cancellationToken).ConfigureAwait(false)),
+                ReassignTeamAction reassign => Map(await commands.SetTeamAsync(actor, context.Conversation.Id, reassign.Team, cancellationToken: cancellationToken).ConfigureAwait(false)),
                 NotifyUserAction or NotifyTeamAction => (AutomationActionOutcome?)null,
             };
             if (outcome is not { } value)

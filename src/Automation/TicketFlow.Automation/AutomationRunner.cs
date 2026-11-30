@@ -18,7 +18,13 @@ public sealed record AutomationOccurrence(
 }
 
 /// <summary>Counts from one run over an occurrence.</summary>
-public sealed record AutomationRunResult(int Executed, int Suppressed, int Skipped);
+public sealed record AutomationRunResult(int Executed, int Suppressed, int Skipped)
+{
+    public bool Pending { get; init; }
+}
+
+/// <summary>The occurrence still has a running execution. Its durable consumer must retry delivery.</summary>
+public sealed class AutomationExecutionPendingException() : Exception("The automation execution is still pending.");
 
 /// <summary>
 /// The rule engine core shared by the outbox handler, scheduler and contact follower. For one occurrence it evaluates the supplied
@@ -39,7 +45,7 @@ public sealed record AutomationRunResult(int Executed, int Suppressed, int Skipp
 /// </summary>
 public sealed class AutomationRunner
 {
-    private const int MarkerScan = 32;
+    private static readonly TimeSpan Lease = TimeSpan.FromMinutes(2);
 
     private readonly AutomationContextBuilder contexts;
     private readonly AutomationActionExecutor executor;
@@ -79,7 +85,7 @@ public sealed class AutomationRunner
         return RunFiringAsync(occurrence, firing, cache: null, cancellationToken);
     }
 
-    internal Task<AutomationRunResult> RunCompiledAsync(AutomationOccurrence occurrence, IReadOnlyList<AutomationRule> orderedEnabledCandidates, AutomationContextCache? cache,
+    internal async Task<AutomationRunResult> RunCompiledAsync(AutomationOccurrence occurrence, IReadOnlyList<AutomationRule> orderedEnabledCandidates, AutomationContextCache? cache,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(occurrence);
@@ -90,12 +96,25 @@ public sealed class AutomationRunner
             if (rule.Enabled && occurrence.Event.Fires(rule.Trigger) && (!occurrence.CausedByAutomation || rule.RunOnAutomationEvents))
                 firing.Add(rule);
         }
-        return RunFiringAsync(occurrence, firing, cache, cancellationToken);
+        var result = await RunFiringAsync(occurrence, firing, cache, cancellationToken).ConfigureAwait(false);
+        if (result.Pending)
+            throw new AutomationExecutionPendingException();
+        return result;
     }
 
     private async Task<AutomationRunResult> RunFiringAsync(AutomationOccurrence occurrence, List<AutomationRule> firing, AutomationContextCache? cache,
         CancellationToken cancellationToken)
     {
+        var pending = await executions.FindRunningAsync(occurrence.Scope, occurrence.Conversation, occurrence.TriggerKey, cancellationToken).ConfigureAwait(false);
+        foreach (var row in pending)
+        {
+            if (row.Execution.EventKind != occurrence.Event.Kind || row.Execution.Plan is not { } snapshot)
+                continue;
+            firing.RemoveAll(candidate => candidate.Id == snapshot.Id);
+            firing.Add(snapshot);
+        }
+        if (pending.Count > 0)
+            firing = [.. Order(firing)];
         if (firing.Count == 0)
             return new AutomationRunResult(0, 0, 0);
         int executed = 0, suppressed = 0, skipped = 0;
@@ -117,12 +136,19 @@ public sealed class AutomationRunner
             var rule = firing[i];
             cancellationToken.ThrowIfCancellationRequested();
             var existing = records.GetValueOrDefault(rule.Id);
+            if (existing is not null && existing.Execution.EventKind != occurrence.Event.Kind)
+                continue;
             if (existing is { Execution.Status: not AutomationExecutionStatus.Running })
             {
                 skipped++;
                 if (rule.StopProcessing && existing.Execution.Status == AutomationExecutionStatus.Completed)
                     break;
                 continue;
+            }
+            if (existing is { Execution.Plan: { } persisted })
+            {
+                rule = persisted;
+                combinedNeeds |= AutomationContextNeedsHelper.ForRule(rule);
             }
             if (context is null)
             {
@@ -133,32 +159,30 @@ public sealed class AutomationRunner
                 context = built;
             }
             StoredAutomationExecution record;
-            var resumed = existing is not null;
             if (existing is not null)
             {
-                // A record left Running (crash, or a lost race): take it over compare-and-set so only one runner resumes it.
-                var claimed = await SaveProgressAsync(occurrence.Scope, existing.Execution, existing.Revision, [], cancellationToken).ConfigureAwait(false);
+                var now = time.GetUtcNow();
+                if (existing.Execution.LeaseUntil > now || existing.Execution.Plan is null)
+                    return new AutomationRunResult(executed, suppressed, skipped + 1) { Pending = true };
+                var owned = existing.Execution with { Owner = Guid.NewGuid(), LeaseUntil = now + Lease };
+                var claimed = await SaveProgressAsync(occurrence.Scope, owned, existing.Revision, owned.Owner!.Value, [], cancellationToken, takeover: true).ConfigureAwait(false);
                 if (claimed is null)
-                {
-                    skipped++;
-                    continue;
-                }
-                record = existing with { Revision = claimed.Value };
+                    return new AutomationRunResult(executed, suppressed, skipped + 1) { Pending = true };
+                record = new StoredAutomationExecution(occurrence.Scope, owned, claimed.Value);
             }
             else
             {
                 if (!AutomationConditionEvaluator.Matches(rule.Condition, context))
                     continue;
                 var now = time.GetUtcNow();
-                AutomationSuppression? suppression = depth > options.MaximumChainDepth ? AutomationSuppression.DepthExceeded
-                    : await executions.CountSinceAsync(occurrence.Scope, occurrence.Conversation, now - options.RateWindow, options.RateLimit, cancellationToken).ConfigureAwait(false) >= options.RateLimit
-                        ? AutomationSuppression.RateLimited : null;
+                AutomationSuppression? suppression = depth > options.MaximumChainDepth ? AutomationSuppression.DepthExceeded : null;
                 var execution = suppression is { } reason
                     ? new AutomationExecution(Guid.NewGuid(), rule.Id, occurrence.Conversation, occurrence.TriggerKey, occurrence.Event.Kind, Math.Min(depth, 64),
                         AutomationExecutionStatus.Suppressed, reason, now, now, rule.Actions.Count, [])
                     : new AutomationExecution(Guid.NewGuid(), rule.Id, occurrence.Conversation, occurrence.TriggerKey, occurrence.Event.Kind, depth,
-                        AutomationExecutionStatus.Running, null, now, null, rule.Actions.Count, []);
-                var begun = await executions.BeginAsync(occurrence.Scope, execution, cancellationToken).ConfigureAwait(false);
+                        AutomationExecutionStatus.Running, null, now, null, rule.Actions.Count, [])
+                        { Plan = rule, RuleRevision = rule.StoredRevision, Owner = Guid.NewGuid(), LeaseUntil = now + Lease };
+                var begun = await executions.BeginLimitedAsync(occurrence.Scope, execution, now - options.RateWindow, options.RateLimit, cancellationToken).ConfigureAwait(false);
                 (record, var created) = begun switch
                 {
                     AutomationExecutionStarted started => (started.Stored, true),
@@ -166,7 +190,8 @@ public sealed class AutomationRunner
                 };
                 if (!created)
                 {
-                    // A concurrent runner created the record and owns it; it is not resumed concurrently.
+                    if (record.Execution.Status == AutomationExecutionStatus.Running)
+                        return new AutomationRunResult(executed, suppressed, skipped + 1) { Pending = true };
                     skipped++;
                     if (rule.StopProcessing && record.Execution.Status == AutomationExecutionStatus.Completed)
                         break;
@@ -178,8 +203,9 @@ public sealed class AutomationRunner
                     continue;
                 }
             }
-            if (await ExecuteAsync(actor, rule, record, context, resumed, cancellationToken).ConfigureAwait(false))
-                executed++;
+            if (!await ExecuteAsync(actor, rule, record, context, existing is not null, cancellationToken).ConfigureAwait(false))
+                return new AutomationRunResult(executed, suppressed, skipped + 1) { Pending = true };
+            executed++;
             context = null;
             if (rule.StopProcessing)
                 break;
@@ -194,6 +220,7 @@ public sealed class AutomationRunner
         var scope = record.Scope;
         var execution = record.Execution;
         var revision = record.Revision;
+        var owner = execution.Owner!.Value;
         var outcomes = new List<AutomationActionOutcome>(rule.Actions.Count);
         for (var i = 0; i < execution.Outcomes.Count; i++)
             outcomes.Add(execution.Outcomes[i]);
@@ -211,32 +238,68 @@ public sealed class AutomationRunner
                     context = refreshed;
                 conversationDirty = false;
             }
-            var outcome = await executor.ExecuteAsync(actor, new AutomationActionRequest(action, context, $"{execution.Id:N}-{index}", agentName, rule.Id),
-                cancellationToken).ConfigureAwait(false);
+            if (!await RenewAsync().ConfigureAwait(false))
+                return false;
+            using var dispatch = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            using var heartbeat = new PeriodicTimer(Lease / 3, time);
+            var operation = executor.ExecuteAsync(actor, new AutomationActionRequest(action, context, $"{execution.Id:N}-{index}", agentName, rule.Id),
+                dispatch.Token);
+            try
+            {
+                while (!operation.IsCompleted)
+                {
+                    var tick = heartbeat.WaitForNextTickAsync(dispatch.Token).AsTask();
+                    if (await Task.WhenAny(operation, tick).ConfigureAwait(false) == operation)
+                        break;
+                    await tick.ConfigureAwait(false);
+                    if (!await RenewAsync().ConfigureAwait(false))
+                        return false;
+                }
+            }
+            finally
+            {
+                if (!operation.IsCompleted)
+                {
+                    await dispatch.CancelAsync().ConfigureAwait(false);
+                    try { await operation.ConfigureAwait(false); }
+                    catch (OperationCanceledException) when (dispatch.IsCancellationRequested) { }
+                }
+            }
+            var outcome = await operation.ConfigureAwait(false);
             outcomes.Add(outcome);
             execution = execution.WithProgress(outcomes);
             IReadOnlyList<long> newSequences = outcome.Value is AutomationActionApplied applied ? applied.Sequences : [];
             if (newSequences.Count > 0)
                 conversationDirty = true;
-            var saved = await SaveProgressAsync(scope, execution, revision, newSequences, cancellationToken).ConfigureAwait(false);
+            var saved = await SaveProgressAsync(scope, execution, revision, owner, newSequences, cancellationToken).ConfigureAwait(false);
             if (saved is null)
                 return false;
             revision = saved.Value;
         }
         long? marker = null;
+        if (!await RenewAsync().ConfigureAwait(false))
+            return false;
         if (options.AppendMarkers)
             marker = await AppendMarkerAsync(actor, context.Conversation.Id, execution, outcomes, resumed, cancellationToken).ConfigureAwait(false);
         execution = execution.Complete(time.GetUtcNow(), marker);
         IReadOnlyList<long> markerSequences = marker is { } seq ? [seq] : [];
-        return await SaveProgressAsync(scope, execution, revision, markerSequences, cancellationToken).ConfigureAwait(false) is not null;
+        return await SaveProgressAsync(scope, execution, revision, owner, markerSequences, cancellationToken).ConfigureAwait(false) is not null;
+
+        async Task<bool> RenewAsync()
+        {
+            execution = execution with { LeaseUntil = time.GetUtcNow() + Lease };
+            var renewed = await SaveProgressAsync(scope, execution, revision, owner, [], cancellationToken).ConfigureAwait(false);
+            if (renewed is null)
+                return false;
+            revision = renewed.Value;
+            return true;
+        }
     }
 
-    private async Task<long?> SaveProgressAsync(TicketScope scope, AutomationExecution execution, long revision, IReadOnlyList<long> newSequences,
-        CancellationToken cancellationToken)
+    private async Task<long?> SaveProgressAsync(TicketScope scope, AutomationExecution execution, long revision, Guid owner, IReadOnlyList<long> newSequences,
+        CancellationToken cancellationToken, bool takeover = false)
     {
-        var result = executions is IIncrementalAutomationExecutionStore incremental
-            ? await incremental.UpdateProgressAsync(scope, execution, revision, newSequences, cancellationToken).ConfigureAwait(false)
-            : await executions.UpdateAsync(scope, execution, revision, cancellationToken).ConfigureAwait(false);
+        var result = await executions.WriteLeasedAsync(scope, execution, revision, owner, time.GetUtcNow(), takeover, newSequences, cancellationToken).ConfigureAwait(false);
         return result switch
         {
             StoreApplied<StoredAutomationExecution> applied => applied.Value.Revision,
@@ -245,20 +308,38 @@ public sealed class AutomationRunner
         };
     }
 
-    private async Task<long?> AppendMarkerAsync(PrincipalRef actor, ConversationId conversation, AutomationExecution execution, IReadOnlyList<AutomationActionOutcome> outcomes,
-        bool resumed, CancellationToken cancellationToken)
+    private async Task<long?> AppendMarkerAsync(PrincipalRef actor, ConversationId conversation, AutomationExecution execution, IReadOnlyList<AutomationActionOutcome> outcomes, bool resumed,
+        CancellationToken cancellationToken)
     {
-        // Only crash-resumed executions could have already appended a marker before completing the record.
-        if (resumed)
+        // Any marker follows every action. Compare-and-set on the conversation revision closes
+        // the race between looking up the marker and appending it, even across lease owners.
+        var commands = conversations.WithMutationKey($"automation-marker-{execution.Id:N}");
+        var marker = AutomationEventCodec.Applied(execution, outcomes);
+        if (!resumed)
         {
-            var head = (await store.GetAsync(actor.Scope, conversation, cancellationToken).ConfigureAwait(false))?.Conversation.LastSequence ?? 0;
-            var recent = await store.ReadTimelineAsync(actor.Scope, conversation, Math.Max(0, head - MarkerScan), MarkerScan, includeNotes: false, cancellationToken).ConfigureAwait(false);
-            for (var i = 0; i < recent.Count; i++)
-                if (recent[i].Event.Value is ExtensionEvent extension && AutomationEventCodec.TryDecodeApplied(extension, out _, out var id, out _) && id == execution.Id)
-                    return recent[i].Sequence;
+            var appended = await commands.AppendExtensionAsync(actor, conversation, marker, cancellationToken: cancellationToken).ConfigureAwait(false);
+            return appended.Value is ConversationApplied { Events.Count: > 0 } created ? created.Events[0].Sequence : null;
         }
-        var result = await conversations.AppendExtensionAsync(actor, conversation, AutomationEventCodec.Applied(execution, outcomes), cancellationToken: cancellationToken).ConfigureAwait(false);
-        return result.Value is ConversationApplied { Events.Count: > 0 } applied ? applied.Events[0].Sequence : null;
+        var sequences = execution.ProducedSequences;
+        var cursor = sequences.Count == 0 ? 0 : sequences[^1];
+        while (await store.GetAsync(actor.Scope, conversation, cancellationToken).ConfigureAwait(false) is { } stored)
+        {
+            while (cursor < stored.Conversation.LastSequence)
+            {
+                var page = await store.ReadTimelineAsync(actor.Scope, conversation, cursor, 100, includeNotes: true, cancellationToken).ConfigureAwait(false);
+                if (page.Count == 0)
+                    break;
+                foreach (var item in page)
+                    if (AutomationEventDerivation.IsAutomationActor(item.Actor, options.ClientId) && item.Event.Value is ExtensionEvent extension
+                        && AutomationEventCodec.TryDecodeApplied(extension, out _, out var id, out _) && id == execution.Id)
+                        return item.Sequence;
+                cursor = page[^1].Sequence;
+            }
+            var result = await commands.AppendExtensionAsync(actor, conversation, marker, stored.Revision, cancellationToken).ConfigureAwait(false);
+            if (result.Value is not ConversationConflict)
+                return result.Value is ConversationApplied { Events.Count: > 0 } applied ? applied.Events[0].Sequence : null;
+        }
+        return null;
     }
 
     internal static IEnumerable<AutomationRule> Order(IEnumerable<AutomationRule> rules) =>

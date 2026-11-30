@@ -50,6 +50,18 @@ public sealed class PostgresChannelStore : IChannelEndpointStore, IChannelConver
     public Task InitializeAsync(CancellationToken cancellationToken = default) =>
         new PostgresMigrationRunner(source, PostgresChannelMigrations.Catalog).ApplyAsync(cancellationToken: cancellationToken);
 
+    public async Task<DateTimeOffset> GetOrAddReceiptTimeAsync(TicketScope scope, string receiptKey, DateTimeOffset now, CancellationToken cancellationToken = default)
+    {
+        await using var command = source.CreateCommand($"""
+            INSERT INTO tf_channel_receipt_times(receipt_key, first_seen) VALUES(tf_key_v1({ScopeArgs}, @receipt), @now)
+            ON CONFLICT (receipt_key) DO UPDATE SET first_seen=tf_channel_receipt_times.first_seen RETURNING first_seen
+            """);
+        AddScope(command, scope);
+        AddText(command, "receipt", receiptKey);
+        AddInstant(command, "now", now);
+        return new DateTimeOffset((DateTime)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!);
+    }
+
     // ---- Endpoints ----
 
     public async Task<StoredChannelEndpoint?> GetAsync(TicketScope scope, ChannelKind kind, string configurationId, CancellationToken cancellationToken = default)

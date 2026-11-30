@@ -121,6 +121,14 @@ public static class ConversationStoreContract
         // Snapshot-only writes (no events) advance the revision without touching the timeline.
         Assert.AreEqual("applied:3", Describe(await AppendAsync(primary, current, c => c.With(priority: ConversationPriority.Low))));
         Assert.AreEqual(2, (await competing.ReadTimelineAsync(scope, conversation.Id, 0, 10, includeNotes: true)).Count);
+        var applied = new ConversationWrite(current.Conversation.With(lastSequence: 3), 3,
+            [new TimelineEvent(conversation.Id, 3, Guid.NewGuid(), At, Agent, new SystemEvent("test.keyed"))]) { MutationKey = "operation-1" };
+        Assert.AreEqual("applied:4", Describe(await primary.WriteAsync(scope, applied)));
+        Assert.AreEqual(new ConversationMutationReceipt(2, 1), await competing.FindMutationAsync(scope, conversation.Id, "operation-1"));
+        var duplicate = new ConversationWrite(applied.Conversation, 4) { MutationKey = "operation-1" };
+        Assert.AreEqual("conflict:4", Describe(await competing.WriteAsync(scope, duplicate)));
+        Assert.AreEqual(4L, (await primary.GetAsync(scope, conversation.Id))!.Revision);
+        Assert.IsNull(await primary.FindMutationAsync(TestScopes.LevelVariants(scope)[1], conversation.Id, "operation-1"));
     }
 
     public static async Task VerifyTimelineAndMessagesAsync(IConversationStore primary, IConversationStore competing)

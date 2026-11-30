@@ -1,10 +1,12 @@
 using Microsoft.Extensions.DependencyInjection;
+using TicketFlow.Access;
 using TicketFlow.Channels;
 using TicketFlow.Channels.Testing;
 using TicketFlow.Contacts;
 using TicketFlow.Conversations;
 using TicketFlow.Core;
 using TicketFlow.Surveys;
+using TicketFlow.Workspaces;
 
 namespace TicketFlow.Integrations.Surveys.Tests;
 
@@ -49,9 +51,14 @@ public sealed class ConversationResolvedSurveyHandlerTests
         var (host, sender) = await HostAsync();
         await using var _ = host;
         var conversation = await ConversationAsync(host);
+        var team = new TeamId("support");
+        await host.Services.GetRequiredService<ITeamStore>().CreateAsync(host.Scope, new Team(team, "Support"));
+        Assert.IsInstanceOfType<ConversationApplied>((await host.Conversations.SetTeamAsync(host.Owner, conversation, team)).Value);
         Assert.IsInstanceOfType<ConversationApplied>((await host.Conversations.AssignAsync(host.Owner, conversation, new UserId("agent"))).Value);
         Assert.IsInstanceOfType<ConversationApplied>((await host.Conversations.ChangeStatusAsync(host.Owner, conversation, ConversationStatus.Pending)).Value);
         Assert.IsInstanceOfType<ConversationApplied>((await host.Conversations.ChangeStatusAsync(host.Owner, conversation, ConversationStatus.Resolved)).Value);
+        Assert.IsInstanceOfType<ConversationApplied>((await host.Conversations.SetTeamAsync(host.Owner, conversation, null)).Value);
+        Assert.IsInstanceOfType<ConversationApplied>((await host.Conversations.AssignAsync(host.Owner, conversation, new UserId("later-agent"))).Value);
         await host.DispatchAsync();
 
         var dispatcher = host.Services.GetRequiredService<ISurveyDispatcher>();
@@ -60,6 +67,7 @@ public sealed class ConversationResolvedSurveyHandlerTests
         Assert.AreEqual(conversation, message.Invitation.Conversation);
         Assert.AreEqual(new InboxId("email-inbox"), message.Invitation.Inbox);
         Assert.AreEqual(new UserId("agent"), message.Invitation.Agent);
+        Assert.AreEqual(team, message.Invitation.Team);
 
         // Reopen and resolve again: the per-conversation duplicate check keeps one invitation.
         await host.Pipeline.ReceiveAsync(host.Worker, host.Email("<m2@x>", inReplyTo: "<m1@x>"));
@@ -100,10 +108,13 @@ public sealed class ConversationResolvedSurveyHandlerTests
         var (host, _) = await HostAsync();
         await using var __ = host;
         var conversation = await ConversationAsync(host);
-        Assert.IsInstanceOfType<ConversationApplied>((await host.Conversations.ChangeStatusAsync(host.Owner, conversation, ConversationStatus.Resolved)).Value);
         var store = host.Services.GetRequiredService<IConversationStore>();
-        var timeline = await store.ReadTimelineAsync(host.Scope, conversation, 0, 50, includeNotes: false);
-        var status = timeline.Single(item => item.Event.Value is StatusChanged);
+        var before = (await store.GetAsync(host.Scope, conversation))!;
+        var status = new TimelineEvent(conversation, before.Conversation.LastSequence + 1, Guid.NewGuid(), host.Clock.GetUtcNow(), AccessActor.From(host.Owner),
+            new StatusChanged(before.Conversation.Status, ConversationStatus.Resolved));
+        var resolved = before.Conversation.With(status: ConversationStatus.Resolved, lastSequence: status.Sequence);
+        Assert.IsInstanceOfType<ConversationWriteApplied>((await store.WriteAsync(host.Scope, new ConversationWrite(resolved, before.Revision, [status]))).Value);
+        Assert.IsInstanceOfType<ConversationApplied>((await host.Conversations.AssignAsync(host.Owner, conversation, new UserId("later-agent"))).Value);
         var change = new ConversationChange(Guid.CreateVersion7(), host.Scope, conversation, new InboxId("email-inbox"), 2, ConversationChangeKind.EventsAppended,
             [ConversationEventSummary.From(status)], null, null, host.Clock.GetUtcNow());
         var handler = new ConversationResolvedSurveyHandler(store, host.Services.GetRequiredService<IContactStore>(), host.Services.GetRequiredService<ISurveyScheduler>());
@@ -112,5 +123,6 @@ public sealed class ConversationResolvedSurveyHandlerTests
         await handler.HandleAsync(new ConversationOutboxEntry(1, change));
         var invitations = await host.Services.GetRequiredService<ISurveyStore>().ListDueInvitationsAsync(host.Scope, host.Clock.GetUtcNow(), 10);
         Assert.AreEqual(1, invitations.Count);
+        Assert.IsNull(invitations.Single().Invitation.Agent);
     }
 }

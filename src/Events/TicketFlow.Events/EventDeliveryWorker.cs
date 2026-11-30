@@ -221,12 +221,19 @@ public sealed class EventDeliveryWorker
             // Everything after the cursor was pruned by retention: record the gap and move to the head.
             return await CompleteAsync(claim, Math.Max(start, head), null, head, head > start ? Gap(start + 1, head) : null, Outcome.Advanced, 0, cancellationToken).ConfigureAwait(false);
         var gap = page[0].Sequence > start + 1 ? Gap(start + 1, page[0].Sequence - 1) : null;
+        Task<(Outcome, int)> FailPageAsync(StoredIntegrationEvent[] batch, long through, EventSinkFailed failure) =>
+            gap is not null
+                ? CompleteAsync(claim, page[0].Sequence - 1, null, head, gap, Outcome.Advanced, 0, cancellationToken)
+                : FailAsync(claim, batch, through, failure, cancellationToken);
+
         var cursor = start;
         var selected = new List<StoredIntegrationEvent>(Math.Min(limit, page.Count));
         Dictionary<(Permission Permission, AccessResource Resource), bool>? decisionMemo = null;
         for (var i = 0; i < page.Count; i++)
         {
             var item = page[i];
+            if (i > 0 && item.Sequence != cursor + 1)
+                break;
             cursor = item.Sequence;
             if (!subscription.Filter.Matches(item))
                 continue;
@@ -253,7 +260,7 @@ public sealed class EventDeliveryWorker
         var (rendered, poison) = await RenderAsync(selected, subscription.Privacy, principal, renderCache, cancellationToken).ConfigureAwait(false);
         if (rendered.Count == 0)
             // The first selected event cannot be rendered: it fails alone and is dead-lettered after the maximum attempts.
-            return await FailAsync(claim, [poison!], poison!.Sequence, new EventSinkFailed("render-error"), cancellationToken).ConfigureAwait(false);
+            return await FailPageAsync([poison!], poison!.Sequence, new EventSinkFailed("render-error")).ConfigureAwait(false);
         if (poison is not null)
             cursor = rendered[^1].Event.Sequence;   // deliver the events before the poison event first
 
@@ -277,10 +284,10 @@ public sealed class EventDeliveryWorker
                     var failedEvents = new StoredIntegrationEvent[rendered.Count];
                     for (var i = 0; i < rendered.Count; i++)
                         failedEvents[i] = rendered[i].Event;
-                    return await FailAsync(claim, failedEvents, cursor, failed, cancellationToken).ConfigureAwait(false);
+                    return await FailPageAsync(failedEvents, cursor, failed).ConfigureAwait(false);
                 case EventSinkSplit:
                     if (rendered.Count == 1)
-                        return await FailAsync(claim, [rendered[0].Event], rendered[0].Event.Sequence, new EventSinkFailed("payload-too-large", permanent: true), cancellationToken)
+                        return await FailPageAsync([rendered[0].Event], rendered[0].Event.Sequence, new EventSinkFailed("payload-too-large", permanent: true))
                             .ConfigureAwait(false);
                     rendered = rendered.GetRange(0, rendered.Count / 2);
                     cursor = rendered[^1].Event.Sequence;

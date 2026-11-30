@@ -32,16 +32,25 @@ public sealed partial class PostgresAutomationStore
         SELECT count(*) FROM inserted
         """;
 
+    private const string Fence = """
+        AND (state::jsonb -> 'plan') IS NOT DISTINCT FROM (@state::jsonb -> 'plan')
+        AND (state::jsonb -> 'ruleRevision') IS NOT DISTINCT FROM (@state::jsonb -> 'ruleRevision')
+        AND NOT finished AND @validLease
+        AND (CASE WHEN @owner IS NULL THEN state::jsonb ->> 'owner' IS NULL
+             WHEN @takeover THEN coalesce((state::jsonb ->> 'lease')::timestamptz, '-infinity') <= @now
+             ELSE state::jsonb ->> 'owner' = @owner AND (state::jsonb ->> 'lease')::timestamptz > @now END)
+        """;
+
     private const string UpdateNoCausesSql = $"""
         UPDATE tf_automation_executions SET state=@state, finished=@finished, revision=revision+1
-        WHERE {ExecutionWhere} AND revision=@expected AND rule_id=@rule AND conversation_id IS NOT DISTINCT FROM @conversation AND trigger_key=@trigger
+        WHERE {ExecutionWhere} AND revision=@expected {Fence} AND rule_id=@rule AND conversation_id IS NOT DISTINCT FROM @conversation AND trigger_key=@trigger
         RETURNING revision
         """;
 
     private const string UpdateWithCausesSql = $"""
         WITH updated AS (
             UPDATE tf_automation_executions SET state=@state, finished=@finished, revision=revision+1
-            WHERE {ExecutionWhere} AND revision=@expected AND rule_id=@rule AND conversation_id IS NOT DISTINCT FROM @conversation AND trigger_key=@trigger
+            WHERE {ExecutionWhere} AND revision=@expected {Fence} AND rule_id=@rule AND conversation_id IS NOT DISTINCT FROM @conversation AND trigger_key=@trigger
             RETURNING revision
         ),
         causes AS (
@@ -59,12 +68,53 @@ public sealed partial class PostgresAutomationStore
           AND {ScopeWhere} AND rule_id=@rule AND conversation_id IS NOT DISTINCT FROM @conversation AND trigger_key=@trigger
         """;
 
-    public async Task<AutomationBeginResult> BeginAsync(TicketScope scope, AutomationExecution execution, CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<StoredAutomationExecution>> FindRunningAsync(TicketScope scope, ConversationId conversation, string triggerKey, CancellationToken cancellationToken = default)
+    {
+        await using var command = source.CreateCommand($"""
+            SELECT {ExecutionColumns} FROM tf_automation_executions WHERE conversation_key=tf_key_v1(@tenant,@project,@environment,@app,@workspace,@conversation)
+              AND {ScopeWhere} AND conversation_id=@conversation AND trigger_key=@trigger AND NOT finished
+            """);
+        AddScope(command, scope);
+        AddText(command, "conversation", conversation.Value);
+        AddText(command, "trigger", triggerKey);
+        var rows = new List<StoredAutomationExecution>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            rows.Add(ReadExecution(reader, scope));
+        return rows;
+    }
+
+    public Task<AutomationBeginResult> BeginAsync(TicketScope scope, AutomationExecution execution, CancellationToken cancellationToken = default) =>
+        BeginCoreAsync(scope, execution, null, 0, cancellationToken);
+
+    public Task<AutomationBeginResult> BeginLimitedAsync(TicketScope scope, AutomationExecution execution, DateTimeOffset since, int limit, CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        return BeginCoreAsync(scope, execution, since, limit, cancellationToken);
+    }
+
+    private async Task<AutomationBeginResult> BeginCoreAsync(TicketScope scope, AutomationExecution execution, DateTimeOffset? since, int limit, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(scope);
         ArgumentNullException.ThrowIfNull(execution);
+        execution.ValidateWrite();
         var sequences = execution.Conversation is not null ? execution.ProducedSequences : [];
         await using var connection = await source.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        if (execution.Conversation is { } conversation)
+        {
+            await LockAsync(connection, transaction, scope, "execution:" + conversation.Value, cancellationToken).ConfigureAwait(false);
+            if (since is not null && execution.Status == AutomationExecutionStatus.Running)
+            {
+                await using var count = new NpgsqlCommand(CountSinceSql, connection, transaction);
+                AddScope(count, scope);
+                AddText(count, "conversation", conversation.Value);
+                AddInstant(count, "since", since);
+                AddInt(count, "limit", limit);
+                if ((long)(await count.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))! >= limit)
+                    execution = execution.RateLimited();
+            }
+        }
         var started = false;
         if (sequences.Count == 0)
         {
@@ -82,6 +132,7 @@ public sealed partial class PostgresAutomationStore
             insert.Parameters.Add(new NpgsqlParameter<long[]>("sequences", NpgsqlDbType.Array | NpgsqlDbType.Bigint) { TypedValue = ToArray(sequences) });
             started = (long)(await insert.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))! == 1;
         }
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         if (started)
             return new AutomationExecutionStarted(new StoredAutomationExecution(scope, execution, 1));
         await using var lookup = new NpgsqlCommand(FindByNaturalKeySql, connection);
@@ -95,6 +146,10 @@ public sealed partial class PostgresAutomationStore
             : throw new InvalidOperationException("A conflicting execution record disappeared.");
         return new AutomationExecutionExists(existing);
     }
+
+    public Task<StoreWriteResult<StoredAutomationExecution, AutomationWriteRejection>> WriteLeasedAsync(TicketScope scope, AutomationExecution execution, long expectedRevision,
+        Guid owner, DateTimeOffset now, bool takeover, IReadOnlyList<long> sequences, CancellationToken cancellationToken = default) =>
+        UpdateCoreAsync(scope, execution, expectedRevision, sequences, cancellationToken, owner, now, takeover);
 
     public Task<StoreWriteResult<StoredAutomationExecution, AutomationWriteRejection>> UpdateAsync(TicketScope scope, AutomationExecution execution, long expectedRevision,
         CancellationToken cancellationToken = default)
@@ -114,8 +169,9 @@ public sealed partial class PostgresAutomationStore
     }
 
     private async Task<StoreWriteResult<StoredAutomationExecution, AutomationWriteRejection>> UpdateCoreAsync(TicketScope scope, AutomationExecution execution, long expectedRevision,
-        IReadOnlyList<long> sequences, CancellationToken cancellationToken)
+        IReadOnlyList<long> sequences, CancellationToken cancellationToken, Guid? owner = null, DateTimeOffset now = default, bool takeover = false)
     {
+        execution.ValidateWrite();
         // Single auto-committed writable CTE updates the execution + cause index atomically in 1 RTT; fresh-snapshot SELECT only on miss.
         await using var connection = await source.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         long? revision;
@@ -123,6 +179,10 @@ public sealed partial class PostgresAutomationStore
         {
             AddScope(update, scope);
             AddExecution(update, execution);
+            AddText(update, "owner", owner?.ToString("D"));
+            AddBool(update, "takeover", takeover);
+            AddBool(update, "validLease", owner is null || execution.CanWriteWithLease(owner.Value, now, takeover));
+            AddInstant(update, "now", now);
             AddLong(update, "expected", expectedRevision);
             if (sequences.Count > 0)
             {
@@ -246,16 +306,18 @@ public sealed partial class PostgresAutomationStore
         return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? ReadCause(reader) : null;
     }
 
+    private const string CountSinceSql = $"""
+            SELECT count(*) FROM (SELECT 1 FROM tf_automation_executions
+                WHERE conversation_key=tf_key_v1(@tenant,@project,@environment,@app,@workspace,@conversation) AND {ScopeWhere} AND conversation_id=@conversation
+                  AND started_at >= @since LIMIT @limit) bounded
+            """;
+
     public async Task<int> CountSinceAsync(TicketScope scope, ConversationId conversation, DateTimeOffset since, int limit, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(scope);
         RequireInitialized(conversation != default, nameof(conversation));
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
-        await using var command = source.CreateCommand($"""
-            SELECT count(*) FROM (SELECT 1 FROM tf_automation_executions
-                WHERE conversation_key=tf_key_v1(@tenant,@project,@environment,@app,@workspace,@conversation) AND {ScopeWhere} AND conversation_id=@conversation
-                  AND started_at >= @since LIMIT @limit) bounded
-            """);
+        await using var command = source.CreateCommand(CountSinceSql);
         AddScope(command, scope);
         AddText(command, "conversation", conversation.Value);
         AddInstant(command, "since", since);

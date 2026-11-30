@@ -128,5 +128,11 @@ public static class PostgresConversationMigrations
         CREATE INDEX tf_conversations_thread_open ON tf_conversations (thread_key, created_at DESC, conversation_id DESC) WHERE thread_key IS NOT NULL AND status <> 5;
         CREATE INDEX tf_conversation_outbox_deliveries_seq_pending ON tf_conversation_outbox_deliveries (sequence) WHERE state = 0;
         CREATE INDEX tf_conversation_attribute_definitions_scope_key ON tf_conversation_attribute_definitions (scope_key, attribute_key);
+        """),
+        new(4, "conversation-mutation-receipts", """
+        CREATE TABLE tf_conversation_mutations (
+            conversation_key bytea NOT NULL REFERENCES tf_conversations(conversation_key) ON DELETE CASCADE,
+            mutation_key bytea NOT NULL, after_sequence bigint NOT NULL, event_count integer NOT NULL,
+            PRIMARY KEY (conversation_key, mutation_key));
         """)]);
 }

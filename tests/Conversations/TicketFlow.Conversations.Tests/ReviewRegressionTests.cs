@@ -279,6 +279,9 @@ public sealed class ReviewRegressionTests
     /// <summary>Delegating store with hooks on list calls.</summary>
     private sealed class HookedStore(InMemoryConversationStore inner) : IConversationStore
     {
+        public Task<ConversationMutationReceipt?> FindMutationAsync(TicketScope scope, ConversationId id, string key, CancellationToken cancellationToken = default) =>
+            Inner.FindMutationAsync(scope, id, key, cancellationToken);
+
         public InMemoryConversationStore Inner { get; } = inner;
         public Func<Task>? AfterList { get; set; }
         public bool FailLists { get; set; }

@@ -25,6 +25,14 @@ public sealed partial class ConversationService : IConversationService
     private readonly ConversationsOptions options;
     private readonly TimeProvider time;
     private readonly ContactRepointer repointer;
+    private string? mutationKey;
+
+    public IConversationService WithMutationKey(string key)
+    {
+        var bound = (ConversationService)MemberwiseClone();
+        bound.mutationKey = TicketScope.RequireIdentifier(key, nameof(key));
+        return bound;
+    }
 
     public ConversationService(
         IConversationStore store,
@@ -232,9 +240,13 @@ public sealed partial class ConversationService : IConversationService
                 return Decided(ConversationRefused.Invalid("A snooze must end in the future."));
             if (Equals(conversation.Status.Value, status.Value))
                 return Decided(Unchanged(stored));
+            var changed = new StatusChanged(conversation.Status, status)
+            {
+                AssignmentAtResolution = status.Value is ResolvedStatus ? new ResolutionAssignment(conversation.Team, conversation.Assignee) : null,
+            };
             var stopsWaiting = status.Value is ResolvedStatus or ClosedStatus;
             return Decided(new Plan(conversation.With(status: status, lastActivityAt: Later(conversation, now),
-                waitingSince: stopsWaiting ? new Optional<DateTimeOffset?>(null) : default), [new StatusChanged(conversation.Status, status)]));
+                waitingSince: stopsWaiting ? new Optional<DateTimeOffset?>(null) : default), [changed]));
         }, cancellationToken);
     }
 
@@ -492,12 +504,15 @@ public sealed partial class ConversationService : IConversationService
     /// re-run the pipeline on the newer snapshot up to <see cref="ConversationsOptions.MaximumWriteAttempts"/> times.
     /// </summary>
     private async Task<ConversationCommandResult> MutateAsync(PrincipalRef actor, ConversationId id, long? expectedRevision, Permission permission, bool checkResulting,
-        Func<StoredConversation, DateTimeOffset, ValueTask<Decision>> decide, CancellationToken cancellationToken)
+        Func<StoredConversation, DateTimeOffset, ValueTask<Decision>> decide, CancellationToken cancellationToken,
+        [System.Runtime.CompilerServices.CallerMemberName] string command = "")
     {
         var scope = RequireActor(actor);
         RequireId(id);
         if (expectedRevision is < 1)
             throw new ArgumentOutOfRangeException(nameof(expectedRevision));
+        var actorId = AccessActor.From(actor);
+        var receiptKey = mutationKey is null ? null : FormattableString.Invariant($"{(int)actorId.Kind}:{actorId.Id.Length}:{actorId.Id}{command.Length}:{command}{mutationKey}");
         IAccessDecisionContext? accessContext = null;
         for (var attempt = 1; ; attempt++)
         {
@@ -512,13 +527,19 @@ public sealed partial class ConversationService : IConversationService
             }
             else if (!await PermittedAsync(actor, permission, ConversationAccess.Resource(stored), cancellationToken).ConfigureAwait(false))
                 return ConversationRefused.Forbidden;
+            if (receiptKey is not null && await store.FindMutationAsync(scope, id, receiptKey, cancellationToken).ConfigureAwait(false) is { } receipt)
+            {
+                IReadOnlyList<TimelineEvent> prior = receipt.EventCount == 0 ? [] :
+                    await store.ReadTimelineAsync(scope, id, receipt.AfterSequence, receipt.EventCount, includeNotes: true, cancellationToken).ConfigureAwait(false);
+                return new ConversationApplied(id, stored.Revision, await ProjectForActorAsync(actor, stored, prior, cancellationToken).ConfigureAwait(false), Replayed: true);
+            }
             if (expectedRevision is { } expected && stored.Revision != expected)
                 return new ConversationConflict(stored.Revision);
             var now = Now;
             var decision = await decide(stored, now).ConfigureAwait(false);
-            if (decision.Outcome is { } outcome)
+            if (decision.Outcome is { } outcome && (receiptKey is null || outcome.Value is not ConversationApplied { Events.Count: 0 }))
                 return outcome;
-            var plan = decision.Plan!;
+            var plan = decision.Plan ?? new Plan(stored.Conversation, []);
             if (checkResulting && !(await accessContext!.DecideAsync(permission, ConversationAccess.Resource(scope, plan.Next), cancellationToken).ConfigureAwait(false)).IsPermitted)
                 return ConversationRefused.Forbidden;
 
@@ -526,17 +547,16 @@ public sealed partial class ConversationService : IConversationService
             var eventCount = plan.Events.Count;
             var events = new TimelineEvent[eventCount];
             var summaries = new ConversationEventSummary[eventCount];
-            var accessActor = AccessActor.From(actor);
             for (var i = 0; i < eventCount; i++)
             {
-                var te = new TimelineEvent(id, head + i + 1, Guid.CreateVersion7(), now, accessActor, plan.Events[i]);
+                var te = new TimelineEvent(id, head + i + 1, Guid.CreateVersion7(), now, actorId, plan.Events[i]);
                 events[i] = te;
                 summaries[i] = ConversationEventSummary.From(te);
             }
             var next = plan.Next.With(lastSequence: head + eventCount);
-            var change = new ConversationChange(Guid.CreateVersion7(), scope, id, next.Inbox, stored.Revision + 1, ConversationChangeKind.EventsAppended,
+            var change = eventCount == 0 ? null : new ConversationChange(Guid.CreateVersion7(), scope, id, next.Inbox, stored.Revision + 1, ConversationChangeKind.EventsAppended,
                 summaries, null, null, now);
-            var result = await store.WriteAsync(scope, new ConversationWrite(next, stored.Revision, events, change), cancellationToken).ConfigureAwait(false);
+            var result = await store.WriteAsync(scope, new ConversationWrite(next, stored.Revision, events, change) { MutationKey = receiptKey }, cancellationToken).ConfigureAwait(false);
             switch (result)
             {
                 case ConversationWriteApplied applied:

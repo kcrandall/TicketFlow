@@ -82,6 +82,10 @@ public sealed record IntegrationEventDraft(IntegrationEvent Event, EventResource
 /// <summary>A committed event: its scope, gapless per-workspace <see cref="Sequence"/> (first is 1) and when it was recorded.</summary>
 public sealed record StoredIntegrationEvent(TicketScope Scope, long Sequence, IntegrationEvent Event, EventResource Resource, DateTimeOffset RecordedAt)
 {
+    /// <summary>Full workspace identity for shared analytics destinations, with length-prefixed scope components.</summary>
+    public string WorkspaceGroupKey => FormattableString.Invariant(
+        $"{Scope.TenantId.Length}:{Scope.TenantId}{Scope.ProjectId.Length}:{Scope.ProjectId}{Scope.EnvironmentId.Length}:{Scope.EnvironmentId}{Scope.AppId.Length}:{Scope.AppId}{Scope.WorkspaceId.Value.Length}:{Scope.WorkspaceId.Value}");
+
     public override string ToString() => $"StoredIntegrationEvent {{ Sequence = {Sequence}, Type = {Event.Type} }}";
 }
 

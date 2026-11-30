@@ -89,5 +89,7 @@ public static class PostgresAutomationMigrations
         ALTER TABLE tf_automation_macros ADD COLUMN visibility smallint NOT NULL DEFAULT 1, ADD COLUMN owner_id text COLLATE "C" NULL;
         UPDATE tf_automation_macros SET visibility = CASE WHEN definition::jsonb->>'vis' = 'personal' THEN 2 ELSE 1 END, owner_id = definition::jsonb->>'owner';
         CREATE INDEX tf_automation_macros_visibility ON tf_automation_macros (scope_key, visibility, owner_id, macro_id);
+        """), new(4, "running-execution-lookup", """
+        CREATE INDEX tf_automation_executions_running ON tf_automation_executions (conversation_key, trigger_key) WHERE NOT finished;
         """)]);
 }

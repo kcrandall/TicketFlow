@@ -58,6 +58,7 @@ public sealed record ConversationWrite
     public long? ExpectedRevision { get; }
     public IReadOnlyList<TimelineEvent> Events { get; }
     public ConversationChange? Change { get; }
+    public string? MutationKey { get; init; }
 
     /// <summary>The first appended sequence, or <see langword="null"/> when no events are appended.</summary>
     public long? FirstSequence => Events.Count == 0 ? null : Events[0].Sequence;
@@ -237,6 +238,9 @@ public sealed record ConversationListQuery
 /// <summary>One page; <see cref="Next"/> is <see langword="null"/> at the end.</summary>
 public sealed record ConversationPage(IReadOnlyList<StoredConversation> Conversations, ConversationListCursor? Next);
 
+/// <summary>The range of timeline events originally produced by a keyed mutation.</summary>
+public sealed record ConversationMutationReceipt(long AfterSequence, int EventCount);
+
 /// <summary>
 /// Durable conversation storage. Contract:
 /// <list type="bullet">
@@ -256,6 +260,9 @@ public sealed record ConversationPage(IReadOnlyList<StoredConversation> Conversa
 /// </summary>
 public interface IConversationStore
 {
+    /// <summary>Returns the sequence range recorded atomically with a successful keyed mutation, including an empty range for a no-op.</summary>
+    Task<ConversationMutationReceipt?> FindMutationAsync(TicketScope scope, ConversationId id, string key, CancellationToken cancellationToken = default);
+
     public const int MaximumTimelineRead = 200;
 
     Task<StoredConversation?> GetAsync(TicketScope scope, ConversationId id, CancellationToken cancellationToken = default);

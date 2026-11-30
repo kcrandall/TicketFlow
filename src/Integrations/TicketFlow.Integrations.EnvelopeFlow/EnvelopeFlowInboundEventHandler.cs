@@ -213,8 +213,13 @@ public sealed partial class EnvelopeFlowInboundEventHandler : IInboundEventHandl
         {
             case DeliveryReportApplied:
                 return;
-            case DeliveryReportRejected { Reason: DeliveryReportRejection.MessageNotFound } when time.GetUtcNow() - inboundEvent.ObservedAt < options.ReceiptCorrelationGrace:
-                throw new EnvelopeFlowReceiptPendingException();
+            case DeliveryReportRejected { Reason: DeliveryReportRejection.MessageNotFound }:
+                var now = time.GetUtcNow();
+                var first = await endpoints.GetOrAddReceiptTimeAsync(endpoint.Scope, inboundEvent.Key.Digest, now, cancellationToken).ConfigureAwait(false);
+                if (now - first < options.ReceiptCorrelationGrace)
+                    throw new EnvelopeFlowReceiptPendingException();
+                LogDroppedReceipt(logger, kind, DeliveryReportRejection.MessageNotFound);
+                return;
             case DeliveryReportRejected { Reason: DeliveryReportRejection.Forbidden }:
                 throw new InvalidOperationException("The channel worker principal lacks conversation:ingest.");
             case DeliveryReportRejected { Reason: DeliveryReportRejection.Conflict }:

@@ -145,6 +145,10 @@ public sealed record AutomationExecution
     public int ActionCount { get; }
     public IReadOnlyList<AutomationActionOutcome> Outcomes { get; }
     public long? Marker { get; }
+    public AutomationRule? Plan { get; init; }
+    public long? RuleRevision { get; init; }
+    public Guid? Owner { get; init; }
+    public DateTimeOffset? LeaseUntil { get; init => field = AutomationText.Instant(value); }
 
     /// <summary>Every timeline sequence this execution produced (actions and marker), ascending.</summary>
     public IReadOnlyList<long> ProducedSequences
@@ -172,10 +176,34 @@ public sealed record AutomationExecution
     }
 
     public AutomationExecution WithProgress(IEnumerable<AutomationActionOutcome> outcomes) =>
-        new(Id, Rule, Conversation, TriggerKey, EventKind, Depth, Status, Suppression, StartedAt, CompletedAt, ActionCount, outcomes, Marker);
+        new AutomationExecution(Id, Rule, Conversation, TriggerKey, EventKind, Depth, Status, Suppression, StartedAt, CompletedAt, ActionCount, outcomes, Marker)
+        { Plan = Plan, RuleRevision = RuleRevision, Owner = Owner, LeaseUntil = LeaseUntil };
 
-    public AutomationExecution Complete(DateTimeOffset completedAt, long? marker) =>
-        new(Id, Rule, Conversation, TriggerKey, EventKind, Depth, AutomationExecutionStatus.Completed, null, StartedAt, completedAt, ActionCount, Outcomes, marker);
+    public AutomationExecution Complete(DateTimeOffset completedAt, long? marker)
+    {
+        if (Outcomes.Count != ActionCount)
+            throw new InvalidOperationException("All planned actions require an outcome.");
+        return new AutomationExecution(Id, Rule, Conversation, TriggerKey, EventKind, Depth, AutomationExecutionStatus.Completed, null, StartedAt, completedAt, ActionCount, Outcomes, marker)
+        { Plan = Plan, RuleRevision = RuleRevision };
+    }
+
+    /// <summary>Verifies the immutable plan and lifecycle invariants for a new write. Historical records remain readable.</summary>
+    public void ValidateWrite()
+    {
+        if (Plan is { } plan && (plan.Id != Rule || plan.Actions.Count != ActionCount))
+            throw new InvalidOperationException("The plan must match the execution rule and action count.");
+        if (Status == AutomationExecutionStatus.Completed && Outcomes.Count != ActionCount)
+            throw new InvalidOperationException("All planned actions require an outcome.");
+        if (Owner == Guid.Empty || (Owner is null) != (LeaseUntil is null) || Owner is not null && Status != AutomationExecutionStatus.Running)
+            throw new InvalidOperationException("Only running executions can carry an owner and lease.");
+    }
+
+    public bool CanWriteWithLease(Guid owner, DateTimeOffset now, bool takeover) =>
+        owner != Guid.Empty && (Status == AutomationExecutionStatus.Running && Owner == owner && LeaseUntil > now
+            || !takeover && Status == AutomationExecutionStatus.Completed && Owner is null);
+
+    public AutomationExecution RateLimited() =>
+        new(Id, Rule, Conversation, TriggerKey, EventKind, Depth, AutomationExecutionStatus.Suppressed, AutomationSuppression.RateLimited, StartedAt, StartedAt, ActionCount, []);
 
     /// <summary>Validates a trigger key: 1-200 printable ASCII characters.</summary>
     public static string RequireTriggerKey(string triggerKey, string parameterName)
@@ -189,7 +217,7 @@ public sealed record AutomationExecution
     public bool Equals(AutomationExecution? other) =>
         other is not null && Id == other.Id && Rule == other.Rule && Conversation == other.Conversation && string.Equals(TriggerKey, other.TriggerKey, StringComparison.Ordinal) && EventKind == other.EventKind
         && Depth == other.Depth && Status == other.Status && Suppression == other.Suppression && StartedAt == other.StartedAt && CompletedAt == other.CompletedAt
-        && ActionCount == other.ActionCount && Outcomes.SequenceEqual(other.Outcomes) && Marker == other.Marker;
+        && ActionCount == other.ActionCount && Outcomes.SequenceEqual(other.Outcomes) && Marker == other.Marker && Plan == other.Plan && RuleRevision == other.RuleRevision && Owner == other.Owner && LeaseUntil == other.LeaseUntil;
 
     public override int GetHashCode() => HashCode.Combine(Id, Status, Outcomes.Count);
 

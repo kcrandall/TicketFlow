@@ -65,6 +65,19 @@ public sealed record Portal
     /// <summary>Lowercase host name reference such as <c>help.example.com</c>, or <see langword="null"/>.</summary>
     public string? CustomDomain { get; }
 
+    public bool CanPublish(IEnumerable<HelpCenterLocale> locales)
+    {
+        ArgumentNullException.ThrowIfNull(locales);
+        var hasDefault = false;
+        foreach (var locale in locales)
+        {
+            if (!Supports(locale))
+                return false;
+            hasDefault |= locale == DefaultLocale;
+        }
+        return hasDefault;
+    }
+
     public bool Supports(HelpCenterLocale locale) => locale.IsInitialized && SupportedLocales.Contains(locale);
 
     public bool Equals(Portal? other) =>

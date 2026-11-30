@@ -114,8 +114,16 @@ public sealed partial class PostgresSurveyStore
     /// </summary>
     public async Task<IReadOnlyList<StoredInvitation>> ClaimDueInvitationsAsync(TicketScope scope, DateTimeOffset now, TimeSpan lease, int limit, CancellationToken cancellationToken = default)
     {
+        var rows = await ClaimForDispatchAsync(scope, now, lease, limit, SurveyInvitation.MaximumAttempts, cancellationToken).ConfigureAwait(false);
+        return [.. rows.Where(row => row.Invitation.State == SurveyInvitationState.Sending)];
+    }
+
+    public async Task<IReadOnlyList<StoredInvitation>> ClaimForDispatchAsync(TicketScope scope, DateTimeOffset now, TimeSpan lease, int limit, int maximumAttempts, CancellationToken cancellationToken = default)
+    {
         ArgumentNullException.ThrowIfNull(scope);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(lease, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maximumAttempts, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(maximumAttempts, SurveyInvitation.MaximumAttempts);
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, SurveyLimits.MaximumDuePerRead);
         await using var command = source.CreateCommand($"""
@@ -126,7 +134,7 @@ public sealed partial class PostgresSurveyStore
             ),
             expired AS (
                 SELECT invitation_key, send_after, invitation_id FROM tf_survey_invitations
-                WHERE {ScopeKeyWhere} AND state=6 AND lease_until <= @now AND attempts < {SurveyInvitation.MaximumAttempts}
+                WHERE {ScopeKeyWhere} AND state=6 AND lease_until <= @now
                 ORDER BY send_after, invitation_id LIMIT @limit FOR UPDATE SKIP LOCKED
             ),
             picked AS (
@@ -137,10 +145,13 @@ public sealed partial class PostgresSurveyStore
                 ) due
                 ORDER BY send_after, invitation_id LIMIT @limit
             )
-            UPDATE tf_survey_invitations SET state=6, lease_until=@lease_until, attempts=attempts+1, revision=revision+1
+            UPDATE tf_survey_invitations SET state=CASE WHEN attempts >= @maximum THEN 4 ELSE 6 END,
+                lease_until=CASE WHEN attempts >= @maximum THEN NULL ELSE @lease_until END,
+                attempts=CASE WHEN attempts >= @maximum THEN attempts ELSE attempts+1 END, revision=revision+1
             WHERE invitation_key IN (SELECT invitation_key FROM picked)
             RETURNING {InvitationColumns}
             """);
+        command.Parameters.AddWithValue("maximum", maximumAttempts);
         AddScope(command, scope);
         AddTime(command, "now", now);
         AddTime(command, "lease_until", SurveyLimits.Truncate(now + lease));

@@ -22,7 +22,7 @@ public sealed class PostgresStaffIdentityStoreTests
         await using var _ = storage;
         await StaffIdentityStoreContract.VerifyLinksAsync(primary, competing);
         await using var command = storage.First.CreateCommand("SELECT count(*) FROM tf_staff_identity_audit WHERE kind = 1");
-        Assert.AreEqual(35L, await command.ExecuteScalarAsync(), "audit rows commit only with applied links");
+        Assert.AreEqual(37L, await command.ExecuteScalarAsync(), "audit rows commit only with applied links");
     }
 
     [TestMethod]

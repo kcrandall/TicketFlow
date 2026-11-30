@@ -259,7 +259,12 @@ public sealed record AssignmentChanged(UserId? Previous, UserId? Current);
 
 public sealed record TeamChanged(TeamId? Previous, TeamId? Current);
 
-public sealed record StatusChanged(ConversationStatus Previous, ConversationStatus Current);
+public sealed record StatusChanged(ConversationStatus Previous, ConversationStatus Current)
+{
+    public ResolutionAssignment? AssignmentAtResolution { get; init; }
+}
+
+public sealed record ResolutionAssignment(TeamId? Team, UserId? Assignee);
 
 public sealed record PriorityChanged(ConversationPriority Previous, ConversationPriority Current);
 

@@ -80,6 +80,9 @@ public sealed class IdentityFlowPrincipalOptions
     /// </summary>
     public ISet<string> RequiredScopes { get; } = new HashSet<string>(StringComparer.Ordinal);
 
+    /// <summary>Accepted authentication types. An empty set accepts any single authenticated identity.</summary>
+    public ISet<string> AuthenticationTypes { get; } = new HashSet<string>(StringComparer.Ordinal);
+
     /// <summary>Authentication types (schemes) whose principals are browser sessions (default IdentityFlow's <c>IdentityFlow.Cookie</c>).</summary>
     public ISet<string> BrowserSessionAuthenticationTypes { get; } = new HashSet<string>(StringComparer.Ordinal) { "IdentityFlow.Cookie" };
 
@@ -121,10 +124,25 @@ public static class IdentityFlowClaimsMapper
     public static IdentityFlowIdentity? Map(ClaimsPrincipal? user, IdentityFlowPrincipalOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
-        if (user?.Identity is not { IsAuthenticated: true } identity)
-            return null;
+        return SelectIdentity(user, options) is { } identity ? MapIdentity(identity, options) : null;
+    }
 
-        // Single pass over user.Claims instead of 5-8 separate FindAll enumerations.
+    internal static ClaimsIdentity? SelectIdentity(ClaimsPrincipal? user, IdentityFlowPrincipalOptions options)
+    {
+        ClaimsIdentity? selected = null;
+        foreach (var identity in user?.Identities ?? [])
+        {
+            if (!identity.IsAuthenticated || options.AuthenticationTypes.Count > 0 && !options.AuthenticationTypes.Contains(identity.AuthenticationType!))
+                continue;
+            if (selected is not null)
+                return null;
+            selected = identity;
+        }
+        return selected;
+    }
+
+    internal static IdentityFlowIdentity? MapIdentity(ClaimsIdentity identity, IdentityFlowPrincipalOptions options)
+    {
         string? method = null;
         var methodAmbiguous = false;
         string? idfClient = null;
@@ -144,7 +162,7 @@ public static class IdentityFlowClaimsMapper
         var checkScopes = options.RequiredScopes.Count > 0;
         var hasRequiredScope = false;
 
-        foreach (var claim in user.Claims)
+        foreach (var claim in identity.Claims)
         {
             var type = claim.Type;
             var value = claim.Value;

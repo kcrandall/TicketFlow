@@ -138,6 +138,17 @@ public static class AutomationCodec
             AutomationJson.WriteInstant(writer, "started", execution.StartedAt);
             if (execution.CompletedAt is { } completed)
                 AutomationJson.WriteInstant(writer, "completed", completed);
+            if (execution.Plan is { } plan)
+            {
+                writer.WritePropertyName("plan");
+                writer.WriteRawValue(SerializeRule(plan));
+            }
+            if (execution.RuleRevision is { } revision)
+                writer.WriteNumber("ruleRevision", revision);
+            if (execution.Owner is { } owner)
+                writer.WriteString("owner", owner);
+            if (execution.LeaseUntil is { } until)
+                AutomationJson.WriteInstant(writer, "lease", until);
             writer.WriteNumber("actions", execution.ActionCount);
             writer.WriteStartArray("outcomes");
             foreach (var outcome in execution.Outcomes)
@@ -151,7 +162,7 @@ public static class AutomationCodec
 
     public static AutomationExecution DeserializeExecution(string json) => AutomationJson.Read(json, root =>
     {
-        AutomationJson.RequireProperties(root, "v", "id", "rule", "conv", "trigger", "event", "depth", "status", "supp", "started", "completed", "actions", "outcomes", "marker");
+        AutomationJson.RequireProperties(root, "v", "id", "rule", "conv", "trigger", "event", "depth", "status", "supp", "started", "completed", "actions", "outcomes", "marker", "plan", "ruleRevision", "owner", "lease");
         AutomationJson.RequireVersion(root, FormatVersion);
         return new AutomationExecution(Guid.ParseExact(root.RequiredString("id"), "D"), new AutomationRuleId(root.RequiredString("rule")),
             root.OptionalString("conv") is { } conversation ? new ConversationId(conversation) : null, root.RequiredString("trigger"),
@@ -160,7 +171,13 @@ public static class AutomationCodec
             root["supp"] is { } suppression ? AutomationJson.ParseKebab<AutomationSuppression>(suppression) : null,
             root.RequiredInstant("started"), root.OptionalInstant("completed"), root.RequiredInt("actions"),
             [.. root.RequiredArray("outcomes").Select(ReadOutcome)],
-            root["marker"] is { } marker ? marker.RequiredLong() : null);
+            root["marker"] is { } marker ? marker.RequiredLong() : null)
+        {
+            Plan = root["plan"] is { } plan ? DeserializeRule(new AutomationRuleId(root.RequiredString("rule")), plan.GetRawText()) : null,
+            RuleRevision = root["ruleRevision"]?.RequiredLong(),
+            Owner = root.OptionalString("owner") is { } owner ? Guid.Parse(owner) : null,
+            LeaseUntil = root.OptionalInstant("lease"),
+        };
     });
 
     /// <summary>Serializes an action list (used by rule and macro envelopes).</summary>

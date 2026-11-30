@@ -166,18 +166,27 @@ public sealed class InMemorySurveyStore : ISurveyStore
             return Task.FromResult<IReadOnlyList<StoredInvitation>>(Due(scope, now, limit));
     }
 
-    public Task<IReadOnlyList<StoredInvitation>> ClaimDueInvitationsAsync(TicketScope scope, DateTimeOffset now, TimeSpan lease, int limit, CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<StoredInvitation>> ClaimDueInvitationsAsync(TicketScope scope, DateTimeOffset now, TimeSpan lease, int limit, CancellationToken cancellationToken = default)
+    {
+        var rows = await ClaimForDispatchAsync(scope, now, lease, limit, SurveyInvitation.MaximumAttempts, cancellationToken).ConfigureAwait(false);
+        return [.. rows.Where(row => row.Invitation.State == SurveyInvitationState.Sending)];
+    }
+
+    public Task<IReadOnlyList<StoredInvitation>> ClaimForDispatchAsync(TicketScope scope, DateTimeOffset now, TimeSpan lease, int limit, int maximumAttempts, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(scope);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(lease, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maximumAttempts, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(maximumAttempts, SurveyInvitation.MaximumAttempts);
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, SurveyLimits.MaximumDuePerRead);
         lock (gate)
         {
             var claimed = new List<StoredInvitation>();
-            foreach (var stored in Due(scope, now, limit))
+            foreach (var stored in Due(scope, now, limit, includeExhausted: true))
             {
-                var next = new StoredInvitation(scope, stored.Invitation.Claim(now + lease), checked(stored.Revision + 1));
+                var invitation = stored.Invitation.Attempts >= maximumAttempts ? stored.Invitation.Close(SurveyInvitationState.Failed) : stored.Invitation.Claim(now + lease);
+                var next = new StoredInvitation(scope, invitation, checked(stored.Revision + 1));
                 scopes[scope].Invitations[stored.Invitation.Id] = next;
                 claimed.Add(next);
             }
@@ -185,9 +194,9 @@ public sealed class InMemorySurveyStore : ISurveyStore
         }
     }
 
-    private List<StoredInvitation> Due(TicketScope scope, DateTimeOffset now, int limit) =>
+    private List<StoredInvitation> Due(TicketScope scope, DateTimeOffset now, int limit, bool includeExhausted = false) =>
         [.. (Find(scope)?.Invitations.Values ?? Enumerable.Empty<StoredInvitation>())
-            .Where(stored => stored.Invitation.Attempts < SurveyInvitation.MaximumAttempts
+            .Where(stored => (includeExhausted && stored.Invitation.State == SurveyInvitationState.Sending || stored.Invitation.Attempts < SurveyInvitation.MaximumAttempts)
                 && ((stored.Invitation.State == SurveyInvitationState.Pending && stored.Invitation.SendAfter <= now)
                     || (stored.Invitation.State == SurveyInvitationState.Sending && stored.Invitation.LeaseUntil <= now)))
             .OrderBy(stored => stored.Invitation.SendAfter).ThenBy(stored => stored.Invitation.Id)

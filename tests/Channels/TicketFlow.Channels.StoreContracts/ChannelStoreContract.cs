@@ -20,6 +20,10 @@ public static class ChannelStoreContract
     {
         var scope = TestScopes.Create(workspaceId: "endpoints");
         var other = TestScopes.Create(workspaceId: "endpoints-other");
+        var received = DateTimeOffset.UnixEpoch.AddDays(100);
+        Assert.AreEqual(received, await store.GetOrAddReceiptTimeAsync(scope, "receipt", received));
+        Assert.AreEqual(received, await competing.GetOrAddReceiptTimeAsync(scope, "receipt", received.AddDays(1)));
+        Assert.AreEqual(received.AddDays(1), await store.GetOrAddReceiptTimeAsync(other, "receipt", received.AddDays(1)));
         var endpoint = new ChannelEndpoint(Email, "cfg-1", new InboxId("inbox-1"), "mailgun:acct");
         var created = Applied(await store.CreateAsync(scope, endpoint));
         Assert.AreEqual(1, created.Revision);

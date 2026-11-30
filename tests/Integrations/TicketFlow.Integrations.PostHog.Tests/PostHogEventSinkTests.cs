@@ -14,6 +14,8 @@ public sealed class PostHogEventSinkTests
     private static readonly DateTimeOffset Now = new(2026, 3, 2, 9, 0, 0, TimeSpan.Zero);
     private static readonly TicketScope Scope = TestScopes.Create(workspaceId: "acme");
 
+    private const string GroupKey = "6:tenant7:project4:test3:app4:acme";
+
     private sealed class Recorder(HttpStatusCode status) : HttpMessageHandler
     {
         public List<(Uri Uri, string? MediaType, JsonDocument Body)> Requests { get; } = [];
@@ -44,6 +46,26 @@ public sealed class PostHogEventSinkTests
             EventSubscriptionFilter.Everything, new ApiClientId("analytics"), EventPrivacy.Metadata), 1, Now), events, 1);
 
     [TestMethod]
+    public async Task SharedDestinationKeepsEnvironmentIdentitiesSeparate()
+    {
+        var handler = new Recorder(HttpStatusCode.OK);
+        using var sink = Sink(handler);
+        foreach (var environment in new[] { "staging", "prod" })
+        {
+            var scope = TestScopes.Create(environmentId: environment, workspaceId: "acme");
+            var item = Rendered(new ConversationCreatedData(new ConversationId("c1"), new InboxId("email"), new ContactId("ada"), null, null, "open", "high", [], "email"), 1);
+            var stored = item.Event with { Scope = scope };
+            var delivery = Delivery(new RenderedEvent(stored, IntegrationEventCodec.Render(stored, EventPrivacy.Metadata)));
+            await sink.DeliverAsync(new EventDelivery(delivery.Subscription with { Scope = scope }, delivery.Events, 1));
+        }
+        var events = handler.Requests.Select(request => request.Body.RootElement.GetProperty("batch")[0]).ToArray();
+        Assert.AreNotEqual(events[0].GetProperty("distinct_id").GetString(), events[1].GetProperty("distinct_id").GetString());
+        Assert.AreNotEqual(Group(events[0]), Group(events[1]));
+
+        static string? Group(JsonElement item) => item.GetProperty("properties").GetProperty("$groups").GetProperty("workspace").GetString();
+    }
+
+    [TestMethod]
     public async Task BatchesEventsInThePostHogCaptureShape()
     {
         var handler = new Recorder(HttpStatusCode.OK);
@@ -63,18 +85,18 @@ public sealed class PostHogEventSinkTests
 
         var first = batch[0];
         Assert.AreEqual(IntegrationEventTypes.ConversationCreated, first.GetProperty("event").GetString());
-        Assert.AreEqual("contact:ada", first.GetProperty("distinct_id").GetString());
+        Assert.AreEqual("contact:" + GroupKey + "ada", first.GetProperty("distinct_id").GetString());
         Assert.AreEqual(created.Event.Event.Id.ToString("D"), first.GetProperty("uuid").GetString());
         Assert.AreEqual("2026-03-02T09:00:00.000000Z", first.GetProperty("timestamp").GetString());
         var properties = first.GetProperty("properties");
         Assert.AreEqual("high", properties.GetProperty("priority").GetString());
-        Assert.AreEqual("acme", properties.GetProperty("$groups").GetProperty("workspace").GetString());
+        Assert.AreEqual(GroupKey, properties.GetProperty("$groups").GetProperty("workspace").GetString());
         Assert.AreEqual("1", properties.GetProperty("ticketflow_sequence").GetString());
         Assert.AreEqual("metadata", properties.GetProperty("ticketflow_privacy").GetString());
         Assert.IsFalse(properties.TryGetProperty("$process_person_profile", out _));
 
         var second = batch[1];
-        Assert.AreEqual("workspace:acme", second.GetProperty("distinct_id").GetString());
+        Assert.AreEqual("workspace:" + GroupKey, second.GetProperty("distinct_id").GetString());
         Assert.IsFalse(second.GetProperty("properties").GetProperty("$process_person_profile").GetBoolean());
         Assert.AreEqual("ann", second.GetProperty("properties").GetProperty("agent").GetString());
         Assert.IsFalse(second.GetProperty("properties").TryGetProperty("revision", out _), "IdsOnly properties carry no metadata.");
@@ -92,7 +114,7 @@ public sealed class PostHogEventSinkTests
         await sink.DeliverAsync(Delivery(withExternal, masked));
         var batch = handler.Requests.Single().Body.RootElement.GetProperty("batch");
         Assert.AreEqual("external:idp:user-42", batch[0].GetProperty("distinct_id").GetString());
-        Assert.AreEqual("contact:ada", batch[1].GetProperty("distinct_id").GetString(), "Falls back to the contact id when the external id is masked.");
+        Assert.AreEqual("contact:" + GroupKey + "ada", batch[1].GetProperty("distinct_id").GetString(), "Falls back to the contact id when the external id is masked.");
     }
 
     [TestMethod]
@@ -108,9 +130,9 @@ public sealed class PostHogEventSinkTests
         var other = Rendered(new ContactCreatedData(new ContactId("user-42")), 3);
         await sink.DeliverAsync(Delivery(sla, message, other));
         var batch = handler.Requests.Single().Body.RootElement.GetProperty("batch");
-        Assert.AreEqual("contact:ada", batch[0].GetProperty("distinct_id").GetString(), "Metadata SLA events use the conversation's contact.");
+        Assert.AreEqual("contact:" + GroupKey + "ada", batch[0].GetProperty("distinct_id").GetString(), "Metadata SLA events use the conversation's contact.");
         Assert.AreEqual("external:idp:user-42", batch[1].GetProperty("distinct_id").GetString(), "Content events use the related contact's external id.");
-        Assert.AreEqual("contact:user-42", batch[2].GetProperty("distinct_id").GetString(), "Namespaces keep contact ids and external ids apart.");
+        Assert.AreEqual("contact:" + GroupKey + "user-42", batch[2].GetProperty("distinct_id").GetString(), "Namespaces keep contact ids and external ids apart.");
     }
 
     [TestMethod]

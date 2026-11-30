@@ -70,6 +70,14 @@ public sealed class InMemoryConversationStore : IConversationStore, IConversatio
         }
     }
 
+    private readonly Dictionary<(TicketScope, ConversationId), Dictionary<string, ConversationMutationReceipt>> receipts = [];
+
+    public Task<ConversationMutationReceipt?> FindMutationAsync(TicketScope scope, ConversationId id, string key, CancellationToken cancellationToken = default)
+    {
+        lock (gate)
+            return Task.FromResult(receipts.GetValueOrDefault((scope, id))?.GetValueOrDefault(key));
+    }
+
     public Task<ConversationWriteResult> WriteAsync(TicketScope scope, ConversationWrite write, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(scope);
@@ -102,6 +110,8 @@ public sealed class InMemoryConversationStore : IConversationStore, IConversatio
             if (existing.Conversation.Inbox != conversation.Inbox || !Equals(existing.Conversation.ChannelThread, conversation.ChannelThread))
                 throw new ArgumentException("The inbox and channel thread of a conversation are immutable.", nameof(write));
         }
+        if (write.MutationKey is { } mutationKey && receipts.TryGetValue(key, out var prior) && prior.ContainsKey(mutationKey))
+            return new ConversationWriteConflict(existing!.Revision);
         var head = existing?.Conversation.LastSequence ?? 0;
         if ((write.FirstSequence ?? conversation.LastSequence + 1) != head + 1 || (write.Events.Count == 0 && conversation.LastSequence != head))
             return new ConversationWriteConflict(existing?.Revision ?? 0);
@@ -135,6 +145,12 @@ public sealed class InMemoryConversationStore : IConversationStore, IConversatio
                     byThread[threadKey] = threadList = [];
                 threadList.Add(conversation.Id);
             }
+        }
+        if (write.MutationKey is { } appliedKey)
+        {
+            if (!receipts.TryGetValue(key, out var recorded))
+                receipts[key] = recorded = new Dictionary<string, ConversationMutationReceipt>(StringComparer.Ordinal);
+            recorded.Add(appliedKey, new ConversationMutationReceipt(head, write.Events.Count));
         }
         bucket[conversation.Id] = stored;
         if (!timelines.TryGetValue(key, out var timeline))
@@ -172,6 +188,7 @@ public sealed class InMemoryConversationStore : IConversationStore, IConversatio
                 return Task.FromResult<ConversationWriteResult>(new ConversationWriteConflict(existing.Revision));
             if (entries.Count >= MaximumOutboxEntries)
                 return Task.FromResult<ConversationWriteResult>(new ConversationWriteRejected(ConversationWriteRejection.CapacityExceeded));
+            receipts.Remove((scope, id));
             bucket.Remove(id);
             conversationCount--;
             if (bucket.Count == 0)

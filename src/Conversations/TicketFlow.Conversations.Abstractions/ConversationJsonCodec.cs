@@ -183,6 +183,11 @@ public static class ConversationJsonCodec
                     WriteStatus(writer, status.Previous);
                     writer.WritePropertyName("cur"u8);
                     WriteStatus(writer, status.Current);
+                    if (status.AssignmentAtResolution is { } atResolution)
+                    {
+                        writer.WriteString("team"u8, atResolution.Team?.Value);
+                        writer.WriteString("assignee"u8, atResolution.Assignee?.Value);
+                    }
                     break;
                 case PriorityChanged priority:
                     writer.WriteString("k"u8, "priority"u8);
@@ -270,8 +275,15 @@ public static class ConversationJsonCodec
             }
             else if (kind.ValueEquals("status"u8))
             {
-                RequireProperties(root, "v", "k", "prev", "cur");
-                result = new StatusChanged(ReadStatus(root.GetProperty("prev"u8)), ReadStatus(root.GetProperty("cur"u8)));
+                var hasTeam = root.TryGetProperty("team"u8, out var team);
+                if (hasTeam)
+                    RequireProperties(root, "v", "k", "prev", "cur", "team", "assignee");
+                else
+                    RequireProperties(root, "v", "k", "prev", "cur");
+                result = new StatusChanged(ReadStatus(root.GetProperty("prev"u8)), ReadStatus(root.GetProperty("cur"u8)))
+                {
+                    AssignmentAtResolution = hasTeam ? new ResolutionAssignment(OptionalTeam(team), OptionalUser(root.GetProperty("assignee"u8))) : null,
+                };
             }
             else if (kind.ValueEquals("priority"u8))
             {

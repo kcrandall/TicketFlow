@@ -71,6 +71,62 @@ public sealed class AutomationReviewRegressionTests
         Assert.AreEqual(0, (await fixture.ExecutionsAsync()).Count);
     }
 
+    private sealed class BlockingWebhook : IAutomationWebhookSender
+    {
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Finish { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int Calls { get; private set; }
+
+        public async Task<AutomationWebhookResult> SendAsync(AutomationWebhookRequest request, CancellationToken cancellationToken = default)
+        {
+            Calls++;
+            Entered.TrySetResult();
+            await Finish.Task.WaitAsync(cancellationToken);
+            return new AutomationWebhookDelivered(200);
+        }
+    }
+
+    [TestMethod]
+    public async Task ActiveDispatchRenewsOwnershipAndBlocksASecondRunner()
+    {
+        var sender = new BlockingWebhook();
+        var inner = new InMemoryAutomationExecutionStore();
+        var renewed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var log = new CallLog();
+        using var fixture = await AutomationFixture.CreateAsync(configure: services =>
+        {
+            services.AddSingleton<IAutomationWebhookSender>(sender);
+            services.AddSingleton<IAutomationExecutionStore>(_ => Interceptor<IAutomationExecutionStore>.Wrap(inner, log));
+        });
+        await fixture.StartAsync("c1");
+        var rule = new AutomationRule(new AutomationRuleId("notify"), "Notify", MessageReceivedTrigger.Instance, null, [new SendWebhookAction(new WebhookDestinationId("crm"))]);
+        var occurrence = new AutomationOccurrence(fixture.Scope, C1, AutomationEvent.MessageReceived(1), "evt:1", false, null, null);
+        Task<AutomationRunResult> RunAsync() => fixture.InScopeAsync(services => services.GetRequiredService<AutomationRunner>().RunAsync(occurrence, [rule]));
+        var active = RunAsync();
+        await sender.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        try
+        {
+            log.Override = (method, args) => string.Equals(method, "WriteLeasedAsync", StringComparison.Ordinal) ? WriteAsync(args!) : null;
+            async Task<StoreWriteResult<StoredAutomationExecution, AutomationWriteRejection>> WriteAsync(object?[] args)
+            {
+                var result = await inner.WriteLeasedAsync((TicketScope)args[0]!, (AutomationExecution)args[1]!, (long)args[2]!, (Guid)args[3]!,
+                    (DateTimeOffset)args[4]!, (bool)args[5]!, (IReadOnlyList<long>)args[6]!, (CancellationToken)args[7]!);
+                renewed.TrySetResult();
+                return result;
+            }
+            fixture.Clock.Advance(TimeSpan.FromSeconds(70));
+            await renewed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            fixture.Clock.Advance(TimeSpan.FromSeconds(55));
+            Assert.IsTrue((await RunAsync().WaitAsync(TimeSpan.FromSeconds(5))).Pending);
+            Assert.AreEqual(1, sender.Calls);
+        }
+        finally
+        {
+            sender.Finish.TrySetResult();
+        }
+        Assert.AreEqual(1, (await active).Executed);
+    }
+
     [TestMethod]
     public async Task TwoHandlersRacingOnOneEntryRunTheRuleOnce()
     {
@@ -86,7 +142,14 @@ public sealed class AutomationReviewRegressionTests
         for (var round = 0; round < 5; round++)
             await Task.WhenAll(Enumerable.Range(0, 2).Select(_ => Task.Run(() => fixture.InScopeAsync(async services =>
             {
-                await services.GetRequiredService<AutomationOutboxHandler>().HandleAsync(entry);
+                try
+                {
+                    await services.GetRequiredService<AutomationOutboxHandler>().HandleAsync(entry);
+                }
+                catch (AutomationExecutionPendingException)
+                {
+                    // The other owner is still processing. The outbox may retry this entry.
+                }
                 return 0;
             }))));
         var timeline = await fixture.TimelineAsync("c1");
@@ -115,7 +178,7 @@ public sealed class AutomationReviewRegressionTests
         var lost = false;
         log.Override = (method, args) =>
         {
-            if (!string.Equals(method, "UpdateAsync", StringComparison.Ordinal) || lost || ((AutomationExecution)args![1]!).Outcomes.Count == 0)
+            if (!string.Equals(method, "WriteLeasedAsync", StringComparison.Ordinal) || lost || ((AutomationExecution)args![1]!).Outcomes.Count == 0)
                 return null;
             lost = true;
             var execution = (AutomationExecution)args[1]!;
@@ -125,9 +188,9 @@ public sealed class AutomationReviewRegressionTests
 
             async Task<StoreWriteResult<StoredAutomationExecution, AutomationWriteRejection>> RaceUpdateAsync()
             {
-                var bumped = await inner.UpdateAsync(scope, execution.WithProgress([]), expectedRevision);
+                var bumped = await inner.WriteLeasedAsync(scope, execution.WithProgress([]), expectedRevision, execution.Owner!.Value, fixture.Clock.GetUtcNow(), false, []);
                 Assert.IsInstanceOfType<StoreApplied<StoredAutomationExecution>>(bumped.Value);
-                return await inner.UpdateAsync(scope, execution, expectedRevision);
+                return await inner.WriteLeasedAsync(scope, execution, expectedRevision, execution.Owner!.Value, fixture.Clock.GetUtcNow(), false, []);
             }
         };
         var occurrence = new AutomationOccurrence(fixture.Scope, C1, AutomationEvent.MessageReceived(1), AutomationTriggerKeys.TimelineEvent(1), false, null, null);
@@ -138,7 +201,10 @@ public sealed class AutomationReviewRegressionTests
         Assert.AreEqual(AutomationExecutionStatus.Running, stalled.Status);
         Assert.AreEqual(0, stalled.Outcomes.Count);
 
-        var secondRun = await fixture.InScopeAsync(services => services.GetRequiredService<AutomationRunner>().RunAsync(occurrence, [rule]));
+        var edited = new AutomationRule(rule.Id, "Edited", MessageReceivedTrigger.Instance, null, [new SetPriorityAction(ConversationPriority.High)]);
+        Assert.AreEqual(0, (await fixture.InScopeAsync(services => services.GetRequiredService<AutomationRunner>().RunAsync(occurrence, [edited]))).Executed);
+        fixture.Clock.Advance(TimeSpan.FromMinutes(3));
+        var secondRun = await fixture.InScopeAsync(services => services.GetRequiredService<AutomationRunner>().RunAsync(occurrence, [edited]));
         Assert.AreEqual(1, secondRun.Executed);
         var resumed = (await fixture.ExecutionsAsync("c1")).Single().Execution;
         Assert.AreEqual(AutomationExecutionStatus.Completed, resumed.Status);

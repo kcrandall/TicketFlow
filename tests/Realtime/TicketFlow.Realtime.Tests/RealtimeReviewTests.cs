@@ -169,6 +169,9 @@ public sealed class RealtimeReviewTests
 
     private sealed class CountingConversationStore(IConversationStore inner) : IConversationStore
     {
+        public Task<ConversationMutationReceipt?> FindMutationAsync(TicketScope scope, ConversationId id, string key, CancellationToken cancellationToken = default) =>
+            inner.FindMutationAsync(scope, id, key, cancellationToken);
+
         public int Reads;
 
         public Task<StoredConversation?> GetAsync(TicketScope scope, ConversationId id, CancellationToken cancellationToken = default)

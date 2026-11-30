@@ -42,14 +42,11 @@ public sealed class AutomationOutboxHandler : IConversationOutboxHandler
         if (change.Kind is ConversationChangeKind.DeliveryUpdated or ConversationChangeKind.Deleted)
             return;
         var compiled = await cache.GetCompiledAsync(rules, change.Scope, cancellationToken).ConfigureAwait(false);
-        if (!compiled.HasEventDrivenRules)
-            return;
         if (change.Kind == ConversationChangeKind.Started)
         {
             var createdRules = compiled.ForEvent(AutomationEventKind.ConversationCreated);
-            if (createdRules.Length > 0)
-                await runner.RunCompiledAsync(new AutomationOccurrence(change.Scope, change.Conversation, AutomationEvent.ConversationCreated(), AutomationTriggerKeys.Started,
-                    false, null, null), createdRules, cache: null, cancellationToken).ConfigureAwait(false);
+            await runner.RunCompiledAsync(new AutomationOccurrence(change.Scope, change.Conversation, AutomationEvent.ConversationCreated(), AutomationTriggerKeys.Started,
+                false, null, null), createdRules, cache: null, cancellationToken).ConfigureAwait(false);
         }
         long first = long.MaxValue, last = 0;
         HashSet<long>? wanted = null;
@@ -77,15 +74,6 @@ public sealed class AutomationOutboxHandler : IConversationOutboxHandler
             var (derived, message) = AutomationEventDerivation.Derive(timelineEvent, options.SlaWorkerClientId);
             if (derived.Count == 0)
                 continue;
-            var anyCandidates = false;
-            for (var j = 0; j < derived.Count; j++)
-                if (compiled.ForEvent(derived[j].Kind).Length > 0)
-                {
-                    anyCandidates = true;
-                    break;
-                }
-            if (!anyCandidates)
-                continue;
             var causedByAutomation = AutomationEventDerivation.IsAutomationActor(timelineEvent.Actor, options.ClientId);
             var cause = causedByAutomation
                 ? await executions.FindCauseAsync(change.Scope, change.Conversation, timelineEvent.Sequence, cancellationToken).ConfigureAwait(false)
@@ -95,9 +83,8 @@ public sealed class AutomationOutboxHandler : IConversationOutboxHandler
             {
                 var automationEvent = derived[j];
                 var candidates = compiled.ForEvent(automationEvent.Kind);
-                if (candidates.Length > 0)
-                    await runner.RunCompiledAsync(new AutomationOccurrence(change.Scope, change.Conversation, automationEvent, triggerKey,
-                        causedByAutomation, cause, message), candidates, cache: null, cancellationToken).ConfigureAwait(false);
+                await runner.RunCompiledAsync(new AutomationOccurrence(change.Scope, change.Conversation, automationEvent, triggerKey,
+                    causedByAutomation, cause, message), candidates, cache: null, cancellationToken).ConfigureAwait(false);
             }
         }
     }

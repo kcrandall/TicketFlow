@@ -159,6 +159,16 @@ public interface IAutomationExecutionStore
 
     Task<int> PurgeAsync(DateTimeOffset before, int limit, CancellationToken cancellationToken = default);
 
+    /// <summary>Running executions for the occurrence, including executions whose rule has since changed or been removed.</summary>
+    Task<IReadOnlyList<StoredAutomationExecution>> FindRunningAsync(TicketScope scope, ConversationId conversation, string triggerKey, CancellationToken cancellationToken = default);
+
+    /// <summary>Atomically admits a new execution or records rate suppression under the conversation's full scope and occurrence key.</summary>
+    Task<AutomationBeginResult> BeginLimitedAsync(TicketScope scope, AutomationExecution execution, DateTimeOffset since, int limit, CancellationToken cancellationToken = default);
+
+    /// <summary>Fences progress on revision, owner and unexpired lease. Takeover requires an expired lease. Plans are immutable.</summary>
+    Task<StoreWriteResult<StoredAutomationExecution, AutomationWriteRejection>> WriteLeasedAsync(TicketScope scope, AutomationExecution execution, long expectedRevision,
+        Guid owner, DateTimeOffset now, bool takeover, IReadOnlyList<long> sequences, CancellationToken cancellationToken = default);
+
     Task<AutomationBeginResult> BeginAsync(TicketScope scope, AutomationExecution execution, CancellationToken cancellationToken = default);
 
     Task<StoreWriteResult<StoredAutomationExecution, AutomationWriteRejection>> UpdateAsync(TicketScope scope, AutomationExecution execution, long expectedRevision,

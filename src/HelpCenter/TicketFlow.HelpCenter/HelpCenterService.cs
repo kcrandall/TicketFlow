@@ -196,10 +196,8 @@ public sealed class HelpCenterService : IHelpCenterService
         var portal = await store.GetPortalAsync(actor.Scope, record.Article.Portal, cancellationToken).ConfigureAwait(false);
         if (portal is null)
             return NotFound;
-        if (record.Article.Translation(portal.Portal.DefaultLocale) is null)
-            return Invalid("Publishing requires a translation in the portal's default locale.");
-        if (ValidateLocales(portal.Portal, record.Article.Translations.Select(translation => translation.Locale)) is { } invalid)
-            return invalid;
+        if (!portal.Portal.CanPublish(record.Article.Translations.Select(translation => translation.Locale)))
+            return Invalid("Publication requires the default locale and only supported translations.");
         var next = await NextRevisionAsync(actor.Scope, id, cancellationToken).ConfigureAwait(false);
         if (next > HelpCenterLimits.MaximumRevisionsPerArticle)
             return new TicketFailure(TicketFailureKind.Rejected, ["The article has reached its revision limit."]);
@@ -235,6 +233,11 @@ public sealed class HelpCenterService : IHelpCenterService
             return new TicketFailure(TicketFailureKind.Rejected, ["The article has reached its revision limit."]);
         var who = AccessActor.From(actor);
         var now = clock.GetUtcNow();
+        var portal = await store.GetPortalAsync(actor.Scope, record.Article.Portal, cancellationToken).ConfigureAwait(false);
+        if (portal is null)
+            return NotFound;
+        if (!portal.Portal.CanPublish(target.Translations.Select(translation => translation.Content.Locale)))
+            return Invalid("Publication requires the default locale and only supported translations.");
         var republished = new ArticleRevision(id, next, target.Translations, who, now);
         var article = new Article(id, record.Article.Portal, target.Translations.Select(translation => translation.Content), record.Article.Collection, record.Article.Position);
         var updated = new ArticleRecord(article, ArticleState.Published, next, record.CreatedBy, record.CreatedAt, who, now);

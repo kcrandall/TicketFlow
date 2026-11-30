@@ -2,6 +2,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using TicketFlow.Contacts;
 using TicketFlow.Conversations;
+using TicketFlow.Core;
 using TicketFlow.Surveys;
 
 namespace TicketFlow.Integrations.Surveys;
@@ -40,7 +41,7 @@ public sealed class ConversationResolvedSurveyHandler(IConversationStore convers
             if (summary.Kind != ConversationEventKind.Status)
                 continue;
             var events = await conversations.ReadTimelineAsync(change.Scope, change.Conversation, summary.Sequence - 1, 1, includeNotes: false, cancellationToken).ConfigureAwait(false);
-            if (events.Count != 1 || events[0].Sequence != summary.Sequence || events[0].Event.Value is not StatusChanged { Current.Value: ResolvedStatus })
+            if (events.Count != 1 || events[0].Sequence != summary.Sequence || events[0].Event.Value is not StatusChanged { Current.Value: ResolvedStatus } status)
                 continue;
             if (!loaded)
             {
@@ -52,9 +53,42 @@ public sealed class ConversationResolvedSurveyHandler(IConversationStore convers
                 locale = contact?.Contact.Profile.Locale is { } value && SurveyLocale.TryParse(value, out var parsed) ? parsed : null;
             }
             var conversation = stored!.Conversation;
+            var assignment = status.AssignmentAtResolution ?? await HistoricalAssignmentAsync(change.Scope, conversation, summary.Sequence, cancellationToken).ConfigureAwait(false);
             await scheduler.HandleResolvedAsync(new ConversationResolvedNotification(change.Scope, conversation.Id, conversation.Contact, events[0].OccurredAt,
-                conversation.Inbox, conversation.Team, conversation.Assignee, locale), cancellationToken).ConfigureAwait(false);
+                conversation.Inbox, assignment.Team, assignment.Assignee, locale), cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    private async Task<ResolutionAssignment> HistoricalAssignmentAsync(TicketScope scope, Conversation conversation, long cursor, CancellationToken cancellationToken)
+    {
+        var team = conversation.Team;
+        var agent = conversation.Assignee;
+        var foundTeam = false;
+        var foundAgent = false;
+        // The first change after resolution carries the previous assignment. Only consider events reflected in the snapshot.
+        while (cursor < conversation.LastSequence && !(foundTeam && foundAgent))
+        {
+            var page = await conversations.ReadTimelineAsync(scope, conversation.Id, cursor, 100, includeNotes: true, cancellationToken).ConfigureAwait(false);
+            if (page.Count == 0)
+                throw new InvalidOperationException("The resolution timeline is incomplete.");
+            foreach (var item in page)
+            {
+                if (item.Sequence > conversation.LastSequence)
+                    break;
+                if (!foundTeam && item.Event.Value is TeamChanged teamChange)
+                {
+                    team = teamChange.Previous;
+                    foundTeam = true;
+                }
+                if (!foundAgent && item.Event.Value is AssignmentChanged assignment)
+                {
+                    agent = assignment.Previous;
+                    foundAgent = true;
+                }
+            }
+            cursor = page[^1].Sequence;
+        }
+        return new ResolutionAssignment(team, agent);
     }
 }
 

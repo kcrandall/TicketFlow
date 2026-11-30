@@ -46,6 +46,8 @@ public sealed record AutomationRule
     public AutomationCondition? Condition { get; }
     public IReadOnlyList<AutomationAction> Actions { get; }
     public int Priority { get; }
+    /// <summary>The revision of this rule when loaded from storage. An ad hoc rule has no stored revision.</summary>
+    public long? StoredRevision { get; init; }
     public bool Enabled { get; }
     public bool StopProcessing { get; }
     public bool RunOnAutomationEvents { get; }
@@ -66,6 +68,7 @@ public sealed record AutomationRule
 /// <summary>A rule with its scope and revision (first revision is 1).</summary>
 public sealed record StoredAutomationRule(TicketScope Scope, AutomationRule Rule, long Revision)
 {
+    public AutomationRule Rule { get; } = Rule with { StoredRevision = Revision };
     public AutomationRuleId Id => Rule.Id;
 }
 

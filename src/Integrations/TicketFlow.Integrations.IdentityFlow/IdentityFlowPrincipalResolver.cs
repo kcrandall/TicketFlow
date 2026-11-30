@@ -37,9 +37,13 @@ public sealed class IdentityFlowPrincipalResolver(
     public async ValueTask<PrincipalRef?> ResolveAsync(ClaimsPrincipal user, TicketScope scope, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(scope);
-        if (user is null || !AccessPrincipalGuard.VerifyScopeClaims(user, scope))
+        var selected = IdentityFlowClaimsMapper.SelectIdentity(user, options.Value);
+        if (selected is null)
             return null;
-        switch (IdentityFlowClaimsMapper.Map(user, options.Value))
+        user = new ClaimsPrincipal(selected);
+        if (!AccessPrincipalGuard.VerifyScopeClaims(user, scope))
+            return null;
+        switch (IdentityFlowClaimsMapper.MapIdentity(selected, options.Value))
         {
             case { Kind: IdentityFlowPrincipalKind.User } identity:
                 var userId = new UserId(identity.Id);

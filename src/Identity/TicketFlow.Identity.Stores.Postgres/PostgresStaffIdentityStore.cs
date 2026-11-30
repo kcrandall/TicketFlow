@@ -76,7 +76,8 @@ public sealed class PostgresStaffIdentityStore(NpgsqlDataSource dataSource) : IS
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             links.Add(ReadLink(reader, scope));
-        return links;
+        return [.. links.OrderBy(stored => stored.Link.Identity.Provider, StringComparer.Ordinal)
+            .ThenBy(stored => stored.Link.Identity.Subject, StringComparer.Ordinal)];
     }
 
     public async Task<StaffIdentityWriteResult> LinkAsync(TicketScope scope, StaffIdentityLink link, StaffIdentityAuditEvent audit, CancellationToken cancellationToken = default)

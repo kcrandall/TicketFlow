@@ -192,6 +192,9 @@ public enum ChannelWriteRejection
 /// </summary>
 public interface IChannelEndpointStore
 {
+    /// <summary>Atomically records or returns the original reception time for an unmatched receipt.</summary>
+    Task<DateTimeOffset> GetOrAddReceiptTimeAsync(TicketScope scope, string receiptKey, DateTimeOffset now, CancellationToken cancellationToken = default);
+
     public const int MaximumPrefixMatches = 100;
 
     public const int MaximumEndpointsPerScope = 1000;

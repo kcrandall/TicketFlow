@@ -9,17 +9,17 @@ using TicketFlow.Events;
 namespace TicketFlow.Integrations.Segment;
 
 /// <summary>
-/// How the Segment <c>userId</c> is chosen. Every id is namespaced so kinds never collide: <c>contact:&lt;contact id&gt;</c>,
-/// <c>external:&lt;issuer&gt;:&lt;external user id&gt;</c> and, for events without a contact, <c>anonymousId: "workspace:&lt;workspace id&gt;"</c>.
+/// How the Segment <c>userId</c> is chosen. Every id is namespaced so kinds never collide: <c>contact:&lt;scope key&gt;&lt;contact id&gt;</c>,
+/// <c>external:&lt;issuer&gt;:&lt;external user id&gt;</c> and, for events without a contact, <c>anonymousId: "workspace:&lt;scope key&gt;"</c>.
 /// </summary>
 public enum SegmentUserIdStrategy
 {
-    /// <summary><c>contact:&lt;id&gt;</c> (default). Works at every privacy level.</summary>
+    /// <summary><c>contact:&lt;scope key&gt;&lt;id&gt;</c> (default). Works at every privacy level.</summary>
     ContactId = 1,
 
     /// <summary>
     /// <c>external:&lt;issuer&gt;:&lt;value&gt;</c> from the contact's first unmasked <c>external-user</c> identity in hydrated content,
-    /// else <c>contact:&lt;id&gt;</c>. Masked identities are never used.
+    /// else <c>contact:&lt;scope key&gt;&lt;id&gt;</c>. Masked identities are never used.
     /// </summary>
     ContactExternalId = 2,
 }
@@ -204,7 +204,7 @@ public sealed class SegmentEventSink : IEventSink, IDisposable
         using var document = JsonDocument.Parse(rendered.Json);
         var root = document.RootElement;
         var data = root.GetProperty("data");
-        var workspace = root.GetProperty("workspaceid").GetString()!;
+        var workspace = rendered.Event.WorkspaceGroupKey;
         var userId = UserId(rendered, data);
         writer.WriteStartObject();
         writer.WriteString("type", "track");
@@ -218,7 +218,7 @@ public sealed class SegmentEventSink : IEventSink, IDisposable
         writer.WriteStartObject("properties");
         foreach (var property in data.EnumerateObject())
             property.WriteTo(writer);
-        writer.WriteString("ticketflow_workspace", workspace);
+        writer.WriteString("ticketflow_workspace", rendered.Event.Scope.WorkspaceId.Value);
         writer.WriteString("ticketflow_sequence", root.GetProperty("sequence").GetString());
         writer.WriteString("ticketflow_subject", root.GetProperty("subject").GetString());
         writer.WriteString("ticketflow_privacy", root.GetProperty("privacy").GetString());
@@ -256,7 +256,7 @@ public sealed class SegmentEventSink : IEventSink, IDisposable
             SurveyRespondedData responded => responded.Contact.Value,
             _ => rendered.Event.Resource.Contact?.Value,
         };
-        return contact is null ? null : "contact:" + contact;
+        return contact is null ? null : "contact:" + rendered.Event.WorkspaceGroupKey + contact;
     }
 
     public void Dispose() => client.Dispose();

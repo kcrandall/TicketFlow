@@ -49,7 +49,10 @@ internal sealed class FakeSurveyStore : ISurveyStore
     public Task<StoredInvitation?> FindInvitationByTokenAsync(TicketScope scope, SurveyTokenHash tokenHash, CancellationToken cancellationToken = default) => throw new NotSupportedException();
     public Task<IReadOnlyList<StoredInvitation>> ListDueInvitationsAsync(TicketScope scope, DateTimeOffset now, int limit, CancellationToken cancellationToken = default) => throw new NotSupportedException();
     public Task<IReadOnlyList<StoredInvitation>> ClaimDueInvitationsAsync(TicketScope scope, DateTimeOffset now, TimeSpan lease, int limit, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+    public Task<IReadOnlyList<StoredInvitation>> ClaimForDispatchAsync(TicketScope scope, DateTimeOffset now, TimeSpan lease, int limit, int maximumAttempts, CancellationToken cancellationToken = default) => throw new NotSupportedException();
     public Task<StoreWriteResult<StoredInvitation, SurveyWriteRejection>> UpdateInvitationAsync(TicketScope scope, SurveyInvitation invitation, long expectedRevision, CancellationToken cancellationToken = default) => throw new NotSupportedException();
     public Task<ResponseRecordResult> RecordResponseAsync(TicketScope scope, SurveyResponse response, CancellationToken cancellationToken = default) => throw new NotSupportedException();
     public Task<SurveyAggregateResult> AggregateAsync(TicketScope scope, SurveyAggregateQuery query, AccessFilter filter, CancellationToken cancellationToken = default) => throw new NotSupportedException();
-}
+
+
+    public Task<int> FailExpiredInvitationsAsync(TicketScope scope, DateTimeOffset now, int maximumAttempts, int limit, CancellationToken cancellationToken = default) => throw new NotSupportedException();}

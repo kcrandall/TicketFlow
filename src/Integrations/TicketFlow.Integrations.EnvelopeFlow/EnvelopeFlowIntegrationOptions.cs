@@ -38,7 +38,7 @@ public sealed class EnvelopeFlowIntegrationOptions
     /// </summary>
     public ISet<ChannelKind> VerifiedSenderKinds { get; } = new HashSet<ChannelKind> { EnvelopeFlowChannelKinds.WhatsApp, EnvelopeFlowChannelKinds.Slack };
 
-    /// <summary>How long a delivery receipt for a not-yet-correlated message is retried (default 10 minutes after it was observed).</summary>
+    /// <summary>How long a delivery receipt for a not-yet-correlated message is retried (default 10 minutes from its first unmatched reception by TicketFlow).</summary>
     public TimeSpan ReceiptCorrelationGrace { get; set; } = TimeSpan.FromMinutes(10);
 
     /// <summary>Email subject used when the conversation has none (a <c>Re: </c> prefix is added).</summary>

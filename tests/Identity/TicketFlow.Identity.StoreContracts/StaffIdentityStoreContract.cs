@@ -63,6 +63,11 @@ public static class StaffIdentityStoreContract
         Assert.IsNull(await primary.FindAsync(scope, google));
         Assert.IsNotNull(await primary.FindAsync(other, google));
 
+        foreach (var subject in new[] { "\uE000", "\U00010000" })
+            Assert.AreEqual("applied", Describe(await LinkAsync(primary, scope, "google", subject, "unicode")));
+        CollectionAssert.AreEqual(new[] { "\U00010000", "\uE000" },
+            (await competing.ListForUserAsync(scope, new UserId("unicode"))).Select(row => row.Link.Identity.Subject).ToArray());
+
         // Per-user capacity is enforced.
         for (var index = 0; index < IStaffIdentityStore.MaximumIdentitiesPerUser - 1; index++)
             Assert.AreEqual("applied", Describe(await LinkAsync(index % 2 == 0 ? primary : competing, scope, "bulk", $"s{index:D2}", "ada")));

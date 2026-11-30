@@ -15,6 +15,8 @@ public sealed class SegmentEventSinkTests
     private static readonly DateTimeOffset Now = new(2026, 3, 2, 9, 0, 0, TimeSpan.Zero);
     private static readonly TicketScope Scope = TestScopes.Create(workspaceId: "acme");
 
+    private const string GroupKey = "6:tenant7:project4:test3:app4:acme";
+
     private sealed class Recorder(HttpStatusCode status) : HttpMessageHandler
     {
         public List<(Uri Uri, string? AuthScheme, string? AuthParam, string? MediaType, JsonDocument Body)> Requests { get; } = [];
@@ -46,6 +48,26 @@ public sealed class SegmentEventSinkTests
             EventSubscriptionFilter.Everything, new ApiClientId("analytics"), EventPrivacy.Metadata), 1, Now), events, 1);
 
     [TestMethod]
+    public async Task SharedDestinationKeepsEnvironmentIdentitiesSeparate()
+    {
+        var handler = new Recorder(HttpStatusCode.OK);
+        using var sink = Sink(handler);
+        foreach (var environment in new[] { "staging", "prod" })
+        {
+            var scope = TestScopes.Create(environmentId: environment, workspaceId: "acme");
+            var item = Rendered(new ConversationCreatedData(new ConversationId("c1"), new InboxId("email"), new ContactId("ada"), null, null, "open", "high", [], "email"), 1);
+            var stored = item.Event with { Scope = scope };
+            var delivery = Delivery(new RenderedEvent(stored, IntegrationEventCodec.Render(stored, EventPrivacy.Metadata)));
+            await sink.DeliverAsync(new EventDelivery(delivery.Subscription with { Scope = scope }, delivery.Events, 1));
+        }
+        var events = handler.Requests.Select(request => request.Body.RootElement.GetProperty("batch")[0]).ToArray();
+        Assert.AreNotEqual(events[0].GetProperty("userId").GetString(), events[1].GetProperty("userId").GetString());
+        Assert.AreNotEqual(Group(events[0]), Group(events[1]));
+
+        static string? Group(JsonElement item) => item.GetProperty("context").GetProperty("groupId").GetString();
+    }
+
+    [TestMethod]
     public async Task BatchesEventsInSegmentTrackShapeWithBasicAuth()
     {
         var handler = new Recorder(HttpStatusCode.OK);
@@ -65,16 +87,16 @@ public sealed class SegmentEventSinkTests
         var first = batch[0];
         Assert.AreEqual("track", first.GetProperty("type").GetString());
         Assert.AreEqual(IntegrationEventTypes.ConversationCreated, first.GetProperty("event").GetString());
-        Assert.AreEqual("contact:ada", first.GetProperty("userId").GetString());
+        Assert.AreEqual("contact:" + GroupKey + "ada", first.GetProperty("userId").GetString());
         Assert.IsFalse(first.TryGetProperty("anonymousId", out _));
         Assert.AreEqual(created.Event.Event.Id.ToString("D"), first.GetProperty("messageId").GetString());
         Assert.AreEqual("2026-03-02T09:00:00.000000Z", first.GetProperty("timestamp").GetString());
         Assert.AreEqual("high", first.GetProperty("properties").GetProperty("priority").GetString());
-        Assert.AreEqual("acme", first.GetProperty("context").GetProperty("groupId").GetString());
+        Assert.AreEqual(GroupKey, first.GetProperty("context").GetProperty("groupId").GetString());
 
         var second = batch[1];
         Assert.IsFalse(second.TryGetProperty("userId", out _));
-        Assert.AreEqual("workspace:acme", second.GetProperty("anonymousId").GetString());
+        Assert.AreEqual("workspace:" + GroupKey, second.GetProperty("anonymousId").GetString());
         Assert.AreEqual("ann", second.GetProperty("properties").GetProperty("agent").GetString());
         Assert.IsFalse(second.GetProperty("properties").TryGetProperty("revision", out _));
     }
@@ -91,7 +113,7 @@ public sealed class SegmentEventSinkTests
         await sink.DeliverAsync(Delivery(withExternal, masked));
         var batch = handler.Requests.Single().Body.RootElement.GetProperty("batch");
         Assert.AreEqual("external:idp:user-42", batch[0].GetProperty("userId").GetString());
-        Assert.AreEqual("contact:ada", batch[1].GetProperty("userId").GetString());
+        Assert.AreEqual("contact:" + GroupKey + "ada", batch[1].GetProperty("userId").GetString());
     }
 
     [TestMethod]

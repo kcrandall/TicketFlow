@@ -87,6 +87,8 @@ public sealed class ServiceTests
         Assert.AreEqual("refused:Invalid", Describe(await fixture.Service.PublishArticleAsync(editor, draft.Id, 7)));
         Assert.AreEqual("refused:Invalid", Describe(await fixture.Service.RollbackArticleAsync(editor, draft.Id, 1, 7)));
         Assert.AreEqual(ArticleState.Draft, Value(await fixture.Service.RestoreArticleAsync(editor, draft.Id, 7)).Record.State);
+        Value(await fixture.Service.UpdatePortalAsync(editor, new Portal(draft.Portal, new HelpCenterSlug("help"), "Help", English), 1));
+        Assert.AreEqual("refused:Invalid", Describe(await fixture.Service.RollbackArticleAsync(editor, draft.Id, 1, 8)));
         Value(await fixture.Service.DeleteArticleAsync(editor, draft.Id, 8));
         Assert.AreEqual("refused:NotFound", Describe(await fixture.Service.GetArticleAsync(editor, draft.Id)));
     }

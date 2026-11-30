@@ -221,10 +221,34 @@ public sealed class InMemoryAutomationExecutionStore(int maximumExecutionsPerSco
     private readonly Dictionary<(TicketScope Scope, string Conversation, long Sequence), AutomationCause> causes = [];
     private readonly Dictionary<(TicketScope Scope, string Name), long> checkpoints = [];
 
+    public Task<IReadOnlyList<StoredAutomationExecution>> FindRunningAsync(TicketScope scope, ConversationId conversation, string triggerKey, CancellationToken cancellationToken = default)
+    {
+        lock (gate)
+            return Task.FromResult<IReadOnlyList<StoredAutomationExecution>>(scopes.TryGetValue(scope, out var bucket)
+                ? [.. bucket.Executions.Values.Where(row => row.Execution.Status == AutomationExecutionStatus.Running && row.Execution.Conversation == conversation && string.Equals(row.Execution.TriggerKey, triggerKey, StringComparison.Ordinal))] : []);
+    }
+
+    public Task<AutomationBeginResult> BeginLimitedAsync(TicketScope scope, AutomationExecution execution, DateTimeOffset since, int limit, CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        lock (gate)
+        {
+            if (execution.Status == AutomationExecutionStatus.Running && scopes.TryGetValue(scope, out var bucket)
+                && bucket.Executions.Values.Where(row => row.Execution.Conversation == execution.Conversation && row.Execution.StartedAt >= since).Take(limit).Count() >= limit)
+                execution = execution.RateLimited();
+            return BeginAsync(scope, execution, cancellationToken);
+        }
+    }
+
+    public Task<StoreWriteResult<StoredAutomationExecution, AutomationWriteRejection>> WriteLeasedAsync(TicketScope scope, AutomationExecution execution, long expectedRevision,
+        Guid owner, DateTimeOffset now, bool takeover, IReadOnlyList<long> sequences, CancellationToken cancellationToken = default) =>
+        UpdateCore(scope, execution, expectedRevision, sequences, cancellationToken, owner, now, takeover);
+
     public Task<AutomationBeginResult> BeginAsync(TicketScope scope, AutomationExecution execution, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(scope);
         ArgumentNullException.ThrowIfNull(execution);
+        execution.ValidateWrite();
         cancellationToken.ThrowIfCancellationRequested();
         lock (gate)
         {
@@ -255,16 +279,21 @@ public sealed class InMemoryAutomationExecutionStore(int maximumExecutionsPerSco
         UpdateCore(scope, execution, expectedRevision, newSequences ?? throw new ArgumentNullException(nameof(newSequences)), cancellationToken);
 
     private Task<StoreWriteResult<StoredAutomationExecution, AutomationWriteRejection>> UpdateCore(TicketScope scope, AutomationExecution execution, long expectedRevision,
-        IReadOnlyList<long>? sequences, CancellationToken cancellationToken)
+        IReadOnlyList<long>? sequences, CancellationToken cancellationToken, Guid? owner = null, DateTimeOffset now = default, bool takeover = false)
     {
         ArgumentNullException.ThrowIfNull(scope);
         ArgumentNullException.ThrowIfNull(execution);
+        execution.ValidateWrite();
         cancellationToken.ThrowIfCancellationRequested();
         lock (gate)
         {
             if (!scopes.TryGetValue(scope, out var bucket) || !bucket.Executions.TryGetValue(execution.Id, out var existing))
                 return Task.FromResult<StoreWriteResult<StoredAutomationExecution, AutomationWriteRejection>>(StoreNotFound.Instance);
-            if (existing.Revision != expectedRevision)
+            var permitted = owner is null ? existing.Execution.Owner is null && existing.Execution.Status == AutomationExecutionStatus.Running
+                : execution.CanWriteWithLease(owner.Value, now, takeover) && existing.Execution.Status == AutomationExecutionStatus.Running && (takeover
+                    ? existing.Execution.LeaseUntil is null || existing.Execution.LeaseUntil <= now
+                    : existing.Execution.Owner == owner && existing.Execution.LeaseUntil > now);
+            if (!permitted || existing.Revision != expectedRevision || existing.Execution.Plan != execution.Plan || existing.Execution.RuleRevision != execution.RuleRevision)
                 return Task.FromResult<StoreWriteResult<StoredAutomationExecution, AutomationWriteRejection>>(new StoreConflict(existing.Revision));
             if (existing.Execution.Rule != execution.Rule || existing.Execution.Conversation != execution.Conversation || !string.Equals(existing.Execution.TriggerKey, execution.TriggerKey, StringComparison.Ordinal))
                 throw new ArgumentException("An execution's rule, conversation and trigger key are immutable.", nameof(execution));

@@ -204,6 +204,9 @@ public union ConversationListResult(ConversationListPage, ConversationRefused);
 /// </summary>
 public interface IConversationService
 {
+    /// <summary>Binds a stable idempotency key to timeline mutations. Repeating the same command as the same actor replays its original result.</summary>
+    IConversationService WithMutationKey(string key);
+
     /// <summary>Requires <c>conversation:create</c> on the new conversation. The inbox must exist and be enabled; the contact must exist and not be merged.</summary>
     Task<ConversationCommandResult> StartAsync(PrincipalRef actor, StartConversationRequest request, CancellationToken cancellationToken = default);
 

@@ -190,6 +190,23 @@ public static class AutomationStoreContract
         var ranged = await primary.ListAsync(scope, new AutomationExecutionQuery(rule: new AutomationRuleId("r2"), from: At.AddMinutes(1), to: At.AddMinutes(3)));
         Assert.AreEqual(2, ranged.Executions.Count);
 
+        var race = await Task.WhenAll(Enumerable.Range(0, 12).Select(i => (i % 2 == 0 ? primary : competing)
+            .BeginLimitedAsync(scope, Execution(conversation: "limited", trigger: $"evt:{i}"), At, 1)));
+        var admitted = race.Select(result => ((AutomationExecutionStarted)result.Value!).Stored.Execution).ToArray();
+        Assert.AreEqual(1, admitted.Count(row => row.Status == AutomationExecutionStatus.Running));
+        Assert.AreEqual(11, admitted.Count(row => row.Suppression == AutomationSuppression.RateLimited));
+
+        var owner = Guid.NewGuid();
+        var lease = Execution(conversation: "owned") with { Plan = Rule("r1"), RuleRevision = 7, Owner = owner, LeaseUntil = At.AddMinutes(2) };
+        await primary.BeginAsync(scope, lease);
+        Assert.AreEqual(lease, (await competing.GetAsync(scope, lease.Id))!.Execution);
+        var takeover = lease with { Owner = Guid.NewGuid(), LeaseUntil = At.AddMinutes(4) };
+        Assert.AreEqual("conflict:1", Describe(await competing.WriteLeasedAsync(scope, takeover, 1, takeover.Owner.Value, At, true, [])));
+        Assert.AreEqual("conflict:1", Describe(await primary.WriteLeasedAsync(scope, lease, 1, owner, At.AddMinutes(2), false, [])));
+        Assert.AreEqual("applied", Describe(await competing.WriteLeasedAsync(scope, takeover, 1, takeover.Owner.Value, At.AddMinutes(2), true, [])));
+        Assert.AreEqual("conflict:2", Describe(await primary.WriteLeasedAsync(scope, lease, 2, owner, At.AddMinutes(3), false, [])));
+        Assert.ThrowsExactly<InvalidOperationException>(() => takeover.Complete(At.AddMinutes(3), null));
+
         // Checkpoints.
         Assert.IsNull(await primary.GetCheckpointAsync(scope, "contacts"));
         Assert.IsTrue(await primary.SetCheckpointAsync(scope, "contacts", 5, null));
@@ -205,11 +222,11 @@ public static class AutomationStoreContract
         var scope = TestScopes.Create(workspaceId: "purge-" + Guid.NewGuid().ToString("N")[..8]);
         var old = new DateTimeOffset(2001, 1, 1, 0, 0, 0, TimeSpan.Zero);
         var cutoff = old.AddDays(1);
-        var completed = Execution(rule: "p1", trigger: "evt:1", startedAt: old).WithProgress([new AutomationActionApplied([11])]).Complete(old.AddSeconds(1), 12);
+        var completed = Execution(rule: "p1", trigger: "evt:1", startedAt: old).WithProgress([new AutomationActionApplied([11]), new AutomationActionSkipped("test")]).Complete(old.AddSeconds(1), 12);
         var suppressed = new AutomationExecution(Guid.NewGuid(), new AutomationRuleId("p2"), new ConversationId("c1"), "evt:1", AutomationEventKind.MessageReceived, 4,
             AutomationExecutionStatus.Suppressed, AutomationSuppression.DepthExceeded, old.AddMinutes(1), old.AddMinutes(1), 1, []);
         var running = Execution(rule: "p3", trigger: "evt:1", startedAt: old.AddMinutes(2));
-        var recent = Execution(rule: "p4", trigger: "evt:1", startedAt: cutoff.AddMinutes(1)).Complete(cutoff.AddMinutes(2), null);
+        var recent = Execution(rule: "p4", trigger: "evt:1", startedAt: cutoff.AddMinutes(1)).WithProgress([new AutomationActionApplied([]), new AutomationActionApplied([])]).Complete(cutoff.AddMinutes(2), null);
         foreach (var item in new[] { completed, suppressed, running, recent })
             Assert.IsInstanceOfType<AutomationExecutionStarted>((await primary.BeginAsync(scope, item)).Value);
         Assert.IsNotNull(await primary.FindCauseAsync(scope, new ConversationId("c1"), 12));

@@ -19,7 +19,6 @@ internal sealed class CompiledRuleSet
         AllRules = sorted;
 
         var buckets = new List<AutomationRule>?[EventKindCount];
-        var hasEventDriven = false;
         for (var i = 0; i < sorted.Length; i++)
         {
             var rule = sorted[i];
@@ -29,33 +28,26 @@ internal sealed class CompiledRuleSet
             {
                 case ConversationCreatedTrigger:
                     Add(buckets, AutomationEventKind.ConversationCreated, rule);
-                    hasEventDriven = true;
                     break;
                 case MessageReceivedTrigger:
                     Add(buckets, AutomationEventKind.MessageReceived, rule);
-                    hasEventDriven = true;
                     break;
                 case MessageSentTrigger:
                     Add(buckets, AutomationEventKind.MessageSent, rule);
-                    hasEventDriven = true;
                     break;
                 case ConversationUpdatedTrigger:
                     // ConversationUpdatedTrigger fires for both ConversationUpdated and StatusChanged events.
                     Add(buckets, AutomationEventKind.ConversationUpdated, rule);
                     Add(buckets, AutomationEventKind.StatusChanged, rule);
-                    hasEventDriven = true;
                     break;
                 case StatusChangedTrigger:
                     Add(buckets, AutomationEventKind.StatusChanged, rule);
-                    hasEventDriven = true;
                     break;
                 case AssignmentChangedTrigger:
                     Add(buckets, AutomationEventKind.AssignmentChanged, rule);
-                    hasEventDriven = true;
                     break;
                 case SlaEventTrigger:
                     Add(buckets, AutomationEventKind.SlaEvent, rule);
-                    hasEventDriven = true;
                     break;
                 case ScheduledTrigger:
                     Add(buckets, AutomationEventKind.Scheduled, rule);
@@ -65,14 +57,12 @@ internal sealed class CompiledRuleSet
                     break;
             }
         }
-        HasEventDrivenRules = hasEventDriven;
         byEventKind = new AutomationRule[EventKindCount][];
         for (var i = 0; i < EventKindCount; i++)
             byEventKind[i] = buckets[i] is { } list ? [.. list] : [];
     }
 
     public IReadOnlyList<AutomationRule> AllRules { get; }
-    public bool HasEventDrivenRules { get; }
 
     public AutomationRule[] ForEvent(AutomationEventKind kind) =>
         (uint)kind < EventKindCount ? byEventKind[(int)kind] : [];

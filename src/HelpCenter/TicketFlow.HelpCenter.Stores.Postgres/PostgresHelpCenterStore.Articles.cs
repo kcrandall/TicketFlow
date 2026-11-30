@@ -163,6 +163,12 @@ public sealed partial class PostgresHelpCenterStore
                     : await LoadRevisionAsync(connection, transaction, scope, article.Id, record.PublishedRevision!.Value, cancellationToken).ConfigureAwait(false);
                 try
                 {
+                    await using var readPortal = new NpgsqlCommand($"SELECT {PortalColumns} FROM tf_helpcenter_portals WHERE {PortalKeyWhere} FOR SHARE", connection, transaction);
+                    AddScope(readPortal, scope);
+                    AddText(readPortal, "portal", article.Portal.Value);
+                    var portal = await ReadSingleAsync(readPortal, reader => ReadPortal(reader, scope), cancellationToken).ConfigureAwait(false);
+                    if (portal is null || !portal.Portal.CanPublish(revision!.Translations.Select(t => t.Content.Locale)))
+                        return new StoreRejected<HelpCenterWriteRejection>(HelpCenterWriteRejection.InvalidRevision);
                     await InsertPublishedBatchAsync(connection, transaction, scope, record, revision!, cancellationToken).ConfigureAwait(false);
                 }
                 catch (PostgresException error) when (string.Equals(error.SqlState, PostgresErrorCodes.UniqueViolation, StringComparison.Ordinal) && string.Equals(error.ConstraintName, "tf_helpcenter_published_slug", StringComparison.Ordinal))

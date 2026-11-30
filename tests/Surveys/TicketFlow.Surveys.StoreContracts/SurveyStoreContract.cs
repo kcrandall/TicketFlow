@@ -219,6 +219,12 @@ public static class SurveyStoreContract
             capped.CreatedAt, capped.SendAfter, attempts: SurveyInvitation.MaximumAttempts);
         Assert.AreEqual("applied:2", I(await primary.UpdateInvitationAsync(scope, exhausted, 1)));
         Assert.IsFalse((await primary.ClaimDueInvitationsAsync(scope, due.AddDays(1), lease, 500)).Any(item => item.Invitation.Id == capped.Id));
+        var interrupted = exhausted.Claim(due + lease);
+        Assert.AreEqual("applied:3", I(await primary.UpdateInvitationAsync(scope, interrupted, 2)));
+        var recovered = (await competing.ClaimForDispatchAsync(scope, due.AddDays(1), lease, 500, SurveyInvitation.MaximumAttempts)).Single(item => item.Invitation.Id == capped.Id);
+        Assert.AreEqual(SurveyInvitationState.Failed, recovered.Invitation.State);
+        Assert.AreEqual(SurveyInvitation.MaximumAttempts, recovered.Invitation.Attempts);
+        Assert.IsNull(recovered.Invitation.LeaseUntil);
     }
 
     public static async Task VerifyResponsesAsync(ISurveyStore primary, ISurveyStore competing)

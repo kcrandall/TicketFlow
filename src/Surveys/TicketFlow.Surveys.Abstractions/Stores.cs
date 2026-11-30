@@ -68,9 +68,12 @@ public interface ISurveyStore
     /// <summary>
     /// Claims at most <paramref name="limit"/> (1-500) due invitations in (send after, identifier) order: each becomes
     /// <see cref="SurveyInvitationState.Sending"/> with <c>LeaseUntil = now + lease</c>, attempts + 1 and revision + 1. Invitations at
-    /// <see cref="SurveyInvitation.MaximumAttempts"/> are not claimed. Rows locked by a concurrent claim are skipped.
+    /// the attempt limit with an expired Sending lease become Failed and are excluded from the returned claims.
     /// </summary>
     Task<IReadOnlyList<StoredInvitation>> ClaimDueInvitationsAsync(TicketScope scope, DateTimeOffset now, TimeSpan lease, int limit, CancellationToken cancellationToken = default);
+
+    /// <summary>Also returns rows atomically moved to Failed after their last send lease expired. Only Sending rows can be dispatched.</summary>
+    Task<IReadOnlyList<StoredInvitation>> ClaimForDispatchAsync(TicketScope scope, DateTimeOffset now, TimeSpan lease, int limit, int maximumAttempts, CancellationToken cancellationToken = default);
 
     Task<StoreWriteResult<StoredInvitation, SurveyWriteRejection>> UpdateInvitationAsync(TicketScope scope, SurveyInvitation invitation, long expectedRevision, CancellationToken cancellationToken = default);
 

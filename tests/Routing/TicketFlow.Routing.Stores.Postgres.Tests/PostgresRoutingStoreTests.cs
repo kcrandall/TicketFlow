@@ -123,7 +123,7 @@ public sealed class PostgresRoutingStoreTests
     {
         await using var database = await Database.CreateAsync();
         await database.Competing.InitializeAsync();
-        Assert.AreEqual(3L, await database.ScalarAsync($"SELECT count(*) FROM tf_store_migrations WHERE component='{PostgresRoutingMigrations.Catalog.Component}'"));
+        Assert.AreEqual(4L, await database.ScalarAsync($"SELECT count(*) FROM tf_store_migrations WHERE component='{PostgresRoutingMigrations.Catalog.Component}'"));
         Assert.AreEqual(1L, await database.ScalarAsync("SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname='tf_routing_queue_due_v2'"));
         Assert.AreEqual(0L, await database.ScalarAsync("SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname='tf_routing_queue_due'"));
         var scope = TestScopes.Create(tenantId: TestScopes.LongIdentifier(1), workspaceId: TestScopes.LongIdentifier(2));
@@ -132,6 +132,31 @@ public sealed class PostgresRoutingStoreTests
             new Core.ContactId(TestScopes.LongIdentifier(5)), [new Core.LabelId(TestScopes.LongIdentifier(6))], [], TestClock.DefaultStart, 1));
         Assert.IsNotNull(await ((IRoutingQueueStore)database.Competing).GetAsync(scope, conversation));
         Assert.AreEqual(32, await database.ScalarAsync("SELECT octet_length(conversation_key) FROM tf_routing_queue LIMIT 1"));
+    }
+
+    [TestMethod]
+    public async Task VersionThreeReservationSurvivesMigrationAndIsFencedWhenReplaced()
+    {
+        await using var database = await PostgresTestDatabase.CreateAsync("tf_routing_upgrade_");
+        var runner = new PostgresMigrationRunner(database.First, PostgresRoutingMigrations.Catalog);
+        await runner.ApplyAsync(targetVersion: 3);
+        await using var insert = database.First.CreateCommand("""
+            INSERT INTO tf_routing_assignments(tenant_id, project_id, environment_id, app_id, workspace_id, conversation_id, format_version,
+                agent_id, inbox_id, contact_id, channel_kind, state, reserved_until, conversation_revision, updated_at)
+            VALUES ('tenant','project','test','app','workspace','legacy',1,'ann','email','ada','email',1,now() + interval '1 hour',1,now())
+            """);
+        await insert.ExecuteNonQueryAsync();
+        var clock = TestClock.Create(DateTimeOffset.UtcNow);
+        var store = new PostgresRoutingStore(database.First, clock);
+        await store.InitializeAsync();
+        var scope = TestScopes.Create();
+        var request = RoutingStoreContract.Request("legacy", [("ann", 1)]);
+        var legacy = Assert.IsInstanceOfType<RoutingAlreadyReserved>((await store.ReserveAsync(scope, request)).Value).Existing;
+        Assert.IsNull(legacy.ReservationToken);
+        Assert.IsFalse(await store.ReleaseAsync(scope, legacy.Conversation, legacy.Agent, Guid.Empty));
+        clock.Advance(TimeSpan.FromHours(2));
+        var replacement = Assert.IsInstanceOfType<RoutingReserved>((await store.ReserveAsync(scope, request)).Value).Assignment;
+        Assert.IsTrue(await store.ConfirmAsync(scope, replacement.Conversation, replacement.Agent, replacement.ReservationToken!.Value, 2));
     }
 
     [TestMethod]

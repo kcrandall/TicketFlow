@@ -126,6 +126,13 @@ public static class TicketFlowBlazorUIEndpointExtensions
         if (UiActions.Find(action) is not { } handler || !string.Equals(UiNavigation.ActionSection(action), route.Section, StringComparison.Ordinal))
             return TypedResults.Problem(statusCode: StatusCodes.Status400BadRequest, title: "Unknown action for this page.");
 
+        var scope = session.Scope;
+        if (!Matches("_tenant", scope.TenantId) || !Matches("_project", scope.ProjectId) || !Matches("_environment", scope.EnvironmentId)
+            || !Matches("_app", scope.AppId) || !Matches("_workspace", scope.WorkspaceId.Value))
+            return TypedResults.Problem(statusCode: StatusCodes.Status409Conflict, title: "The active workspace or scope has changed. Reload the page before submitting.");
+
+        bool Matches(string field, string expected) => form[field] is { Count: 1 } values && string.Equals(values[0], expected, StringComparison.Ordinal);
+
         var result = await UiActions.RunAsync(handler, new UiActionContext(session, form));
         if (result.Outcome.Succeeded && result.PageState is null)
         {

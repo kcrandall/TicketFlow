@@ -1,4 +1,6 @@
+using System.Xml.Linq;
 using TicketFlow.Access;
+using TicketFlow.Contacts;
 using TicketFlow.Conversations;
 using TicketFlow.Core;
 using TicketFlow.HelpCenter;
@@ -191,6 +193,45 @@ public sealed class ContextTests
         Assert.Contains("…[truncated]", user, StringComparison.Ordinal);
         Assert.Contains("earlier_events_omitted=\"true\"", user, StringComparison.Ordinal);
         Assert.IsLessThan(6_000, user.Length);
+    }
+
+    [TestMethod]
+    public async Task EscapedHeadersGroundingAndTimelineShareOneBudget()
+    {
+        const int limit = 4_000;
+        using var fixture = await AssistFixture.CreateAsync(options => options.MaximumContextCharacters = limit);
+        var actor = await fixture.AgentAsync();
+        var large = new string('&', 2_000);
+        AssistFixture.Applied(await fixture.Conversations.UpdateAttributesAsync(fixture.Owner, AssistFixture.C1,
+            new Dictionary<string, ConversationAttributeValue?> { ["plan"] = new ConversationTextValue(large) }));
+        var contactId = new ContactId("ada");
+        var contact = Assert.IsInstanceOfType<TicketValue<ContactView>>((await fixture.Contacts.GetAsync(fixture.Owner, contactId)).Value).Value;
+        Assert.IsInstanceOfType<TicketValue<ContactView>>((await fixture.Contacts.UpdateAsync(fixture.Owner, contactId, contact.Revision,
+            [new SetContactAttribute("tier", new TextAttributeValue(large))])).Value);
+        AssistFixture.Applied(await fixture.Conversations.AppendIncomingAsync(fixture.Channel, AssistFixture.C1, new IncomingMessageDraft(large)));
+        fixture.Model.Reply("""{"body":"Here is your reply.","citations":["A1"]}""");
+        AssistFixture.Succeeded(await fixture.Assist.DraftReplyAsync(actor, new AssistDraftRequest(AssistFixture.C1,
+            new AssistGrounding(new PortalId("public"), AssistFixture.English, "duplicate refund"))));
+
+        var prompt = fixture.Model.Requests.Single().Messages.Single().Text;
+        var rendered = prompt[prompt.LastIndexOf("<support_data>", StringComparison.Ordinal)..];
+        Assert.IsTrue(rendered.Length <= limit, $"Rendered {rendered.Length} characters.");
+        var data = XElement.Parse(rendered);
+        Assert.IsNotNull(data.Element("conversation"));
+        Assert.IsNotNull(data.Element("contact"));
+        Assert.IsNotNull(data.Element("knowledge_base")?.Element("article"));
+        Assert.AreEqual("true", (string?)data.Element("timeline")?.Attribute("earlier_events_omitted"));
+        Assert.IsFalse(data.Descendants("attribute").Any(field => (string?)field.Attribute("key") is "plan" or "tier"));
+    }
+
+    [TestMethod]
+    public async Task OversizedEscapedRewriteIsRefusedBeforeCallingTheModel()
+    {
+        using var fixture = await AssistFixture.CreateAsync(options => options.MaximumContextCharacters = 4_000);
+        var result = await fixture.Assist.RewriteToneAsync(await fixture.AgentAsync(),
+            new AssistToneRewriteRequest(AssistFixture.C1, new string('&', 1_000), AssistTone.Apologetic));
+        Assert.AreEqual(AssistRefusal.Invalid, Assert.IsInstanceOfType<AssistRefused>(result.Value).Reason);
+        Assert.IsEmpty(fixture.Model.Requests);
     }
 
     private static IEnumerable<string> Strings(System.Text.Json.JsonElement element) => element.ValueKind switch

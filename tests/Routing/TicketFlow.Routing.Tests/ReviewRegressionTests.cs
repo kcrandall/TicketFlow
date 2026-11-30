@@ -145,6 +145,18 @@ public sealed class ReviewRegressionTests
         await ConcurrencyScenarios.TeamChangeBetweenReserveAndAssignAsync(fixture, interceptor);
     }
 
+    [TestMethod]
+    public async Task LostConfirmationReconcilesCommittedAssignment()
+    {
+        var interceptor = new ConcurrencyScenarios.ReservationInterceptor();
+        using var fixture = await CreateAsync(stores: builder =>
+        {
+            builder.Services.AddSingleton<IRoutingAssignmentStore>(provider => interceptor.Wrap(provider.GetRequiredService<InMemoryRoutingStore>()));
+            builder.AddInMemoryRoutingStores();
+        });
+        await ConcurrencyScenarios.LostConfirmationReconcilesCommittedAssignmentAsync(fixture, interceptor);
+    }
+
     private static async Task<RoutingOutcome> RouteInNewRunAsync(RoutingFixture fixture, string conversation)
     {
         using var scope = fixture.Provider.CreateScope();

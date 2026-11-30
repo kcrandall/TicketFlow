@@ -109,5 +109,8 @@ public static class PostgresRoutingMigrations
         CREATE INDEX tf_routing_agents_reassign_v2 ON tf_routing_agents (agent_key) INCLUDE (reassign_lease_until) WHERE reassign_pending;
         CREATE INDEX tf_routing_assignments_agent_load ON tf_routing_assignments (scope_key, agent_id, channel_kind) INCLUDE (conversation_id, state, reserved_until);
         CREATE INDEX tf_routing_queue_team ON tf_routing_queue (scope_key, team_id, waiting_since, conversation_id) WHERE team_id IS NOT NULL;
+        """),
+        new(4, "assignment-reservation-token", """
+        ALTER TABLE tf_routing_assignments ADD COLUMN reservation_token uuid;
         """)]);
 }

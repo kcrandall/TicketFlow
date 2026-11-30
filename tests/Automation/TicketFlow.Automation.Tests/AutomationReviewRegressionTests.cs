@@ -71,6 +71,50 @@ public sealed class AutomationReviewRegressionTests
         Assert.AreEqual(0, (await fixture.ExecutionsAsync()).Count);
     }
 
+    private static async Task DenyBillingReadAsync(AutomationFixture fixture, GrantSubject subject)
+    {
+        var role = await fixture.CustomRoleAsync("read-only", ConversationPermissions.Read);
+        await fixture.Get<IAccessGrantStore>().CreateAsync(new AccessGrant(new GrantId("deny-billing-read"), AccessPartition.From(fixture.Scope),
+            subject, role.Id, new TeamGrantScope(fixture.Scope.WorkspaceId, new TeamId("billing")), GrantEffect.Deny));
+    }
+
+    [TestMethod]
+    public async Task MacroRefusesDependentNoteAfterLosingReadAccess()
+    {
+        using var fixture = await AutomationFixture.CreateAsync();
+        await DenyBillingReadAsync(fixture, fixture.Agent.UserId);
+        await fixture.StartAsync("c1");
+        var macro = new Macro(new MacroId("move"), "Move", MacroVisibility.Shared, null,
+            [new AssignTeamAction(new TeamId("billing")), new AddNoteAction(new AutomationTemplate("moved"))]);
+        await fixture.InScopeAsync(services => services.GetRequiredService<IMacroService>().CreateAsync(fixture.Owner, macro));
+        var result = await fixture.InScopeAsync(services => services.GetRequiredService<IMacroService>().RunAsync(fixture.Agent, macro.Id, C1));
+        var run = Assert.IsInstanceOfType<TicketValue<MacroRunResult>>(result.Value).Value;
+        Assert.IsFalse(run.Completed);
+        Assert.IsInstanceOfType<AutomationActionApplied>(run.Outcomes[0].Value);
+        Assert.AreEqual(AutomationActionRefusal.Forbidden, Assert.IsInstanceOfType<AutomationActionRefused>(run.Outcomes[1].Value).Reason);
+        Assert.IsFalse((await fixture.TimelineAsync("c1")).Any(row => row.Event.Value is NoteEvent));
+    }
+
+    [TestMethod]
+    public async Task RuleRefusesDependentWebhooksAfterLosingReadAccess()
+    {
+        var sender = new BlockingWebhook();
+        sender.Finish.SetResult();
+        using var fixture = await AutomationFixture.CreateAsync(configure: services => services.AddSingleton<IAutomationWebhookSender>(sender));
+        await DenyBillingReadAsync(fixture, new ApiClientId("automation-worker"));
+        var hook = new SendWebhookAction(new WebhookDestinationId("crm"));
+        await fixture.CreateRuleAsync(new AutomationRule(new AutomationRuleId("move"), "Move", MessageReceivedTrigger.Instance, null,
+            [new AssignTeamAction(new TeamId("billing")), hook, hook]));
+        await fixture.StartAsync("c1");
+        await fixture.DispatchAsync();
+        var outcomes = (await fixture.ExecutionsAsync("c1")).Single().Execution.Outcomes;
+        Assert.IsInstanceOfType<AutomationActionApplied>(outcomes[0].Value);
+        Assert.AreEqual(3, outcomes.Count);
+        foreach (var outcome in outcomes.Skip(1))
+            Assert.AreEqual(AutomationActionRefusal.Forbidden, Assert.IsInstanceOfType<AutomationActionRefused>(outcome.Value).Reason);
+        Assert.AreEqual(0, sender.Calls);
+    }
+
     private sealed class BlockingWebhook : IAutomationWebhookSender
     {
         public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);

@@ -56,6 +56,9 @@ public sealed record RoutingAssignment
 
     public DateTimeOffset UpdatedAt { get; }
 
+    /// <summary>Identifies the acquisition that owns this reservation or confirmed it.</summary>
+    public Guid? ReservationToken { get; init; }
+
     /// <summary>True when the row counts toward load at <paramref name="now"/>.</summary>
     public bool CountsAt(DateTimeOffset now) => State == RoutingAssignmentState.Assigned || ReservedUntil > now;
 }

@@ -177,11 +177,13 @@ public sealed class AssistService : IAssistService
         var system = AssistPrompts.System(call.Feature);
         var taskText = call.Task(context);
         var supportData = call.SupportDataIncluded ? context.SupportData : "";
+        if (supportData.Length + (extra?.Length ?? 0) + AssistPrompts.SupportDataStart.Length + AssistPrompts.SupportDataEnd.Length > options.MaximumContextCharacters)
+            return new AssistRefused(AssistRefusal.Invalid, ["The source text exceeds the configured support-data limit."]);
         var user = new StringBuilder(taskText.Length + supportData.Length + (extra?.Length ?? 0) + 64)
-            .Append("<task>\n").Append(taskText).Append("\n</task>\n<support_data>\n")
+            .Append("<task>\n").Append(taskText).Append("\n</task>\n").Append(AssistPrompts.SupportDataStart)
             .Append(supportData)
             .Append(extra)
-            .Append("</support_data>")
+            .Append(AssistPrompts.SupportDataEnd)
             .ToString();
         var estimatedInput = (long)Math.Ceiling((system.Length + user.Length + call.Schema.Length) / 3.0);
         var estimate = estimatedInput + call.MaxOutputTokens;

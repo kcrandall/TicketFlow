@@ -164,12 +164,15 @@ public sealed class AutomationContextBuilder(IConversationService conversations,
         return (new AutomationContext(AutomationConversationFacts.From(view), contact, message, automationEvent, time.GetUtcNow(), inbox?.Channel.Kind, calendar), null);
     }
 
-    internal async Task<AutomationContext?> RefreshConversationAsync(PrincipalRef principal, AutomationContext current, CancellationToken cancellationToken)
+    internal async Task<(AutomationContext? Context, AutomationActionRefused? Refusal)> RefreshConversationAsync(PrincipalRef principal, AutomationContext current, CancellationToken cancellationToken)
     {
         var read = await conversations.GetAsync(principal, current.Conversation.Id, cancellationToken).ConfigureAwait(false);
-        return read.Value is ConversationView view
-            ? current with { Conversation = AutomationConversationFacts.From(view), Now = time.GetUtcNow() }
-            : null;
+        return read switch
+        {
+            ConversationView view => (current with { Conversation = AutomationConversationFacts.From(view), Now = time.GetUtcNow() }, null),
+            ConversationNotFound => (null, new AutomationActionRefused(AutomationActionRefusal.NotFound)),
+            ConversationRefused => (null, new AutomationActionRefused(AutomationActionRefusal.Forbidden)),
+        };
     }
 
     private async Task<Inbox?> InboxAsync(TicketScope scope, InboxId id, AutomationContextCache? cache, CancellationToken cancellationToken)

@@ -318,18 +318,23 @@ public sealed class AutomationRunner
         for (var index = outcomes.Count; index < rule.Actions.Count && index < execution.ActionCount; index++)
         {
             var action = rule.Actions[index];
+            AutomationActionRefused? refusal = null;
             if (conversationDirty && AutomationContextNeedsHelper.ActionReadsMutableConversationState(action))
             {
-                if (await contexts.RefreshConversationAsync(actor, context, cancellationToken).ConfigureAwait(false) is { } refreshed)
+                (var refreshed, refusal) = await contexts.RefreshConversationAsync(actor, context, cancellationToken).ConfigureAwait(false);
+                if (refreshed is not null)
+                {
                     context = refreshed;
-                conversationDirty = false;
+                    conversationDirty = false;
+                }
             }
             if (!await RenewAsync().ConfigureAwait(false))
                 return false;
             using var dispatch = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             using var heartbeat = new PeriodicTimer(Lease / 3, time);
-            var operation = executor.ExecuteAsync(actor, new AutomationActionRequest(action, context, $"{execution.Id:N}-{index}", agentName, rule.Id),
-                dispatch.Token);
+            var operation = refusal is not null
+                ? Task.FromResult<AutomationActionOutcome>(refusal)
+                : executor.ExecuteAsync(actor, new AutomationActionRequest(action, context, $"{execution.Id:N}-{index}", agentName, rule.Id), dispatch.Token);
             try
             {
                 while (!operation.IsCompleted)

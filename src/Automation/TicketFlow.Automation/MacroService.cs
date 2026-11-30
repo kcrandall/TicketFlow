@@ -121,8 +121,14 @@ public sealed class MacroService(IMacroStore macros, IAccessEvaluator evaluator,
             var action = macro.Macro.Actions[index];
             if (conversationDirty && AutomationContextNeedsHelper.ActionReadsMutableConversationState(action))
             {
-                if (await contexts.RefreshConversationAsync(actor, context, cancellationToken).ConfigureAwait(false) is { } refreshed)
-                    context = refreshed;
+                var (refreshed, refusal) = await contexts.RefreshConversationAsync(actor, context, cancellationToken).ConfigureAwait(false);
+                if (refusal is not null)
+                {
+                    outcomes.Add(refusal);
+                    completed = false;
+                    break;
+                }
+                context = refreshed!;
                 conversationDirty = false;
             }
             var outcome = await executor.ExecuteAsync(actor, new AutomationActionRequest(action, context, $"macro-{run:N}-{index}", agentName), cancellationToken)

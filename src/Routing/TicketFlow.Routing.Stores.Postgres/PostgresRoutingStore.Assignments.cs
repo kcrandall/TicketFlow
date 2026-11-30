@@ -7,7 +7,7 @@ namespace TicketFlow.Routing.Stores.Postgres;
 
 public sealed partial class PostgresRoutingStore
 {
-    private const string AssignmentColumns = "conversation_id, format_version, agent_id, inbox_id, contact_id, channel_kind, state, reserved_until, conversation_revision, updated_at";
+    private const string AssignmentColumns = "conversation_id, format_version, agent_id, inbox_id, contact_id, channel_kind, state, reserved_until, conversation_revision, updated_at, reservation_token";
     private const string AssignmentKey = "conversation_key=tf_key_v1(@tenant,@project,@environment,@app,@workspace,@conversation) AND conversation_id=@conversation AND " + ScopeWhere;
     private const string AnchorKey = "tf_key_v1(@tenant,@project,@environment,@app,@workspace,'routing-load',a,@channel)";
     private const int MaximumAnchorCacheEntries = 50_000;
@@ -134,15 +134,15 @@ public sealed partial class PostgresRoutingStore
                 return RoutingNoCapacity.Instance;
 
             var reservation = new RoutingAssignment(request.Conversation, chosen.Agent, request.Inbox, request.Contact, request.Channel, RoutingAssignmentState.Reserved,
-                now + request.Lease, request.ConversationRevision, now);
+                now + request.Lease, request.ConversationRevision, now) { ReservationToken = Guid.NewGuid() };
             await using (var write = new NpgsqlCommand($"""
                 WITH upserted AS (
                     INSERT INTO tf_routing_assignments({ScopeColumns}, conversation_id, format_version, agent_id, inbox_id, contact_id, channel_kind, state, reserved_until,
-                        conversation_revision, updated_at)
-                    VALUES({ScopeValues}, @conversation, 1, @agent, @inbox, @contact, @channel, 1, @until, @revision, @now)
+                        conversation_revision, updated_at, reservation_token)
+                    VALUES({ScopeValues}, @conversation, 1, @agent, @inbox, @contact, @channel, 1, @until, @revision, @now, @token)
                     ON CONFLICT (conversation_key) DO UPDATE SET agent_id=EXCLUDED.agent_id, inbox_id=EXCLUDED.inbox_id, contact_id=EXCLUDED.contact_id,
                         channel_kind=EXCLUDED.channel_kind, state=1, reserved_until=EXCLUDED.reserved_until, conversation_revision=EXCLUDED.conversation_revision,
-                        updated_at=EXCLUDED.updated_at
+                        updated_at=EXCLUDED.updated_at, reservation_token=EXCLUDED.reservation_token
                     WHERE NOT ((tf_routing_assignments.state=1 AND tf_routing_assignments.reserved_until > @now)
                         OR (tf_routing_assignments.state=2 AND tf_routing_assignments.conversation_revision > @revision))
                     RETURNING 1
@@ -164,6 +164,7 @@ public sealed partial class PostgresRoutingStore
                 AddInstant(write, "until", reservation.ReservedUntil);
                 AddLong(write, "revision", request.ConversationRevision);
                 AddInstant(write, "now", now);
+                write.Parameters.AddWithValue("token", reservation.ReservationToken!.Value);
                 AddText(write, "cursor", request.CursorKey);
                 if ((long)(await write.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))! == 0)
                 {
@@ -206,7 +207,7 @@ public sealed partial class PostgresRoutingStore
             await batch.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<bool> ConfirmAsync(TicketScope scope, ConversationId conversation, UserId agent, long conversationRevision, CancellationToken cancellationToken = default)
+    public async Task<bool> ConfirmAsync(TicketScope scope, ConversationId conversation, UserId agent, Guid reservationToken, long conversationRevision, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(scope);
         RequireConversation(conversation);
@@ -217,7 +218,7 @@ public sealed partial class PostgresRoutingStore
             WITH clk AS (SELECT {NowSql} AS now),
             updated AS (
                 UPDATE tf_routing_assignments SET state=2, reserved_until=NULL, conversation_revision=@revision, updated_at=(SELECT now FROM clk)
-                WHERE {AssignmentKey} AND agent_id=@agent AND conversation_revision <= @revision
+                WHERE {AssignmentKey} AND agent_id=@agent AND reservation_token=@token AND conversation_revision <= @revision
                   AND (state=1 OR conversation_revision < @revision)
                 RETURNING contact_id
             ),
@@ -232,29 +233,32 @@ public sealed partial class PostgresRoutingStore
             AddScope(confirm, scope);
             AddText(confirm, "conversation", conversation.Value);
             AddText(confirm, "agent", agent.Value);
+            confirm.Parameters.AddWithValue("token", reservationToken);
             AddLong(confirm, "revision", conversationRevision);
             AddInstant(confirm, "now", OverrideNow());
             if (await confirm.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true)
                 return true;
         }
         // Idempotent confirm of already-confirmed same agent & revision returns true; missing/mismatched returns false.
-        await using var check = new NpgsqlCommand($"SELECT 1 FROM tf_routing_assignments WHERE {AssignmentKey} AND agent_id=@agent AND conversation_revision <= @revision", connection);
+        await using var check = new NpgsqlCommand($"SELECT 1 FROM tf_routing_assignments WHERE {AssignmentKey} AND agent_id=@agent AND reservation_token=@token AND state=2 AND conversation_revision=@revision", connection);
         AddScope(check, scope);
         AddText(check, "conversation", conversation.Value);
         AddText(check, "agent", agent.Value);
+        check.Parameters.AddWithValue("token", reservationToken);
         AddLong(check, "revision", conversationRevision);
         return await check.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not null;
     }
 
-    public async Task<bool> ReleaseAsync(TicketScope scope, ConversationId conversation, UserId agent, CancellationToken cancellationToken = default)
+    public async Task<bool> ReleaseAsync(TicketScope scope, ConversationId conversation, UserId agent, Guid reservationToken, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(scope);
         RequireConversation(conversation);
         RequireAgent(agent);
-        await using var command = source.CreateCommand($"DELETE FROM tf_routing_assignments WHERE {AssignmentKey} AND agent_id=@agent AND state=1");
+        await using var command = source.CreateCommand($"DELETE FROM tf_routing_assignments WHERE {AssignmentKey} AND agent_id=@agent AND reservation_token=@token AND state=1");
         AddScope(command, scope);
         AddText(command, "conversation", conversation.Value);
         AddText(command, "agent", agent.Value);
+        command.Parameters.AddWithValue("token", reservationToken);
         return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 1;
     }
 
@@ -269,7 +273,7 @@ public sealed partial class PostgresRoutingStore
                     conversation_revision, updated_at)
                 VALUES({ScopeValues}, @conversation, 1, @agent, @inbox, @contact, @channel, 2, NULL, @revision, (SELECT now FROM clk))
                 ON CONFLICT (conversation_key) DO UPDATE SET agent_id=EXCLUDED.agent_id, inbox_id=EXCLUDED.inbox_id, contact_id=EXCLUDED.contact_id,
-                    channel_kind=EXCLUDED.channel_kind, state=2, reserved_until=NULL, conversation_revision=EXCLUDED.conversation_revision, updated_at=EXCLUDED.updated_at
+                    channel_kind=EXCLUDED.channel_kind, state=2, reserved_until=NULL, reservation_token=NULL, conversation_revision=EXCLUDED.conversation_revision, updated_at=EXCLUDED.updated_at
                 WHERE tf_routing_assignments.conversation_revision <= @revision
                   AND NOT (tf_routing_assignments.state=2 AND tf_routing_assignments.agent_id=@agent AND tf_routing_assignments.channel_kind=@channel)
                 RETURNING 1
@@ -410,7 +414,7 @@ public sealed partial class PostgresRoutingStore
                 throw new FormatException("Unknown assignment state.");
             return new RoutingAssignment(new ConversationId(reader.GetString(0)), new UserId(reader.GetString(2)), new InboxId(reader.GetString(3)),
                 new ContactId(reader.GetString(4)), new ChannelKind(reader.GetString(5)), state, reader.NullableInstant(7), reader.GetInt64(8),
-                reader.GetFieldValue<DateTimeOffset>(9));
+                reader.GetFieldValue<DateTimeOffset>(9)) { ReservationToken = reader.IsDBNull(10) ? null : reader.GetGuid(10) };
         }
         catch (Exception error) when (error is ArgumentException or FormatException or InvalidCastException or InvalidOperationException)
         {

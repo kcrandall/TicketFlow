@@ -292,14 +292,14 @@ public sealed class InMemoryRoutingStore : IRoutingPolicyStore, IAgentAvailabili
             if (existing is null && assignments.Count >= MaximumRows)
                 throw new InvalidOperationException("The in-memory routing store is full.");
             var reservation = new RoutingAssignment(request.Conversation, chosen.Agent, request.Inbox, request.Contact, request.Channel, RoutingAssignmentState.Reserved,
-                now + request.Lease, request.ConversationRevision, now);
+                now + request.Lease, request.ConversationRevision, now) { ReservationToken = Guid.NewGuid() };
             assignments[scope, request.Conversation] = reservation;
             cursors[scope, request.CursorKey] = chosen.Agent.Value;
             return Task.FromResult<RoutingReservationResult>(new RoutingReserved(reservation, loads.GetValueOrDefault(chosen.Agent) + 1));
         }
     }
 
-    public Task<bool> ConfirmAsync(TicketScope scope, ConversationId conversation, UserId agent, long conversationRevision, CancellationToken cancellationToken = default)
+    public Task<bool> ConfirmAsync(TicketScope scope, ConversationId conversation, UserId agent, Guid reservationToken, long conversationRevision, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(scope);
         RequireConversation(conversation);
@@ -308,26 +308,26 @@ public sealed class InMemoryRoutingStore : IRoutingPolicyStore, IAgentAvailabili
         var now = Now;
         lock (gate)
         {
-            if (!assignments.TryGetValue(scope, conversation, out var row) || row.Agent != agent || row.ConversationRevision > conversationRevision)
+            if (!assignments.TryGetValue(scope, conversation, out var row) || row.Agent != agent || row.ReservationToken != reservationToken || row.ConversationRevision > conversationRevision)
                 return Task.FromResult(false);
             if (row.State == RoutingAssignmentState.Reserved || row.ConversationRevision < conversationRevision)
             {
                 assignments[scope, conversation] = new RoutingAssignment(conversation, agent, row.Inbox, row.Contact, row.Channel, RoutingAssignmentState.Assigned, null,
-                    conversationRevision, now);
+                    conversationRevision, now) { ReservationToken = reservationToken };
                 sticky[scope, row.Contact] = new StickyOwner(row.Contact, agent, now);
             }
             return Task.FromResult(true);
         }
     }
 
-    public Task<bool> ReleaseAsync(TicketScope scope, ConversationId conversation, UserId agent, CancellationToken cancellationToken = default)
+    public Task<bool> ReleaseAsync(TicketScope scope, ConversationId conversation, UserId agent, Guid reservationToken, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(scope);
         RequireConversation(conversation);
         RequireAgent(agent);
         lock (gate)
         {
-            if (!assignments.TryGetValue(scope, conversation, out var row) || row.Agent != agent || row.State != RoutingAssignmentState.Reserved)
+            if (!assignments.TryGetValue(scope, conversation, out var row) || row.Agent != agent || row.ReservationToken != reservationToken || row.State != RoutingAssignmentState.Reserved)
                 return Task.FromResult(false);
             return Task.FromResult(assignments.Remove(scope, conversation));
         }

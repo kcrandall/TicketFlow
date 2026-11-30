@@ -11,6 +11,9 @@ namespace TicketFlow.Assist;
 /// </summary>
 internal static class AssistPrompts
 {
+    internal const string SupportDataStart = "<support_data>\n";
+    internal const string SupportDataEnd = "</support_data>";
+
     private const string Preamble = """
         You are the assistant inside TicketFlow, a customer-support help desk. You write suggestions for a human support agent. You never
         take actions, send messages, change tickets or contact anyone; the agent decides what to do with your suggestion.

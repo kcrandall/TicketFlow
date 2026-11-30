@@ -68,6 +68,16 @@ public sealed class PostgresRoutingEngineTests
     }
 
     [TestMethod]
+    public async Task LostConfirmationReconcilesCommittedAssignment()
+    {
+        var interceptor = new ConcurrencyScenarios.ReservationInterceptor();
+        var (database, fixture) = await CreateAsync(interceptor);
+        await using (database)
+        using (fixture)
+            await ConcurrencyScenarios.LostConfirmationReconcilesCommittedAssignmentAsync(fixture, interceptor);
+    }
+
+    [TestMethod]
     public async Task OverflowAndOfflineReassignmentWithPostgresState()
     {
         var (database, fixture) = await CreateAsync();

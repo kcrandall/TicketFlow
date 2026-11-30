@@ -567,6 +567,11 @@ public sealed partial class ServiceAccountsAndRoleFederationTests
                 {
                     ["__RequestVerificationToken"] = token,
                     ["_action"] = "access.serviceaccount.create",
+                    ["_tenant"] = scope.TenantId,
+                    ["_project"] = scope.ProjectId,
+                    ["_environment"] = scope.EnvironmentId,
+                    ["_app"] = scope.AppId,
+                    ["_workspace"] = scope.WorkspaceId.Value,
                     ["name"] = "Blocked SA",
                 }),
             };
@@ -1000,6 +1005,11 @@ public sealed partial class ServiceAccountsAndRoleFederationTests
 
     private static async Task<HttpResponseMessage> PostAsync(HttpClient client, string path, string cookie, Dictionary<string, string> form)
     {
+        form.TryAdd("_tenant", "sample");
+        form.TryAdd("_project", "support");
+        form.TryAdd("_environment", "development");
+        form.TryAdd("_app", "web");
+        form.TryAdd("_workspace", "acme");
         using var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = new FormUrlEncodedContent(form) };
         request.Headers.Add("Cookie", cookie);
         return await client.SendAsync(request);

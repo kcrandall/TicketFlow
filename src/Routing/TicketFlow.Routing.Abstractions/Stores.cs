@@ -84,9 +84,11 @@ public interface IAgentAvailabilityStore
 /// <item>Scope-confined; one row per conversation.</item>
 /// <item><see cref="ReserveAsync"/> is atomic across clients (see <see cref="RoutingReservationRequest"/>): at most one live reservation
 /// per conversation, an agent's load on a channel never exceeds the capacity named in a successful request, the cursor moves in the
-/// same step, and selection equals <see cref="RoutingReservationRequest.Select"/>.</item>
+/// same step, and selection equals <see cref="RoutingReservationRequest.Select"/>. Each successful acquisition returns a fresh
+/// <see cref="RoutingAssignment.ReservationToken"/>, including replacements for the same agent.</item>
 /// <item><see cref="ConfirmAsync"/> turns the caller's reservation into an assigned row at the applied conversation revision and records
-/// the contact's sticky owner; <see cref="ReleaseAsync"/> deletes the caller's reservation.</item>
+/// the contact's sticky owner. <see cref="ReleaseAsync"/> deletes the caller's reservation. Both return false without changing
+/// the row when the token differs from the acquisition's token.</item>
 /// <item><see cref="RecordAssignedAsync"/> upserts an assigned row (no capacity check: manual assignments may exceed capacity) and the
 /// contact's sticky owner unless the stored row reflects a newer revision. <see cref="ClearAsync"/> deletes the row when it reflects
 /// a revision not newer than the given one and is not a live reservation. Rows never move back to an older revision.</item>
@@ -98,9 +100,9 @@ public interface IRoutingAssignmentStore
 
     Task<RoutingReservationResult> ReserveAsync(TicketScope scope, RoutingReservationRequest request, CancellationToken cancellationToken = default);
 
-    Task<bool> ConfirmAsync(TicketScope scope, ConversationId conversation, UserId agent, long conversationRevision, CancellationToken cancellationToken = default);
+    Task<bool> ConfirmAsync(TicketScope scope, ConversationId conversation, UserId agent, Guid reservationToken, long conversationRevision, CancellationToken cancellationToken = default);
 
-    Task<bool> ReleaseAsync(TicketScope scope, ConversationId conversation, UserId agent, CancellationToken cancellationToken = default);
+    Task<bool> ReleaseAsync(TicketScope scope, ConversationId conversation, UserId agent, Guid reservationToken, CancellationToken cancellationToken = default);
 
     Task RecordAssignedAsync(TicketScope scope, RoutingAssignmentRecord record, CancellationToken cancellationToken = default);
 

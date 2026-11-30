@@ -132,13 +132,17 @@ public sealed class AssistContextBuilder
             return new AssistConversationContext(view, events, string.Empty, snippets, 0, notesIncluded, contact is not null);
 
         var header = new StringBuilder();
-        RenderConversation(header, view);
-        if (contact is not null)
-            RenderContact(header, contact);
+        const string omittedTimeline = "<timeline earlier_events_omitted=\"true\">\n";
+        const string endTimeline = "</timeline>\n";
+        var limit = options.MaximumContextCharacters - AssistPrompts.SupportDataStart.Length - AssistPrompts.SupportDataEnd.Length;
+        if (request.IncludeTimeline)
+            limit -= omittedTimeline.Length + endTimeline.Length;
+        RenderConversation(header, view, limit);
+        var contactIncluded = contact is not null && RenderContact(header, contact, limit);
         if (snippets.Count > 0)
-            RenderKnowledgeBase(header, snippets);
+            snippets = RenderKnowledgeBase(header, snippets, limit);
 
-        var budget = Math.Max(options.MaximumContextCharacters - header.Length, 1_000);
+        var budget = limit - header.Length;
         var rendered = new List<string>();
         var used = 0;
         var included = new List<TimelineEventView>();
@@ -147,15 +151,8 @@ public sealed class AssistContextBuilder
             var line = RenderEvent(events[index], notesIncluded);
             if (line is null)
                 continue;
-            if (used + line.Length > budget)
-            {
-                if (rendered.Count == 0)
-                {
-                    rendered.Add(AssistText.Truncate(line, budget));
-                    included.Add(events[index]);
-                }
+            if (line.Length > budget - used)
                 break;
-            }
             used += line.Length;
             rendered.Add(line);
             included.Add(events[index]);
@@ -169,15 +166,12 @@ public sealed class AssistContextBuilder
         data.Append(header);
         if (request.IncludeTimeline)
         {
-            data.Append("<timeline");
-            if (earlierHistory)
-                data.Append(" earlier_events_omitted=\"true\"");
-            data.Append(">\n");
+            data.Append(earlierHistory ? omittedTimeline : "<timeline>\n");
             foreach (var line in rendered)
                 data.Append(line);
-            data.Append("</timeline>\n");
+            data.Append(endTimeline);
         }
-        return new AssistConversationContext(view, included, data.ToString(), snippets, omitted, notesIncluded, contact is not null);
+        return new AssistConversationContext(view, included, data.ToString(), snippets, omitted, notesIncluded, contactIncluded);
     }
 
     /// <summary>The Access resource of a masked view: identifiers, routing fields, labels and the condition form of unmasked attributes.</summary>
@@ -256,73 +250,81 @@ public sealed class AssistContextBuilder
         return null;
     }
 
-    private static void RenderConversation(StringBuilder builder, ConversationView view)
+    private static bool AppendIfFits(StringBuilder builder, string entry, int limit)
     {
-        builder.Append("<conversation id=\"").Append(Escape(view.Id.Value))
-            .Append("\" status=\"").Append(view.Status.Kind.ToString())
-            .Append("\" priority=\"").Append(view.Priority.ToString())
-            .Append("\" inbox=\"").Append(Escape(view.Inbox.Value)).Append('"');
-        if (view.Team is { } team)
-            builder.Append(" team=\"").Append(Escape(team.Value)).Append('"');
-        builder.Append(" assigned=\"").Append(view.Assignee is null ? "false" : "true").Append('"');
-        if (view.Labels.Count > 0)
-            builder.Append(" labels=\"").Append(Escape(string.Join(",", view.Labels.Select(label => label.Value)))).Append('"');
-        builder.Append(" created_at=\"").Append(Instant(view.CreatedAt)).Append("\">\n");
-        foreach (var attribute in view.Attributes)
-        {
-            builder.Append("<attribute key=\"").Append(Escape(attribute.Key)).Append('"');
-            if (attribute.Masked || attribute.Value is null)
-                builder.Append(" masked=\"true\">").Append(MaskedPlaceholder);
-            else
-                builder.Append('>').Append(Escape(Value(attribute.Value.Value)));
-            builder.Append("</attribute>\n");
-        }
-        builder.Append("</conversation>\n");
+        if (entry.Length > limit - builder.Length)
+            return false;
+        builder.Append(entry);
+        return true;
     }
 
-    private void RenderContact(StringBuilder builder, ContactView contact)
+    private static void RenderConversation(StringBuilder builder, ConversationView view, int limit)
     {
-        builder.Append("<contact");
+        const string close = "</conversation>\n";
+        limit -= close.Length;
+        builder.Append("<conversation");
+        var fieldLimit = limit - ">\n".Length;
+        AppendIfFits(builder, $" id=\"{Escape(view.Id.Value)}\"", fieldLimit);
+        AppendIfFits(builder, $" status=\"{view.Status.Kind}\" priority=\"{view.Priority}\"", fieldLimit);
+        AppendIfFits(builder, $" inbox=\"{Escape(view.Inbox.Value)}\"", fieldLimit);
+        if (view.Team is { } team)
+            AppendIfFits(builder, $" team=\"{Escape(team.Value)}\"", fieldLimit);
+        AppendIfFits(builder, view.Assignee is null ? " assigned=\"false\"" : " assigned=\"true\"", fieldLimit);
+        if (view.Labels.Count > 0)
+            AppendIfFits(builder, $" labels=\"{Escape(string.Join(",", view.Labels.Select(label => label.Value)))}\"", fieldLimit);
+        AppendIfFits(builder, $" created_at=\"{Instant(view.CreatedAt)}\"", fieldLimit);
+        builder.Append(">\n");
+        foreach (var attribute in view.Attributes)
+            AppendIfFits(builder, Attribute(attribute.Key, attribute.Masked || attribute.Value is null ? null : Value(attribute.Value.Value)), limit);
+        builder.Append(close);
+    }
+
+    private static string Attribute(string key, string? value) => value is null
+        ? $"<attribute key=\"{Escape(key)}\" masked=\"true\">{MaskedPlaceholder}</attribute>\n"
+        : $"<attribute key=\"{Escape(key)}\">{Escape(value)}</attribute>\n";
+
+    private bool RenderContact(StringBuilder builder, ContactView contact, int limit)
+    {
+        const string close = "</contact>\n";
+        limit -= close.Length;
+        var fieldLimit = limit - ">\n".Length;
+        if (!AppendIfFits(builder, "<contact", fieldLimit))
+            return false;
         if (contact.Profile.DisplayName is { } name)
-            builder.Append(" name=\"").Append(Escape(name)).Append('"');
+            AppendIfFits(builder, $" name=\"{Escape(name)}\"", fieldLimit);
         if (contact.Profile.Company is { } company)
-            builder.Append(" company=\"").Append(Escape(company)).Append('"');
+            AppendIfFits(builder, $" company=\"{Escape(company)}\"", fieldLimit);
         if (contact.Profile.Locale is { } locale)
-            builder.Append(" locale=\"").Append(Escape(locale)).Append('"');
+            AppendIfFits(builder, $" locale=\"{Escape(locale)}\"", fieldLimit);
         builder.Append(">\n");
         if (options.IncludeContactIdentities)
             foreach (var identity in contact.Identities)
             {
-                builder.Append("<identity kind=\"").Append(identity.Kind.ToString()).Append('"');
-                if (identity.Masked || identity.Value is null)
-                    builder.Append(" masked=\"true\">").Append(MaskedPlaceholder);
-                else
-                    builder.Append('>').Append(Escape(identity.Value));
-                builder.Append("</identity>\n");
+                var content = identity.Masked || identity.Value is null ? $" masked=\"true\">{MaskedPlaceholder}" : ">" + Escape(identity.Value);
+                AppendIfFits(builder, $"<identity kind=\"{identity.Kind}\"{content}</identity>\n", limit);
             }
         foreach (var attribute in contact.Attributes)
-        {
-            builder.Append("<attribute key=\"").Append(Escape(attribute.Key)).Append('"');
-            if (attribute.Masked || attribute.Value is null)
-                builder.Append(" masked=\"true\">").Append(MaskedPlaceholder);
-            else
-                builder.Append('>').Append(Escape(Value(attribute.Value.Value)));
-            builder.Append("</attribute>\n");
-        }
-        builder.Append("</contact>\n");
+            AppendIfFits(builder, Attribute(attribute.Key, attribute.Masked || attribute.Value is null ? null : Value(attribute.Value.Value)), limit);
+        builder.Append(close);
+        return true;
     }
 
-    private static void RenderKnowledgeBase(StringBuilder builder, IReadOnlyList<AssistSnippet> snippets)
+    private static List<AssistSnippet> RenderKnowledgeBase(StringBuilder builder, IReadOnlyList<AssistSnippet> snippets, int limit)
     {
-        builder.Append("<knowledge_base>\n");
+        const string close = "</knowledge_base>\n";
+        limit -= close.Length;
+        if (!AppendIfFits(builder, "<knowledge_base>\n", limit))
+            return [];
+        var included = new List<AssistSnippet>();
         foreach (var snippet in snippets)
         {
-            builder.Append("<article key=\"").Append(snippet.Key).Append("\" title=\"").Append(Escape(snippet.Article.Title)).Append("\">");
-            if (snippet.Article.Excerpt is { } excerpt)
-                builder.Append(Escape(excerpt)).Append(" — ");
-            builder.Append(Escape(snippet.Article.Snippet)).Append("</article>\n");
+            var excerpt = snippet.Article.Excerpt is { } text ? Escape(text) + " — " : string.Empty;
+            var article = $"<article key=\"{snippet.Key}\" title=\"{Escape(snippet.Article.Title)}\">{excerpt}{Escape(snippet.Article.Snippet)}</article>\n";
+            if (AppendIfFits(builder, article, limit))
+                included.Add(snippet);
         }
-        builder.Append("</knowledge_base>\n");
+        builder.Append(close);
+        return included;
     }
 
     private string? RenderEvent(TimelineEventView view, bool notesIncluded)

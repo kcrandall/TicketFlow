@@ -128,6 +128,23 @@ internal static class ConcurrencyScenarios
         Assert.AreEqual(1, (await fixture.Assignments.GetLoadAsync(fixture.Scope, new UserId("dee")))[new ChannelKind("email")]);
     }
 
+    public static async Task LostConfirmationReconcilesCommittedAssignmentAsync(RoutingFixture fixture, ReservationInterceptor interceptor)
+    {
+        await fixture.OnlineAsync("ann");
+        await fixture.StartAsync("lost");
+        interceptor.AfterReserve = async row =>
+            Assert.IsTrue(await fixture.Assignments.ReleaseAsync(fixture.Scope, row.Conversation, row.Agent, row.ReservationToken!.Value));
+        var id = new ConversationId("lost");
+        using var scope = fixture.Provider.CreateScope();
+        Assert.AreEqual("assigned:ann", RoutingFixture.Describe(await scope.ServiceProvider.GetRequiredService<IRoutingEngine>().RouteAsync(fixture.Scope, id)));
+        var projection = await fixture.Assignments.GetAsync(fixture.Scope, id);
+        Assert.IsNotNull(projection);
+        Assert.AreEqual(RoutingAssignmentState.Assigned, projection.State);
+        Assert.AreEqual(await fixture.AssigneeAsync("lost"), projection.Agent);
+        Assert.AreEqual((await fixture.ConversationStore.GetAsync(fixture.Scope, id))!.Revision, projection.ConversationRevision);
+        Assert.AreEqual(1, (await fixture.Assignments.GetLoadAsync(fixture.Scope, projection.Agent))[new ChannelKind("email")]);
+    }
+
     /// <summary>Wraps an assignment store to run a callback after each successful reservation (before the engine assigns).</summary>
     public sealed class ReservationInterceptor
     {
@@ -145,11 +162,11 @@ internal static class ConcurrencyScenarios
                 return result;
             }
 
-            public Task<bool> ConfirmAsync(TicketScope scope, ConversationId conversation, UserId agent, long conversationRevision, CancellationToken cancellationToken = default) =>
-                inner.ConfirmAsync(scope, conversation, agent, conversationRevision, cancellationToken);
+            public Task<bool> ConfirmAsync(TicketScope scope, ConversationId conversation, UserId agent, Guid reservationToken, long conversationRevision, CancellationToken cancellationToken = default) =>
+                inner.ConfirmAsync(scope, conversation, agent, reservationToken, conversationRevision, cancellationToken);
 
-            public Task<bool> ReleaseAsync(TicketScope scope, ConversationId conversation, UserId agent, CancellationToken cancellationToken = default) =>
-                inner.ReleaseAsync(scope, conversation, agent, cancellationToken);
+            public Task<bool> ReleaseAsync(TicketScope scope, ConversationId conversation, UserId agent, Guid reservationToken, CancellationToken cancellationToken = default) =>
+                inner.ReleaseAsync(scope, conversation, agent, reservationToken, cancellationToken);
 
             public Task RecordAssignedAsync(TicketScope scope, RoutingAssignmentRecord record, CancellationToken cancellationToken = default) =>
                 inner.RecordAssignedAsync(scope, record, cancellationToken);

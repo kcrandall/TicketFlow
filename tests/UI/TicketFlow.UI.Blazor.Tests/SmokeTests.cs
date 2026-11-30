@@ -35,6 +35,8 @@ public sealed partial class SmokeTests
                 ["TicketFlow:Storage"] = "InMemory",
                 ["TicketFlow:DevelopmentAuthentication"] = "true",
             });
+            builder.Services.PostConfigure<TicketFlowBlazorUIOptions>(options => options.ResolveWorkspace = http =>
+                ValueTask.FromResult<WorkspaceId?>(http.Request.Cookies["active-workspace"] is { } id ? new WorkspaceId(id) : options.Workspace));
             builder.Services.AddSingleton<IAssistService, TestAssist>();
         });
         await SampleHostApp.InitializeAsync(app, seed: true);
@@ -580,6 +582,54 @@ public sealed partial class SmokeTests
         }
     }
 
+    [TestMethod]
+    public async Task StaleFormCannotCreateTeamInNewlySelectedWorkspace()
+    {
+        using var services = app.Services.CreateScope();
+        var settings = services.ServiceProvider.GetRequiredService<SampleSettings>();
+        var other = new WorkspaceId("second");
+        var otherScope = settings.Partition.InWorkspace(other);
+        await services.ServiceProvider.GetRequiredService<IAccessGrantStore>().CreateAsync(new AccessGrant(new GrantId("other-admin"),
+            settings.Partition, new UserId("admin"), BuiltInRoles.Owner.Id, new WorkspaceGrantScope(other)));
+        var teams = services.ServiceProvider.GetRequiredService<ITeamStore>();
+        using var client = Client("admin");
+        const string path = "/support/teams";
+        using var page = await client.GetAsync(path);
+        var html = await page.Content.ReadAsStringAsync();
+        var fields = new Dictionary<string, string>
+        {
+            ["_action"] = "team.create", ["name"] = "New team", ["id"] = "stale-form",
+            ["__RequestVerificationToken"] = TokenPattern().Match(html).Groups[1].Value,
+        };
+        foreach (var key in new[] { "_tenant", "_project", "_environment", "_app", "_workspace" })
+        {
+            var match = Regex.Match(html, $"name=\"{key}\" value=\"([^\"]+)\"", RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+            Assert.IsTrue(match.Success, key);
+            fields[key] = WebUtility.HtmlDecode(match.Groups[1].Value);
+        }
+        var cookie = page.Headers.GetValues("Set-Cookie").First(value => value.StartsWith(".AspNetCore.Antiforgery", StringComparison.Ordinal)).Split(';')[0];
+        async Task<HttpStatusCode> SubmitAsync(string workspace)
+        {
+            using var post = new HttpRequestMessage(HttpMethod.Post, path) { Content = new FormUrlEncodedContent(fields) };
+            post.Headers.Add("Cookie", $"{cookie}; active-workspace={workspace}");
+            using var result = await client.SendAsync(post);
+            return result.StatusCode;
+        }
+
+        Assert.AreEqual(HttpStatusCode.Conflict, await SubmitAsync(other.Value));
+        Assert.IsNull(await teams.GetAsync(otherScope, new TeamId("stale-form")));
+        foreach (var key in new[] { "_tenant", "_project", "_environment", "_app", "_workspace" })
+        {
+            var original = fields[key];
+            fields.Remove(key);
+            Assert.AreEqual(HttpStatusCode.Conflict, await SubmitAsync(settings.Workspace.Value), key);
+            fields[key] = original;
+        }
+        Assert.IsNull(await teams.GetAsync(settings.Scope, new TeamId("stale-form")));
+        Assert.AreEqual(HttpStatusCode.Redirect, await SubmitAsync(settings.Workspace.Value));
+        Assert.IsNotNull(await teams.GetAsync(settings.Scope, new TeamId("stale-form")));
+    }
+
     private static async Task<(string Token, string Cookie, string Revision)> FormAsync(HttpClient client, string path)
     {
         var response = await client.GetAsync(path);
@@ -593,6 +643,11 @@ public sealed partial class SmokeTests
 
     private static async Task<HttpResponseMessage> PostAsync(HttpClient client, string path, string cookie, Dictionary<string, string> form)
     {
+        form.TryAdd("_tenant", "sample");
+        form.TryAdd("_project", "support");
+        form.TryAdd("_environment", "development");
+        form.TryAdd("_app", "web");
+        form.TryAdd("_workspace", "acme");
         using var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = new FormUrlEncodedContent(form) };
         request.Headers.Add("Cookie", cookie);
         return await client.SendAsync(request);

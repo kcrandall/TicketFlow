@@ -189,15 +189,23 @@ public sealed class RoutingEngine : IRoutingEngine
         if (reserved is null)
             throw new UnreachableException();
 
+        var token = reserved.ReservationToken ?? throw new InvalidOperationException("The routing store returned a reservation without a token.");
         var result = await service.AssignAsync(EnginePrincipal(scope), conversation.Id, reserved.Agent, stored.Revision, cancellationToken).ConfigureAwait(false);
         if (result.Value is ConversationApplied assigned)
         {
-            await assignments.ConfirmAsync(scope, conversation.Id, reserved.Agent, assigned.Revision, cancellationToken).ConfigureAwait(false);
-            await queue.RemoveAsync(scope, conversation.Id, assigned.Revision, cancellationToken).ConfigureAwait(false);
+            if (await assignments.ConfirmAsync(scope, conversation.Id, reserved.Agent, token, assigned.Revision, cancellationToken).ConfigureAwait(false))
+                await queue.RemoveAsync(scope, conversation.Id, assigned.Revision, cancellationToken).ConfigureAwait(false);
+            else
+            {
+                var current = await conversations.GetAsync(scope, conversation.Id, cancellationToken).ConfigureAwait(false);
+                var reconciled = await ReconcileAsync(scope, conversation.Id, current, cancellationToken).ConfigureAwait(false);
+                if (current?.Conversation.Assignee != reserved.Agent || current.Revision != assigned.Revision)
+                    return reconciled.Settled is { } settled ? settled : Retry;
+            }
             await events.PublishAsync(new ConversationRouted(scope, conversation.Id, reserved.Agent, assigned.Revision, time.GetUtcNow()), cancellationToken).ConfigureAwait(false);
             return new RoutingAssigned(reserved.Agent, assigned.Revision);
         }
-        await assignments.ReleaseAsync(scope, conversation.Id, reserved.Agent, cancellationToken).ConfigureAwait(false);
+        await assignments.ReleaseAsync(scope, conversation.Id, reserved.Agent, token, cancellationToken).ConfigureAwait(false);
         return result switch
         {
             ConversationApplied => throw new UnreachableException(),

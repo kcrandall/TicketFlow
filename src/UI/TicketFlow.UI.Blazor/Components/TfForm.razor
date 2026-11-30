@@ -3,6 +3,14 @@
     <input type="hidden" name="@Session.Antiforgery.Name" value="@Session.Antiforgery.Token" />
     <input type="hidden" name="_action" value="@Action" />
     <input type="hidden" name="_return" value="@(Return ?? Session.Http.Request.Path + Session.Http.Request.QueryString)" />
+    @if (Action != "theme.set")
+    {
+        <input type="hidden" name="_tenant" value="@Session.Scope.TenantId" />
+        <input type="hidden" name="_project" value="@Session.Scope.ProjectId" />
+        <input type="hidden" name="_environment" value="@Session.Scope.EnvironmentId" />
+        <input type="hidden" name="_app" value="@Session.Scope.AppId" />
+        <input type="hidden" name="_workspace" value="@Session.Scope.WorkspaceId.Value" />
+    }
     @if (Revision is { } revision)
     {
         <input type="hidden" name="_revision" value="@revision.ToString(CultureInfo.InvariantCulture)" />

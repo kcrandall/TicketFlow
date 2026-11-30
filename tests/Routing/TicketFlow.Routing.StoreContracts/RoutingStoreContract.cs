@@ -203,7 +203,7 @@ public static class RoutingStoreContract
             var result = await store.ReserveAsync(scope, Request($"rr-{index}", trio));
             var reserved = Assert.IsInstanceOfType<RoutingReserved>(result.Value);
             order.Add(reserved.Assignment.Agent.Value);
-            Assert.IsTrue(await store.ConfirmAsync(scope, reserved.Assignment.Conversation, reserved.Assignment.Agent, 2));
+            Assert.IsTrue(await store.ConfirmAsync(scope, reserved.Assignment.Conversation, reserved.Assignment.Agent, reserved.Assignment.ReservationToken!.Value, 2));
         }
         CollectionAssert.AreEqual(new[] { "ann", "bob", "cat", "ann" }, order);
         Assert.AreEqual("ann", await competing.GetCursorAsync(scope, "email"));
@@ -220,8 +220,9 @@ public static class RoutingStoreContract
         Assert.AreEqual("reserved:ann:1", Describe(await primary.ReserveAsync(scope, Request("chat-1", trio, channel: Chat, cursor: "chat"))));
 
         // Releasing a reservation frees capacity; an expired reservation stops counting and can be replaced.
-        Assert.IsFalse(await primary.ReleaseAsync(scope, new ConversationId("rr-4"), new UserId("cat")));
-        Assert.IsTrue(await primary.ReleaseAsync(scope, new ConversationId("rr-4"), new UserId("bob")));
+        var token = (await competing.GetAsync(scope, new ConversationId("rr-4")))!.ReservationToken!.Value;
+        Assert.IsFalse(await primary.ReleaseAsync(scope, new ConversationId("rr-4"), new UserId("cat"), token));
+        Assert.IsTrue(await primary.ReleaseAsync(scope, new ConversationId("rr-4"), new UserId("bob"), token));
         Assert.IsNull(await competing.GetAsync(scope, new ConversationId("rr-4")));
         clock.Advance(TimeSpan.FromSeconds(31));
         Assert.AreEqual(1, (await primary.GetLoadAsync(scope, new UserId("bob")))[Email]);
@@ -256,6 +257,17 @@ public static class RoutingStoreContract
             .Select(row => row.Conversation.Value).ToArray());
         foreach (var other in TestScopes.LevelVariants(scope).Skip(1))
             Assert.IsNull(await competing.GetAsync(other, new ConversationId("rr-0")));
+
+        var request = Request("replacement", [("single", 1)], cursor: "replacement");
+        var first = Assert.IsInstanceOfType<RoutingReserved>((await primary.ReserveAsync(scope, request)).Value).Assignment;
+        clock.Advance(TimeSpan.FromSeconds(31));
+        var second = Assert.IsInstanceOfType<RoutingReserved>((await competing.ReserveAsync(scope, request)).Value).Assignment;
+        Assert.AreNotEqual(first.ReservationToken, second.ReservationToken);
+        Assert.IsFalse(await primary.ReleaseAsync(scope, first.Conversation, first.Agent, first.ReservationToken!.Value));
+        Assert.IsFalse(await primary.ConfirmAsync(scope, first.Conversation, first.Agent, first.ReservationToken.Value, 2));
+        Assert.AreEqual(1, (await primary.GetLoadAsync(scope, second.Agent))[Email]);
+        Assert.IsTrue(await competing.ConfirmAsync(scope, second.Conversation, second.Agent, second.ReservationToken!.Value, 2));
+        Assert.IsFalse(await primary.ConfirmAsync(scope, first.Conversation, first.Agent, first.ReservationToken.Value, 2));
     }
 
     /// <summary>Concurrent reservations across clients never exceed capacity and give each conversation one live reservation.</summary>

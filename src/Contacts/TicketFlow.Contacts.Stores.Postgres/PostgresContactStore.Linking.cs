@@ -168,8 +168,40 @@ public sealed partial class PostgresContactStore
         if (before.Candidate != suggestion.Candidate || before.Account != suggestion.Account || before.Evidence != suggestion.Evidence
             || before.EvidenceVerified != suggestion.EvidenceVerified || before.CreatedAt != suggestion.CreatedAt || before.CreatedBy != suggestion.CreatedBy)
             throw new ArgumentException("A suggestion's pair, evidence and creation fields are immutable.", nameof(suggestion));
-        if (suggestion.Status == ContactLinkSuggestionStatus.Pending && before.Status != ContactLinkSuggestionStatus.Pending)
+        var releasesClaim = suggestion.Status == ContactLinkSuggestionStatus.Pending && before.Status != ContactLinkSuggestionStatus.Pending;
+        if (releasesClaim && !IContactLinkingStore.IsAcceptanceClaim(before))
             throw new ArgumentException("A decided suggestion cannot become pending again.", nameof(suggestion));
+        if (releasesClaim)
+        {
+            // Same per-scope lock as CreateSuggestionAsync, so a released claim and a new pending suggestion for the pair never both land.
+            await using (var lockCommand = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtextextended(array_to_string(@parts, chr(31)), 0))", connection, transaction))
+            {
+                AddTextArray(lockCommand, "parts", ["contact-link-suggestions", scope.TenantId, scope.ProjectId, scope.EnvironmentId, scope.AppId, scope.WorkspaceId.Value]);
+                await lockCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+            await using var pending = new NpgsqlCommand($"""
+                SELECT
+                    EXISTS (SELECT 1 FROM tf_contact_link_suggestions
+                        WHERE pair_key=tf_key_v1(@tenant,@project,@environment,@app,@workspace,@candidate,@account) AND candidate_id=@candidate AND account_id=@account
+                          AND status=1 AND {ScopeWhere}),
+                    (SELECT count(*) FROM (
+                        SELECT 1 FROM tf_contact_link_suggestions WHERE scope_key={ScopeKey} AND {ScopeWhere} AND status=1
+                        LIMIT {IContactLinkingStore.MaximumPendingSuggestions}
+                    ) bounded)
+                """, connection, transaction);
+            AddScope(pending, scope);
+            AddText(pending, "candidate", suggestion.Candidate.Value);
+            AddText(pending, "account", suggestion.Account.Value);
+            await using var reader = await pending.ExecuteReaderAsync(CommandBehavior.SingleRow, cancellationToken).ConfigureAwait(false);
+            await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            var otherPending = reader.GetBoolean(0);
+            var pendingCount = reader.GetInt64(1);
+            await reader.CloseAsync().ConfigureAwait(false);
+            if (otherPending)
+                return new StoreConflict(existing.Revision);
+            if (pendingCount >= IContactLinkingStore.MaximumPendingSuggestions)
+                return new StoreRejected<ContactWriteRejection>(ContactWriteRejection.CapacityExceeded);
+        }
         await using (var update = new NpgsqlCommand($"""
             UPDATE tf_contact_link_suggestions SET status=@status, updated_at=@updated, decided_by_kind=@decided_by_kind, decided_by_id=@decided_by_id,
                 merge_id=@merge, revision=revision+1

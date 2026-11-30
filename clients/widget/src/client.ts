@@ -99,8 +99,11 @@ export class ChatClient {
 
   /** Verifies the visitor: `hmac` (value = user id, signature = hex HMAC from the site's backend) or `token` (value = signed token). */
   async identify(method: "hmac" | "token", value: string, signature?: string, displayName?: string): Promise<void> {
-    const data = await this.call<{ verified?: boolean; token?: string | null }>("Identify", method, value, signature ?? null, displayName ?? null);
+    const data = await this.call<{ verified?: boolean; token?: string | null; reconnectRequired?: boolean }>("Identify", method, value, signature ?? null, displayName ?? null);
     if (data?.token) this.tokens.set(data.token);
+    // The identification committed (and rotated the token) but the server could not re-attach this connection's realtime
+    // subscription: keep the new token and re-authenticate with it.
+    if (data?.reconnectRequired) await this.catchUp(await this.handshake());
   }
 
   async send(text: string, attachments: Attachment[] = []): Promise<SendResult> {

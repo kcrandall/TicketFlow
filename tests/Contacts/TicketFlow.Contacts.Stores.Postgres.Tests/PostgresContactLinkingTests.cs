@@ -25,6 +25,13 @@ public sealed class PostgresContactLinkingTests
     }
 
     [TestMethod]
+    public async Task AcceptanceClaimsFenceAndReleaseOnPostgres()
+    {
+        await using var database = await PostgresContactStoreTests.Database.CreateAsync();
+        await ContactLinkingStoreContract.VerifyClaimReleaseAsync(database.Store, database.Store, database.Competing);
+    }
+
+    [TestMethod]
     public async Task DecidedSuggestionsArePrunedOnPostgres()
     {
         await using var database = await PostgresContactStoreTests.Database.CreateAsync();

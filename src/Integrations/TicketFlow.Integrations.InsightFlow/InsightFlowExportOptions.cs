@@ -1,3 +1,5 @@
+using TicketFlow.Reporting;
+
 namespace TicketFlow.Integrations.InsightFlow;
 
 /// <summary>
@@ -43,6 +45,12 @@ public sealed class InsightFlowExportOptions
     /// <summary>How far back the first export run looks when no checkpoint exists yet (default 24 hours, max 365 days).</summary>
     public TimeSpan InitialLookback { get; set; } = TimeSpan.FromHours(24);
 
+    /// <summary>
+    /// How long after projection a fact becomes exportable (0 to 1 hour, default 1 minute), bounding how long a projection transaction
+    /// may stay uncommitted after stamping its facts. Stores whose projections become visible atomically in order may ignore it.
+    /// </summary>
+    public TimeSpan ProjectionSettleDelay { get; set; } = TimeSpan.FromMinutes(1);
+
     /// <summary>HTTP timeout (1 second to 2 minutes, default 15 seconds).</summary>
     public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(15);
 
@@ -73,6 +81,8 @@ public sealed class InsightFlowExportOptions
             throw new InvalidOperationException("MaximumPayloadBytes must be between 1 KiB and 4 MiB.");
         if (InitialLookback <= TimeSpan.Zero || InitialLookback > TimeSpan.FromDays(365))
             throw new InvalidOperationException("InitialLookback must be positive and at most 365 days.");
+        if (ProjectionSettleDelay < TimeSpan.Zero || ProjectionSettleDelay > ReportFactFeedQuery.MaximumSettle)
+            throw new InvalidOperationException("ProjectionSettleDelay must be between zero and one hour.");
         if (Timeout < TimeSpan.FromSeconds(1) || Timeout > TimeSpan.FromMinutes(2))
             throw new InvalidOperationException("Timeout must be between 1 second and 2 minutes.");
         if (MaximumRetryAfter <= TimeSpan.Zero || MaximumRetryAfter > TimeSpan.FromDays(1))

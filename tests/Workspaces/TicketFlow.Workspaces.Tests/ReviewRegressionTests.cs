@@ -170,6 +170,125 @@ public sealed class ReviewRegressionTests
     }
 
     [TestMethod]
+    public async Task DeletingAnInboxWithMoreAgentGrantsThanOneRevokeCheckAllowsRevokesThemAll()
+    {
+        using var fixture = Create();
+        var admin = fixture.User("admin");
+        await fixture.GrantAsync(admin.UserId, BuiltInRoles.Admin);
+        Value(await fixture.Inboxes.CreateAsync(admin, WorkspaceStoreContract.SampleInbox("big")));
+        const int agents = 4_200;
+        for (var i = 0; i < agents; i++)
+            Assert.IsInstanceOfType<StoreApplied<StoredAccessGrant>>((await fixture.Grants.CreateAsync(
+                InboxAgentGrants.Create(fixture.Scope, new InboxId("big"), new UserId($"agent-{i:D5}"), BuiltInRoles.Agent.Id))).Value);
+
+        Assert.AreEqual("ok", Describe(await fixture.Inboxes.DeleteAsync(admin, new InboxId("big"), 1)), "more than 4,096 agent grants are checked in batches");
+        Assert.IsEmpty(await fixture.Grants.ListForTargetAsync(fixture.Partition, fixture.InboxScope("big"), AccessLimits.MaximumTargetPage, null));
+    }
+
+    [TestMethod]
+    public async Task AgentAddedWhileTheInboxIsDeletedIsRolledBackAndNeverAttachesToARecreatedInbox()
+    {
+        HookedInboxStore? hooked = null;
+        using var fixture = Create(configure: services => services.AddSingleton<IInboxStore>(_ => hooked = new HookedInboxStore(new InMemoryInboxStore())));
+        var admin = fixture.User("admin");
+        await fixture.GrantAsync(admin.UserId, BuiltInRoles.Admin);
+        Value(await fixture.Inboxes.CreateAsync(admin, WorkspaceStoreContract.SampleInbox("email")));
+
+        // AddAgentAsync has seen the inbox; the delete (and its revoke sweep) completes before the agent grant is written.
+        hooked!.AfterNextGet = async () => Assert.AreEqual("ok", Describe(await fixture.Inboxes.DeleteAsync(admin, new InboxId("email"), 1)));
+        Assert.AreEqual("refused:NotFound", Describe(await fixture.Inboxes.AddAgentAsync(admin, new InboxId("email"), new UserId("ada"))));
+        Assert.IsNull(await fixture.Grants.GetAsync(fixture.Partition, InboxAgentGrants.For(fixture.Scope.WorkspaceId, new InboxId("email"), new UserId("ada"), BuiltInRoles.Agent.Id)),
+            "a grant written after its inbox was deleted is rolled back");
+
+        // The same race against a delete followed by a recreate with the same identifier (and different content).
+        Value(await fixture.Inboxes.CreateAsync(admin, WorkspaceStoreContract.SampleInbox("chat")));
+        hooked.AfterNextGet = async () =>
+        {
+            Assert.AreEqual("ok", Describe(await fixture.Inboxes.DeleteAsync(admin, new InboxId("chat"), 1)));
+            Value(await fixture.Inboxes.CreateAsync(admin, WorkspaceStoreContract.SampleInbox("chat", "Recreated")));
+        };
+        Assert.AreEqual("refused:NotFound", Describe(await fixture.Inboxes.AddAgentAsync(admin, new InboxId("chat"), new UserId("ada"))));
+        Assert.IsFalse((await fixture.Evaluator.AuthorizeAsync(new AccessRequest(fixture.User("ada"), AccessPermissions.ConversationReply,
+            WorkspaceResources.Inbox(fixture.Scope, new InboxId("chat"))))).IsPermitted, "the recreated inbox does not inherit the racing agent");
+
+        // Without a race the agent is added normally.
+        var added = Value(await fixture.Inboxes.AddAgentAsync(admin, new InboxId("chat"), new UserId("bob")));
+        Assert.IsNotNull(await fixture.Grants.GetAsync(fixture.Partition, added.Grant.Id));
+    }
+
+    [TestMethod]
+    public async Task DeleteRevokesAgentGrantsAddedOrChangedAfterItsSnapshot()
+    {
+        HookedInboxStore? hooked = null;
+        using var fixture = Create(configure: services => services.AddSingleton<IInboxStore>(_ => hooked = new HookedInboxStore(new InMemoryInboxStore())));
+        var admin = fixture.User("admin");
+        await fixture.GrantAsync(admin.UserId, BuiltInRoles.Admin);
+        Value(await fixture.Inboxes.CreateAsync(admin, WorkspaceStoreContract.SampleInbox("email")));
+        var ada = Value(await fixture.Inboxes.AddAgentAsync(admin, new InboxId("email"), new UserId("ada")));
+        var late = InboxAgentGrants.Create(fixture.Scope, new InboxId("email"), new UserId("late"), BuiltInRoles.Agent.Id);
+
+        // Between the delete's grant snapshot and its write, ada's grant changes revision and another agent grant appears.
+        hooked!.BeforeNextDelete = async () =>
+        {
+            Assert.IsInstanceOfType<StoreApplied<StoredAccessGrant>>((await fixture.Grants.UpdateAsync(
+                new AccessGrant(ada.Grant.Id, ada.Grant.Partition, ada.Grant.Subject, ada.Grant.Role, ada.Grant.Scope, justification: "changed"), ada.Revision)).Value);
+            Assert.IsInstanceOfType<StoreApplied<StoredAccessGrant>>((await fixture.Grants.CreateAsync(late)).Value);
+        };
+        Assert.AreEqual("ok", Describe(await fixture.Inboxes.DeleteAsync(admin, new InboxId("email"), 1)));
+        Assert.IsNull(await fixture.Grants.GetAsync(fixture.Partition, ada.Grant.Id), "a grant whose revision changed is revoked at its current revision");
+        Assert.IsNull(await fixture.Grants.GetAsync(fixture.Partition, late.Id), "a grant added during the delete is revoked");
+
+        // Leftover agent grants of a deleted identifier are cleared before the identifier is reused.
+        var orphan = InboxAgentGrants.Create(fixture.Scope, new InboxId("email"), new UserId("orphan"), BuiltInRoles.Agent.Id);
+        Assert.IsInstanceOfType<StoreApplied<StoredAccessGrant>>((await fixture.Grants.CreateAsync(orphan)).Value);
+        var lead = fixture.User("lead");
+        await fixture.GrantAsync(lead.UserId, await fixture.CustomRoleAsync("inbox-creator", AccessPermissions.InboxManage, AccessPermissions.InboxRead));
+        Assert.AreEqual("refused:Forbidden", Describe(await fixture.Inboxes.CreateAsync(lead, WorkspaceStoreContract.SampleInbox("email"))),
+            "an actor who cannot revoke the leftovers cannot reuse the identifier");
+        Value(await fixture.Inboxes.CreateAsync(admin, WorkspaceStoreContract.SampleInbox("email")));
+        Assert.IsNull(await fixture.Grants.GetAsync(fixture.Partition, orphan.Id));
+        Assert.IsFalse((await fixture.Evaluator.AuthorizeAsync(new AccessRequest(fixture.User("orphan"), AccessPermissions.ConversationReply,
+            WorkspaceResources.Inbox(fixture.Scope, new InboxId("email"))))).IsPermitted);
+    }
+
+    /// <summary>Runs one-shot hooks around inbox reads and deletes.</summary>
+    private sealed class HookedInboxStore(IInboxStore inner) : IInboxStore
+    {
+        public Func<Task>? AfterNextGet { get; set; }
+        public Func<Task>? BeforeNextDelete { get; set; }
+
+        public async Task<StoredInbox?> GetAsync(TicketScope scope, InboxId id, CancellationToken cancellationToken = default)
+        {
+            var result = await inner.GetAsync(scope, id, cancellationToken);
+            if (AfterNextGet is { } hook)
+            {
+                AfterNextGet = null;
+                await hook();
+            }
+            return result;
+        }
+
+        public Task<WorkspacePage<StoredInbox>> ListAsync(TicketScope scope, AccessFilter filter, WorkspacePageRequest page, CancellationToken cancellationToken = default) =>
+            inner.ListAsync(scope, filter, page, cancellationToken);
+
+        public Task<StoreWriteResult<StoredInbox, WorkspaceWriteRejection>> CreateAsync(TicketScope scope, Inbox inbox, CancellationToken cancellationToken = default) =>
+            inner.CreateAsync(scope, inbox, cancellationToken);
+
+        public Task<StoreWriteResult<StoredInbox, WorkspaceWriteRejection>> UpdateAsync(TicketScope scope, Inbox inbox, long expectedRevision, CancellationToken cancellationToken = default) =>
+            inner.UpdateAsync(scope, inbox, expectedRevision, cancellationToken);
+
+        public async Task<StoreWriteResult<StoredInbox, WorkspaceWriteRejection>> DeleteAsync(TicketScope scope, InboxId id, long expectedRevision, CancellationToken cancellationToken = default)
+        {
+            if (BeforeNextDelete is { } hook)
+            {
+                BeforeNextDelete = null;
+                await hook();
+            }
+            return await inner.DeleteAsync(scope, id, expectedRevision, cancellationToken);
+        }
+    }
+
+    [TestMethod]
     public void WorkspacePermissionsAreRegisteredOnce()
     {
         var services = new ServiceCollection();

@@ -105,7 +105,10 @@ public sealed class VisitorRealtimeHub(IRealtimeSubscriptions subscriptions, ILi
     /// <summary>
     /// <paramref name="method"/> is <c>hmac</c> (<paramref name="value"/> = user id, <paramref name="signature"/> = hex HMAC) or
     /// <c>token</c> (<paramref name="value"/> = signed token). Elevating an anonymous session rotates the session token immediately
-    /// (returned in <c>token</c>) and disconnects other connections authenticated with the pre-elevation token.
+    /// (returned in <c>token</c>) and disconnects other connections authenticated with the pre-elevation token. When the identification
+    /// committed but this connection could not re-attach its realtime subscription (a connection limit was reached meanwhile), the result
+    /// still carries the committed <c>token</c> with <c>reconnectRequired</c> = true and <c>realtime</c> = <c>limit-reached</c>; the
+    /// client must keep the token and call <c>Connect</c> again.
     /// </summary>
     public async Task<HubResult> Identify(string method, string value, string? signature, string? displayName)
     {
@@ -130,8 +133,18 @@ public sealed class VisitorRealtimeHub(IRealtimeSubscriptions subscriptions, ILi
             case TicketValue<VisitorSessionIdentified> identified:
                 if (detached)
                 {
+                    // IdentifyAsync committed: the rotated token is now the visitor's only valid credential. When another connection took
+                    // the realtime slot meanwhile, still hand the token back (verified, reconnectRequired) so the client stores it and
+                    // reconnects through Connect, instead of a bare limit-reached that would lock the visitor out of the elevated session.
+                    // This connection stays without a session until it reconnects.
                     if (!await AttachSubscriptionAsync(identified.Value.Context).ConfigureAwait(false))
-                        return HubResult.Failure("limit-reached");
+                        return HubResult.Success(new Dictionary<string, object?>(4, StringComparer.Ordinal)
+                        {
+                            ["verified"] = identified.Value.Context.Session.Session.Identity is not null,
+                            ["token"] = identified.Value.Token,
+                            ["reconnectRequired"] = true,
+                            ["realtime"] = "limit-reached",
+                        });
                     if ((await visitors.GetSessionWidgetAsync(identified.Value.Context, Context.ConnectionAborted).ConfigureAwait(false)).Value is LiveChatRefused { Reason: LiveChatRefusal.Unauthenticated } staleIdentified)
                         return Failure(staleIdentified);
                 }

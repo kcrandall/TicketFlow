@@ -596,6 +596,22 @@ public sealed class AccessAdministrator : IAccessAdministrator
 
     public async Task<TicketResult<IReadOnlyList<StoredAccessGrant>>> ListGrantsAsync(PrincipalRef actor, GrantScope target, int limit, GrantId? after = null, CancellationToken cancellationToken = default)
     {
+        if (await AuthorizeTargetListingAsync(actor, target, limit, after, cancellationToken).ConfigureAwait(false) is { } refused)
+            return refused;
+        return new TicketValue<IReadOnlyList<StoredAccessGrant>>(await grants.ListForTargetAsync(AccessPartition.From(actor.Scope), target, limit, after, cancellationToken).ConfigureAwait(false));
+    }
+
+    public async Task<TicketResult<IReadOnlyList<StoredAccessGrant>>> ListBreakGlassGrantsAsync(PrincipalRef actor, GrantScope target, int limit, GrantId? after = null,
+        DateTimeOffset? validAt = null, CancellationToken cancellationToken = default)
+    {
+        if (await AuthorizeTargetListingAsync(actor, target, limit, after, cancellationToken).ConfigureAwait(false) is { } refused)
+            return refused;
+        return new TicketValue<IReadOnlyList<StoredAccessGrant>>(await grants.ListBreakGlassForTargetAsync(AccessPartition.From(actor.Scope), target, limit, after, validAt, cancellationToken)
+            .ConfigureAwait(false));
+    }
+
+    private async Task<TicketFailure?> AuthorizeTargetListingAsync(PrincipalRef actor, GrantScope target, int limit, GrantId? after, CancellationToken cancellationToken)
+    {
         RequireActor(actor);
         ArgumentNullException.ThrowIfNull(target);
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
@@ -612,7 +628,7 @@ public sealed class AccessAdministrator : IAccessAdministrator
             return new TicketFailure(TicketFailureKind.Forbidden, ["The actor is not authorized."]);
         if (await AuthorizeAsync(actor, AccessPermissions.AccessManage, AccessEngine.Target(actor.Scope, target), cancellationToken).ConfigureAwait(false) is { } refusal)
             return new TicketFailure(refusal.Reason, refusal.Errors);
-        return new TicketValue<IReadOnlyList<StoredAccessGrant>>(await grants.ListForTargetAsync(AccessPartition.From(actor.Scope), target, limit, after, cancellationToken).ConfigureAwait(false));
+        return null;
     }
 
     public async Task<TicketResult<IReadOnlyList<StoredAccessFieldPolicy>>> ListFieldPoliciesAsync(PrincipalRef actor, CancellationToken cancellationToken = default)
@@ -846,6 +862,8 @@ public sealed class AccessAdministrator : IAccessAdministrator
         var role = BuiltInRoles.Find(grant.Role) ?? (await roles.GetAsync(actor.Scope, grant.Role, cancellationToken).ConfigureAwait(false))?.Role;
         if (AccessGrantValidator.Validate(grant, role, engine.Now) is GrantInvalid invalid)
             return new(TicketFailureKind.Invalid, invalid.Errors);
+        if (!await engine.GrantFitsSubjectServiceAccountAsync(grant, cancellationToken).ConfigureAwait(false))
+            return new(TicketFailureKind.Invalid, ["The grant is broader than the target service account's scope."]);
         if (grant.Effect == GrantEffect.Deny)
             return null;
         var granted = role!.IncludesAllPermissions ? engine.Catalog.Definitions.Select(definition => definition.Permission) : role.Permissions;

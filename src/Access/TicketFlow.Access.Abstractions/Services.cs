@@ -154,6 +154,37 @@ public interface IAccessAdministrator
     /// </summary>
     Task<TicketResult<IReadOnlyList<StoredAccessGrant>>> ListGrantsAsync(PrincipalRef actor, GrantScope target, int limit, GrantId? after = null, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Read-only, unaudited page of the break-glass grants on <paramref name="target"/> (ordered by identifier, after
+    /// <paramref name="after"/>, 1-<see cref="AccessLimits.MaximumTargetPage"/>), only those valid at <paramref name="validAt"/> when
+    /// supplied; authorized like <see cref="ListGrantsAsync"/> and filtered by the store
+    /// (<see cref="IAccessGrantStore.ListBreakGlassForTargetAsync"/>). The default implementation pages <see cref="ListGrantsAsync"/>.
+    /// </summary>
+    async Task<TicketResult<IReadOnlyList<StoredAccessGrant>>> ListBreakGlassGrantsAsync(PrincipalRef actor, GrantScope target, int limit, GrantId? after = null,
+        DateTimeOffset? validAt = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, AccessLimits.MaximumTargetPage);
+        var result = new List<StoredAccessGrant>(Math.Min(limit, 64));
+        var cursor = after;
+        while (true)
+        {
+            var listed = await ListGrantsAsync(actor, target, AccessLimits.MaximumTargetPage, cursor, cancellationToken).ConfigureAwait(false);
+            if (listed.Value is not TicketValue<IReadOnlyList<StoredAccessGrant>> page)
+                return listed;
+            foreach (var item in page.Value)
+                if (item.Grant.Kind == GrantKind.BreakGlass && (validAt is not { } at || item.Grant.IsValidAt(at)))
+                {
+                    result.Add(item);
+                    if (result.Count == limit)
+                        return new TicketValue<IReadOnlyList<StoredAccessGrant>>(result);
+                }
+            if (page.Value.Count < AccessLimits.MaximumTargetPage || page.Value[^1].Grant.Id == cursor)
+                return new TicketValue<IReadOnlyList<StoredAccessGrant>>(result);
+            cursor = page.Value[^1].Grant.Id;
+        }
+    }
+
     /// <summary>Read-only, unaudited listing of the actor's workspace field policies; requires <c>access:manage</c> (standard grants).</summary>
     Task<TicketResult<IReadOnlyList<StoredAccessFieldPolicy>>> ListFieldPoliciesAsync(PrincipalRef actor, CancellationToken cancellationToken = default);
 

@@ -45,6 +45,14 @@ public interface IReportingStore
     Task<ReportFactPage> ListFactsAsync(TicketScope scope, ReportFactQuery query, AccessFilter filter, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// The projection feed (see <see cref="ReportFactFeedQuery"/>): facts in the order they were projected, each stamped with a durable
+    /// projection instant when <see cref="ApplyAsync"/> inserted it (facts that existed before projection instants were recorded use
+    /// their occurrence instant). Applies <paramref name="filter"/> over <see cref="ReportResources.Fact"/> like
+    /// <see cref="ListFactsAsync"/>.
+    /// </summary>
+    Task<ReportFactFeedPage> ListProjectedFactsAsync(TicketScope scope, ReportFactFeedQuery query, AccessFilter filter, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Deletes at most <paramref name="limit"/> (1-10000) facts that occurred before <paramref name="olderThan"/>, across all scopes, and
     /// advances the fact horizon to <paramref name="olderThan"/> (never backwards).
     /// </summary>

@@ -135,4 +135,51 @@ public static class ContactLinkingStoreContract
         Assert.IsNotNull(await store.GetSuggestionAsync(scope, pending.Id), "pending suggestions are never pruned");
         await Assert.ThrowsExactlyAsync<ArgumentOutOfRangeException>(() => store.PruneDecidedSuggestionsAsync(ContactStoreContract.At, 0));
     }
+
+    /// <summary>
+    /// Acceptance claims (accepted without a merge) fence a pending suggestion before its merge runs: a competing decision on the
+    /// pending revision conflicts, and only a claim may be released back to pending, atomically with the one-pending-per-pair rule.
+    /// </summary>
+    public static async Task VerifyClaimReleaseAsync(IContactStore contacts, IContactLinkingStore primary, IContactLinkingStore competing)
+    {
+        var scope = TestScopes.Create(workspaceId: "linking-claims");
+        foreach (var id in new[] { "c-1", "c-2", "account" })
+            Assert.IsTrue(ContactStoreContract.Describe(await ContactStoreContract.CreateAsync(contacts, scope, ContactStoreContract.NewContact(id))).StartsWith("applied", StringComparison.Ordinal));
+        var first = Suggestion("c-1", "account");
+        Assert.AreEqual("created", Describe(await primary.CreateSuggestionAsync(scope, first)));
+        var claim = first.Decide(ContactLinkSuggestionStatus.Accepted, Actor, ContactStoreContract.At.AddMinutes(1));
+        Assert.IsTrue(IContactLinkingStore.IsAcceptanceClaim(claim));
+        Assert.AreEqual("applied", Describe(await primary.UpdateSuggestionAsync(scope, claim, 1)));
+        Assert.AreEqual("conflict:2", Describe(await competing.UpdateSuggestionAsync(scope, first.Decide(ContactLinkSuggestionStatus.Rejected, Actor, ContactStoreContract.At.AddMinutes(1)), 1)),
+            "a competing decision on the pending revision loses to the claim");
+
+        // Releasing the claim makes the suggestion pending again and restores the one-pending-per-pair guard.
+        var released = first with { };
+        Assert.AreEqual("applied", Describe(await competing.UpdateSuggestionAsync(scope, released, 2)));
+        var reloaded = await primary.GetSuggestionAsync(scope, first.Id);
+        Assert.AreEqual(ContactLinkSuggestionStatus.Pending, reloaded!.Suggestion.Status);
+        Assert.AreEqual(3, reloaded.Revision);
+        var duplicate = (StoreApplied<StoredLinkSuggestionWrite>)(await competing.CreateSuggestionAsync(scope, Suggestion("c-1", "account"))).Value!;
+        Assert.IsFalse(duplicate.Value.Created);
+        Assert.AreEqual(first.Id, duplicate.Value.Suggestion.Suggestion.Id, "a released claim is the pair's pending suggestion again");
+        Assert.HasCount(1, (await primary.ListSuggestionsAsync(scope, new ContactLinkSuggestionQuery(contact: new ContactId("c-1")), AllowAllFilter.Instance)).Suggestions);
+
+        // A claim cannot be released once the pair gained another pending suggestion.
+        Assert.AreEqual("applied", Describe(await primary.UpdateSuggestionAsync(scope, claim, 3)));
+        var replacement = Suggestion("c-1", "account");
+        Assert.AreEqual("created", Describe(await competing.CreateSuggestionAsync(scope, replacement)));
+        Assert.AreEqual("conflict:4", Describe(await primary.UpdateSuggestionAsync(scope, first, 4)));
+        Assert.AreEqual(ContactLinkSuggestionStatus.Accepted, (await competing.GetSuggestionAsync(scope, first.Id))!.Suggestion.Status);
+        Assert.AreEqual("applied", Describe(await primary.UpdateSuggestionAsync(scope, claim.Decide(ContactLinkSuggestionStatus.Superseded, null, ContactStoreContract.At.AddMinutes(2)), 4)));
+
+        // Recorded acceptances (with a merge), rejections and supersessions never become pending again.
+        var second = Suggestion("c-2", "account");
+        Assert.AreEqual("created", Describe(await primary.CreateSuggestionAsync(scope, second)));
+        Assert.AreEqual("applied", Describe(await primary.UpdateSuggestionAsync(scope, second.Decide(ContactLinkSuggestionStatus.Accepted, Actor, ContactStoreContract.At.AddMinutes(1)), 1)));
+        var accepted = second.Decide(ContactLinkSuggestionStatus.Accepted, Actor, ContactStoreContract.At.AddMinutes(1), Guid.CreateVersion7());
+        Assert.IsFalse(IContactLinkingStore.IsAcceptanceClaim(accepted));
+        Assert.AreEqual("applied", Describe(await primary.UpdateSuggestionAsync(scope, accepted, 2)));
+        await Assert.ThrowsExactlyAsync<ArgumentException>(() => competing.UpdateSuggestionAsync(scope, second, 3), "a recorded acceptance never becomes pending");
+        await Assert.ThrowsExactlyAsync<ArgumentException>(() => competing.UpdateSuggestionAsync(scope, first, 5), "a superseded claim never becomes pending");
+    }
 }

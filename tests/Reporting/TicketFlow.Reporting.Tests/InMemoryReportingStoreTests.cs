@@ -23,6 +23,13 @@ public sealed class InMemoryReportingStoreTests
     public Task RetentionAndRebuildContract() => ReportingStoreContract.VerifyRetentionAndRebuildAsync(new InMemoryReportingStore());
 
     [TestMethod]
+    public async Task ProjectionFeedContract()
+    {
+        var store = new InMemoryReportingStore();
+        await ReportingStoreContract.VerifyProjectionFeedAsync(store, store);
+    }
+
+    [TestMethod]
     public async Task ConcurrentProjectionContract()
     {
         var store = new InMemoryReportingStore();

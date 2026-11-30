@@ -138,7 +138,65 @@ public abstract class UiPageBase : ComponentBase
         return null;
     }
 
+    /// <summary>
+    /// The workspace, team and inbox targets (of the loaded <see cref="Teams"/> and <see cref="Inboxes"/>) on which the viewer holds
+    /// <paramref name="permission"/>, decided once per request through <see cref="IAccessEvaluator"/>, and narrowed to the targets
+    /// <paramref name="ceiling"/> contains (for example a service account's own scope). Workspace first, then teams, then inboxes;
+    /// forms render only these choices and default to the first. Tenant choices are added by pages that check tenant authority.
+    /// </summary>
+    protected async Task<IReadOnlyList<UiScopeOption>> ScopeOptionsAsync(Permission permission, GrantScope? ceiling = null)
+    {
+        var scope = Session.Scope;
+        var candidates = new List<UiScopeOption>(1 + Teams.Count + Inboxes.Count)
+        {
+            new("workspace", "Whole workspace", new WorkspaceGrantScope(scope.WorkspaceId), new AccessResource(scope)),
+        };
+        foreach (var team in Teams)
+            candidates.Add(new("team:" + team.Id.Value, "Team · " + team.Name, new TeamGrantScope(scope.WorkspaceId, team.Id), new AccessResource(scope, team: team.Id)));
+        foreach (var inbox in Inboxes)
+            candidates.Add(new("inbox:" + inbox.Inbox.Id.Value, "Inbox · " + inbox.Inbox.Name, new InboxGrantScope(scope.WorkspaceId, inbox.Inbox.Id),
+                new AccessResource(scope, inbox: inbox.Inbox.Id)));
+        if (ceiling is not null)
+            candidates.RemoveAll(option => !UiScopeOption.Contains(ceiling, option.Scope));
+        if (candidates.Count == 0 || Service<IAccessEvaluator>() is not { } evaluator)
+            return [];
+        var decisions = await evaluator.LoadDecisionContextAsync(Actor, scope, [permission], Aborted);
+        var allowed = new List<UiScopeOption>(candidates.Count);
+        foreach (var option in candidates)
+            if ((await decisions.DecideAsync(permission, option.Resource, Aborted)).IsPermitted)
+                allowed.Add(option);
+        return allowed;
+    }
+
     protected static string Short(string id) => id.Length > 8 ? id[..8] : id;
 
     protected static string StatusToken(ConversationStatus status) => UiFormat.Status(status.Kind);
+}
+
+/// <summary>A grant-target choice of a UI form: its posted <see cref="Value"/>, label, grant scope and Access resource.</summary>
+public sealed record UiScopeOption(string Value, string Label, GrantScope Scope, AccessResource Resource)
+{
+    /// <summary>Whether <paramref name="container"/> covers <paramref name="candidate"/> (tenant ⊇ workspace ⊇ its teams and inboxes).</summary>
+    public static bool Contains(GrantScope container, GrantScope candidate) => container switch
+    {
+        TenantGrantScope => true,
+        WorkspaceGrantScope workspace => candidate switch
+        {
+            WorkspaceGrantScope other => other.Workspace == workspace.Workspace,
+            TeamGrantScope team => team.Workspace == workspace.Workspace,
+            InboxGrantScope inbox => inbox.Workspace == workspace.Workspace,
+            TenantGrantScope => false,
+        },
+        TeamGrantScope team => candidate is TeamGrantScope other && other.Workspace == team.Workspace && other.Team == team.Team,
+        InboxGrantScope inbox => candidate is InboxGrantScope other && other.Workspace == inbox.Workspace && other.Inbox == inbox.Inbox,
+    };
+
+    /// <summary>The posted value of <paramref name="scope"/> (<c>tenant</c>, <c>workspace</c>, <c>team:id</c> or <c>inbox:id</c>).</summary>
+    public static string ValueOf(GrantScope scope) => scope switch
+    {
+        TenantGrantScope => "tenant",
+        WorkspaceGrantScope => "workspace",
+        TeamGrantScope team => "team:" + team.Team.Value,
+        InboxGrantScope inbox => "inbox:" + inbox.Inbox.Value,
+    };
 }

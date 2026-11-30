@@ -170,20 +170,14 @@
                     <div class="tf-field">
                         <label class="tf-label" for="tf-fed-scope">Scope</label>
                         <select id="tf-fed-scope" name="scope" class="tf-select">
+                            @{ var federationScope = FederationScopeValue(); }
                             @if (CanManageTenant)
                             {
-                                <option value="tenant" selected="@(CreateFormValue("scope", "workspace") == "tenant")">Tenant</option>
+                                <option value="tenant" selected="@(federationScope == "tenant")">Tenant</option>
                             }
-                            <option value="workspace" selected="@(CreateFormValue("scope", "workspace") == "workspace")">Whole workspace</option>
-                            @foreach (var team in Teams)
+                            @foreach (var option in federationScopes)
                             {
-                                var optionValue = $"team:{team.Id.Value}";
-                                <option value="@optionValue" selected="@(CreateFormValue("scope", "workspace") == optionValue)">Team · @team.Name</option>
-                            }
-                            @foreach (var inbox in Inboxes)
-                            {
-                                var optionValue = $"inbox:{inbox.Inbox.Id.Value}";
-                                <option value="@optionValue" selected="@(CreateFormValue("scope", "workspace") == optionValue)">Inbox · @inbox.Inbox.Name</option>
+                                <option value="@option.Value" selected="@(federationScope == option.Value)">@option.Label</option>
                             }
                         </select>
                     </div>
@@ -300,6 +294,19 @@
         _ => string.Empty,
     };
 
+    /// <summary>Targets the viewer manages access on; an inbox- or team-scoped administrator never defaults to the whole workspace.</summary>
+    private IReadOnlyList<UiScopeOption> federationScopes = [];
+
+    private string? FederationScopeValue()
+    {
+        var posted = CreateFormValue("scope");
+        if (CanManageTenant && posted == "tenant")
+            return "tenant";
+        return federationScopes.FirstOrDefault(option => option.Value == posted)?.Value
+            ?? federationScopes.FirstOrDefault()?.Value
+            ?? (CanManageTenant ? "tenant" : null);
+    }
+
     protected override async Task OnInitializedAsync()
     {
         if (Service<IRoleFederationService>() is not { } federationService)
@@ -337,6 +344,7 @@
 
         if (tenantCheckTask is not null)
             CanManageTenant = tenantCheckTask.Result.Value is AccessCheckPassed;
+        federationScopes = await ScopeOptionsAsync(AccessPermissions.AccessManage);
 
         if (catalogTask.Result is TicketValue<FederatedRoleCatalog> catalogSuccess)
         {

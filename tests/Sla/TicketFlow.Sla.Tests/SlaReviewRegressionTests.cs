@@ -155,4 +155,38 @@ public sealed class SlaReviewRegressionTests
         var page = ((TicketValue<SlaRiskPage>)listed.Value!).Value;
         Assert.IsTrue(page.Items.Any(item => item.Conversation == new ConversationId("c-bad-tz")));
     }
+
+    [TestMethod]
+    public async Task BreachedBusinessClockRunningPastTheCalendarHorizonStillReadsCleanly()
+    {
+        using var fixture = await SlaFixture.CreateAsync(Friday);
+        await fixture.StartAsync("c-ancient");
+        await fixture.DispatchAsync();
+        AdvanceTo(fixture, Monday(14, 30));
+        await fixture.RunTimersAsync();
+
+        // Twelve years later the breached first-response clock is still running: more than the 3,660-day BusinessTimeBetween horizon.
+        AdvanceTo(fixture, Friday.AddYears(12));
+        var status = await fixture.InScopeAsync(services => services.GetRequiredService<ISlaService>().GetStatusAsync(fixture.Supervisor, new ConversationId("c-ancient")));
+        var view = ((TicketValue<SlaStatusView>)status.Value!).Value;
+        var firstResponse = view.Clocks.Single(clock => clock.Metric == SlaMetric.FirstResponse);
+        Assert.AreEqual(SlaClockState.Running, firstResponse.State);
+        Assert.IsTrue(firstResponse.Breached);
+        Assert.IsTrue(view.Breached);
+        // 12 years of Monday-Friday 09:00-17:00 is roughly 12 * 261 * 8 hours of business time; measured across horizon chunks.
+        Assert.IsGreaterThan(TimeSpan.FromHours(12 * 255 * 8), firstResponse.Elapsed);
+        Assert.IsLessThan(TimeSpan.FromHours(12 * 262 * 8), firstResponse.Elapsed);
+
+        var listed = await fixture.InScopeAsync(services => services.GetRequiredService<ISlaService>().ListAsync(fixture.Supervisor, new SlaRiskQuery(SlaRiskFilter.Breached)));
+        var page = ((TicketValue<SlaRiskPage>)listed.Value!).Value;
+        Assert.IsTrue(page.Items.Any(item => item.Conversation == new ConversationId("c-ancient")), "the risk page lists the ancient breached clock");
+        await fixture.RunTimersAsync();
+
+        // Absurd spans saturate instead of scanning unboundedly.
+        var calculator = new BusinessCalendarCalculator(SlaFixture.NewYork());
+        var time = SlaClockTime.Business(calculator);
+        var century = time.Between(Friday, Friday.AddYears(300));
+        Assert.IsLessThanOrEqualTo(TimeSpan.FromDays(3660 * SlaClockTime.MaximumBusinessChunks), century);
+        Assert.IsGreaterThan(TimeSpan.Zero, century);
+    }
 }

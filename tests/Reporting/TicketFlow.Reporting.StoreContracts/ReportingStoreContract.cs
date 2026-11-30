@@ -201,6 +201,55 @@ public static class ReportingStoreContract
         Assert.AreEqual(0, await store.CountBacklogAsync(scope, ReportFilter.None, DenyAllFilter.Instance));
     }
 
+    /// <summary>
+    /// The projection feed lists facts in projection order with a keyset cursor, so a fact projected after a consumer read the feed is
+    /// returned to it next even when it occurred earlier than everything already listed.
+    /// </summary>
+    public static async Task VerifyProjectionFeedAsync(IReportingStore primary, IReportingStore competing)
+    {
+        var scope = NewScope();
+        var other = NewScope();
+        var since = DateTimeOffset.UtcNow.AddHours(-1);
+        var first = Enumerable.Range(0, 5).Select(index => Count(ReportMetric.MessageReceived, Day.AddHours(10).AddMinutes(index))).ToList();
+        Assert.AreEqual("applied:1:5", W(await primary.ApplyAsync(scope, new ReportProjection(State(), first), null)));
+        Assert.AreEqual("applied:1:1", W(await primary.ApplyAsync(other, new ReportProjection(State(), [Count(ReportMetric.MessageReceived, Day.AddHours(10))]), null)));
+
+        var listed = new List<ProjectedReportFact>();
+        ReportFactCursor? after = null;
+        do
+        {
+            var page = await competing.ListProjectedFactsAsync(scope, new ReportFactFeedQuery(since, after, limit: 2), AllowAllFilter.Instance);
+            Assert.IsLessThanOrEqualTo(2, page.Items.Count);
+            listed.AddRange(page.Items);
+            after = page.Next ?? (page.Items.Count > 0 ? new ReportFactCursor(page.Items[^1].ProjectedAt, page.Items[^1].Fact.SourceId, page.Items[^1].Fact.Metric) : after);
+            if (page.Next is null)
+                break;
+        }
+        while (true);
+        CollectionAssert.AreEquivalent(first.Select(fact => fact.SourceId).ToArray(), listed.Select(item => item.Fact.SourceId).ToArray(), "the feed is confined to its scope");
+        for (var i = 1; i < listed.Count; i++)
+            Assert.IsLessThan(0, ReportFactQuery.Compare(listed[i - 1].ProjectedAt, listed[i - 1].Fact.SourceId, listed[i - 1].Fact.Metric,
+                listed[i].ProjectedAt, listed[i].Fact.SourceId, listed[i].Fact.Metric), "projection order");
+        Assert.IsTrue(listed.All(item => item.ProjectedAt >= since));
+
+        // A late projection carrying an earlier occurrence instant lands after the cursor, never behind it.
+        var late = Count(ReportMetric.MessageSent, Day.AddHours(9), conversation: "c-late");
+        Assert.AreEqual("applied:1:1", W(await primary.ApplyAsync(scope, new ReportProjection(State("c-late"), [late]), null)));
+        var next = await competing.ListProjectedFactsAsync(scope, new ReportFactFeedQuery(since, after, limit: 10), AllowAllFilter.Instance);
+        Assert.AreEqual(late.SourceId, next.Items.Single().Fact.SourceId);
+        Assert.AreEqual(late.OccurredAt, next.Items.Single().Fact.OccurredAt);
+        Assert.IsNull(next.Next);
+
+        // Replays never re-stamp an existing fact; filters and the lower bound apply.
+        Assert.AreEqual("applied:2:0", W(await primary.ApplyAsync(scope, new ReportProjection(State(sequence: 2), first), 1)));
+        var whole = await competing.ListProjectedFactsAsync(scope, new ReportFactFeedQuery(since, limit: 100), AllowAllFilter.Instance);
+        Assert.HasCount(6, whole.Items);
+        CollectionAssert.AreEqual(listed.Select(item => item.ProjectedAt).ToArray(), whole.Items.Take(5).Select(item => item.ProjectedAt).ToArray());
+        Assert.IsEmpty((await competing.ListProjectedFactsAsync(scope, new ReportFactFeedQuery(since, limit: 100), DenyAllFilter.Instance)).Items);
+        Assert.IsEmpty((await competing.ListProjectedFactsAsync(scope, new ReportFactFeedQuery(DateTimeOffset.UtcNow.AddHours(1), limit: 100), AllowAllFilter.Instance)).Items);
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new ReportFactFeedQuery(since, settle: TimeSpan.FromHours(2)));
+    }
+
     public static async Task VerifyRetentionAndRebuildAsync(IReportingStore store)
     {
         var scope = NewScope();

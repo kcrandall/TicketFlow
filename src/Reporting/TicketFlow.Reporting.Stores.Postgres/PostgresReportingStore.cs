@@ -304,6 +304,48 @@ public sealed class PostgresReportingStore : IReportingStore
         return new ReportFactPage(facts, more ? new ReportFactCursor(facts[^1].OccurredAt, facts[^1].SourceId, facts[^1].Metric) : null);
     }
 
+    public async Task<ReportFactFeedPage> ListProjectedFactsAsync(TicketScope scope, ReportFactFeedQuery query, AccessFilter filter, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(query);
+        ArgumentNullException.ThrowIfNull(filter);
+        var access = PostgresAccessFilterTranslator.Translate(filter, FactFilterColumns).OrDenyAll();
+        if (string.Equals(access.Sql, "FALSE", StringComparison.Ordinal))
+            return new ReportFactFeedPage([], null);
+        var where = new StringBuilder();
+        await using var command = source.CreateCommand();
+        AddScope(command, scope);
+        if (query.After is { } after)
+        {
+            where.Append(" AND (t.projected_at, t.source_id, t.metric) > (@after_at, @after_source, @after_metric)");
+            AddTime(command, "after_at", after.OccurredAt);
+            command.Parameters.Add(new NpgsqlParameter<Guid>("after_source", NpgsqlDbType.Uuid) { TypedValue = after.SourceId });
+            AddInt16(command, "after_metric", (short)after.Metric);
+        }
+        // projected_at is stamped at insert; a transaction can commit after rows with later stamps are visible, so only rows stamped at
+        // least `settle` ago (database clock) are read: anything older has committed, so the cursor never passes an invisible row.
+        command.CommandText = $"""
+            SELECT {FactColumnsR}, r.projected_at
+            FROM (SELECT t.*, NULL::jsonb AS no_attributes FROM tf_report_facts t
+                WHERE {ScopeKeyWhereT} AND t.projected_at >= @from AND t.projected_at < clock_timestamp() - @settle{where}) r
+            WHERE {access.Sql}
+            ORDER BY r.projected_at, r.source_id, r.metric
+            LIMIT {query.Limit + 1}
+            """;
+        foreach (var parameter in access.Parameters)
+            command.Parameters.Add(parameter);
+        AddTime(command, "from", query.ProjectedFrom);
+        command.Parameters.Add(new NpgsqlParameter<TimeSpan>("settle", NpgsqlDbType.Interval) { TypedValue = query.Settle });
+        var facts = new List<ProjectedReportFact>(Math.Min(query.Limit + 1, 64));
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                facts.Add(ReadProjectedFact(reader));
+        var more = facts.Count > query.Limit;
+        if (more)
+            facts.RemoveAt(facts.Count - 1);
+        return new ReportFactFeedPage(facts, more ? new ReportFactCursor(facts[^1].ProjectedAt, facts[^1].Fact.SourceId, facts[^1].Fact.Metric) : null);
+    }
+
     public async Task<int> PruneFactsAsync(DateTimeOffset olderThan, int limit, CancellationToken cancellationToken = default)
     {
         RequireLimit(limit);
@@ -660,6 +702,9 @@ public sealed class PostgresReportingStore : IReportingStore
             throw new InvalidOperationException("A stored reporting state is invalid or incompatible.", error);
         }
     }
+
+    private static ProjectedReportFact ReadProjectedFact(NpgsqlDataReader reader) =>
+        new(ReadFact(reader), ReportText.Instant(reader.GetFieldValue<DateTimeOffset>(12)));
 
     private static ReportFact ReadFact(NpgsqlDataReader reader)
     {

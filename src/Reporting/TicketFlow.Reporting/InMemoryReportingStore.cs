@@ -16,12 +16,16 @@ public sealed class InMemoryReportingStore : IReportingStore
     private readonly Dictionary<(TicketScope Scope, ConversationId Conversation), StoredReportConversation> states = [];
     private readonly Dictionary<(TicketScope Scope, Guid Source, ReportMetric Metric), ReportFact> facts = [];
     private readonly Dictionary<CellKey, CellValue> cells = [];
+    private readonly Dictionary<(TicketScope Scope, Guid Source, ReportMetric Metric), DateTimeOffset> projectedAt = [];
+    private readonly TimeProvider time;
+    private DateTimeOffset lastProjectedAt = DateTimeOffset.MinValue;
     private DateTimeOffset? factHorizon;
 
-    public InMemoryReportingStore(int maximumFacts = DefaultMaximumFacts)
+    public InMemoryReportingStore(int maximumFacts = DefaultMaximumFacts, TimeProvider? time = null)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(maximumFacts, 1);
         MaximumFacts = maximumFacts;
+        this.time = time ?? TimeProvider.System;
     }
 
     public int MaximumFacts { get; }
@@ -55,9 +59,13 @@ public sealed class InMemoryReportingStore : IReportingStore
                     inserted.Add(fact);
             if (facts.Count + inserted.Count > MaximumFacts)
                 return Task.FromResult<ReportWriteResult>(new ReportWriteRejected(ReportWriteRejection.CapacityExceeded));
+            // Every projection is atomic and immediately visible under the lock, so a strictly increasing projection instant per write
+            // keeps the projection feed gap-free without a settle delay.
+            var stamp = inserted.Count == 0 ? lastProjectedAt : NextProjectionInstant();
             foreach (var fact in inserted)
             {
                 facts[scope, fact.SourceId, fact.Metric] = fact;
+                projectedAt[(scope, fact.SourceId, fact.Metric)] = stamp;
                 AddCells(scope, fact);
             }
             var stored = new StoredReportConversation(scope, projection.State, (current?.Revision ?? 0) + 1);
@@ -210,6 +218,38 @@ public sealed class InMemoryReportingStore : IReportingStore
         return Task.FromResult(new ReportFactPage(page, more ? new ReportFactCursor(page[^1].OccurredAt, page[^1].SourceId, page[^1].Metric) : null));
     }
 
+    public Task<ReportFactFeedPage> ListProjectedFactsAsync(TicketScope scope, ReportFactFeedQuery query, AccessFilter filter, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(query);
+        ArgumentNullException.ThrowIfNull(filter);
+        cancellationToken.ThrowIfCancellationRequested();
+        List<ProjectedReportFact> page;
+        lock (gate)
+        {
+            var matches = new List<ProjectedReportFact>();
+            var after = query.After;
+            foreach (var (key, fact) in facts)
+            {
+                if (key.Scope != scope)
+                    continue;
+                var at = projectedAt[(key.Scope, key.Source, key.Metric)];
+                if (at < query.ProjectedFrom)
+                    continue;
+                if (after is not null && ReportFactQuery.Compare(at, fact.SourceId, fact.Metric, after.OccurredAt, after.SourceId, after.Metric) <= 0)
+                    continue;
+                if (AccessFilterEvaluator.Matches(filter, ReportResources.Fact(scope, fact)))
+                    matches.Add(new ProjectedReportFact(fact, at));
+            }
+            matches.Sort(static (left, right) => ReportFactQuery.Compare(left.ProjectedAt, left.Fact.SourceId, left.Fact.Metric, right.ProjectedAt, right.Fact.SourceId, right.Fact.Metric));
+            page = matches.GetRange(0, Math.Min(matches.Count, query.Limit + 1));
+        }
+        var more = page.Count > query.Limit;
+        if (more)
+            page.RemoveAt(page.Count - 1);
+        return Task.FromResult(new ReportFactFeedPage(page, more ? new ReportFactCursor(page[^1].ProjectedAt, page[^1].Fact.SourceId, page[^1].Fact.Metric) : null));
+    }
+
     public Task<int> PruneFactsAsync(DateTimeOffset olderThan, int limit, CancellationToken cancellationToken = default)
     {
         RequireLimit(limit);
@@ -220,7 +260,10 @@ public sealed class InMemoryReportingStore : IReportingStore
                 factHorizon = ReportText.Instant(olderThan);
             var doomed = facts.Where(pair => pair.Value.OccurredAt < olderThan).OrderBy(pair => pair.Value.OccurredAt).Take(limit).Select(pair => pair.Key).ToList();
             foreach (var key in doomed)
+            {
                 facts.Remove(key);
+                projectedAt.Remove(key);
+            }
             return Task.FromResult(doomed.Count);
         }
     }
@@ -274,6 +317,13 @@ public sealed class InMemoryReportingStore : IReportingStore
         if (!cells.TryGetValue(key, out var value))
             cells[key] = value = new CellValue();
         value.Add(fact.Value);
+    }
+
+    private DateTimeOffset NextProjectionInstant()
+    {
+        var now = ReportText.Instant(time.GetUtcNow());
+        lastProjectedAt = now > lastProjectedAt ? now : lastProjectedAt.AddTicks(10);
+        return lastProjectedAt;
     }
 
     private static void Require(ConversationId conversation)

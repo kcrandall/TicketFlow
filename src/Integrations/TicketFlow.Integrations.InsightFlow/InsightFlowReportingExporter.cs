@@ -11,7 +11,7 @@ namespace TicketFlow.Integrations.InsightFlow;
 public sealed record InsightFlowExportResult(int Exported, int Batches, bool HasMore, string? FailureCode = null, bool PermanentFailure = false, TimeSpan? RetryAfter = null);
 
 /// <summary>
-/// Exports reporting facts from <see cref="IReportingStore.ListFactsAsync"/> to InsightFlow over HTTP in InsightFlow's
+/// Exports reporting facts from <see cref="IReportingStore.ListProjectedFactsAsync"/> (projection order) to InsightFlow over HTTP in InsightFlow's
 /// <c>ClientTrackBatchRequest</c> wire format. Advances the checkpoint only after HTTP 2xx acknowledgement and automatically splits
 /// batches that exceed <see cref="InsightFlowExportOptions.MaximumPayloadBytes"/> or receive HTTP 413.
 /// </summary>
@@ -42,40 +42,35 @@ public sealed class InsightFlowReportingExporter : IDisposable
         client = new HttpClient(handler ?? new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false, PooledConnectionLifetime = TimeSpan.FromMinutes(5) }) { Timeout = this.options.Timeout };
     }
 
-    /// <summary>Reads up to one page of facts for <paramref name="scope"/>, exports them, and advances the checkpoint on success.</summary>
+    /// <summary>
+    /// Reads up to one page of the projection feed for <paramref name="scope"/>, exports it, and advances the checkpoint on success.
+    /// The checkpoint follows projection order (<see cref="IReportingStore.ListProjectedFactsAsync"/>), never event time: the projector
+    /// consumes the outbox asynchronously and stores facts at their original timeline instant, so a fact projected after an export run
+    /// can carry an earlier occurrence instant than anything already exported. An empty page leaves the checkpoint untouched.
+    /// </summary>
     public async Task<InsightFlowExportResult> ExportOnceAsync(TicketScope scope, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(scope);
         var now = time.GetUtcNow().ToUniversalTime();
         var existing = await checkpoints.GetAsync(scope, cancellationToken).ConfigureAwait(false);
         var from = existing?.From ?? now - options.InitialLookback;
-        var to = now;
-        if (to - from > ReportFactQuery.MaximumRange)
-            to = from + ReportFactQuery.MaximumRange;
-        if (to <= from)
+        var query = new ReportFactFeedQuery(from, existing?.Cursor, options.BatchSize, options.ProjectionSettleDelay);
+        var page = await reporting.ListProjectedFactsAsync(scope, query, AllowAllFilter.Instance, cancellationToken).ConfigureAwait(false);
+        if (page.Items.Count == 0)
             return new InsightFlowExportResult(0, 0, false);
 
-        var query = new ReportFactQuery(from, to, ReportFilter.None, options.BatchSize, existing?.Cursor);
-        var page = await reporting.ListFactsAsync(scope, query, AllowAllFilter.Instance, cancellationToken).ConfigureAwait(false);
-        if (page.Items.Count == 0)
-        {
-            // Advance the lower window bound to `to` when caught up so ranges stay within ReportFactQuery.MaximumRange.
-            var advanced = new InsightFlowExportCheckpoint(to, null, existing?.TotalExported ?? 0, now);
-            await checkpoints.SetAsync(scope, advanced, existing, cancellationToken).ConfigureAwait(false);
-            return new InsightFlowExportResult(0, 0, to < now);
-        }
-
-        var (batches, failureCode, permanent, retryAfter) = await SendWithSplitAsync(scope, page.Items, 0, page.Items.Count, cancellationToken).ConfigureAwait(false);
+        var facts = new ReportFact[page.Items.Count];
+        for (var i = 0; i < facts.Length; i++)
+            facts[i] = page.Items[i].Fact;
+        var (batches, failureCode, permanent, retryAfter) = await SendWithSplitAsync(scope, facts, 0, facts.Length, cancellationToken).ConfigureAwait(false);
         if (failureCode is not null)
             return new InsightFlowExportResult(0, batches, true, failureCode, permanent, retryAfter);
 
         var last = page.Items[^1];
-        var nextCheckpoint = page.Next is not null
-            ? new InsightFlowExportCheckpoint(from, page.Next, (existing?.TotalExported ?? 0) + page.Items.Count, now)
-            : new InsightFlowExportCheckpoint(last.OccurredAt, new ReportFactCursor(last.OccurredAt, last.SourceId, last.Metric),
-                (existing?.TotalExported ?? 0) + page.Items.Count, now);
+        var nextCheckpoint = new InsightFlowExportCheckpoint(last.ProjectedAt, new ReportFactCursor(last.ProjectedAt, last.Fact.SourceId, last.Fact.Metric),
+            (existing?.TotalExported ?? 0) + facts.Length, now);
         await checkpoints.SetAsync(scope, nextCheckpoint, existing, cancellationToken).ConfigureAwait(false);
-        return new InsightFlowExportResult(page.Items.Count, batches, page.Next is not null || to < now);
+        return new InsightFlowExportResult(facts.Length, batches, page.Next is not null);
     }
 
     private async Task<(int Batches, string? FailureCode, bool Permanent, TimeSpan? RetryAfter)> SendWithSplitAsync(TicketScope scope, IReadOnlyList<ReportFact> facts,

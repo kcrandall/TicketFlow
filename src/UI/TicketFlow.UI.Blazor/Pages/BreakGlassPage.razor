@@ -6,7 +6,7 @@
 
 <AccessGate Denied="Denied">
 <div class="tf-grid tf-grid--wide-narrow">
-    @if (canActivate)
+    @if (canActivate && activationScopes.Count > 0)
     {
         <div class="tf-card">
             <div class="tf-card__header"><div><div class="tf-card__title">Activate break-glass</div><div class="tf-card__description">Requires <span class="tf-code">access:break-glass</span>. Roles with administrative permissions are not allowed.</div></div></div>
@@ -19,9 +19,7 @@
                             <select id="tf-b-duration" name="minutes" class="tf-select"><option value="30">30 minutes</option><option value="60" selected>1 hour</option><option value="120">2 hours</option><option value="240">4 hours</option></select></div>
                         <div class="tf-field"><label class="tf-label" for="tf-b-scope">Scope</label>
                             <select id="tf-b-scope" name="scope" class="tf-select">
-                                <option value="workspace">Whole workspace</option>
-                                @foreach (var team in Teams) { <option value="team:@team.Id.Value">Team · @team.Name</option> }
-                                @foreach (var inbox in Inboxes) { <option value="inbox:@inbox.Inbox.Id.Value">Inbox · @inbox.Inbox.Name</option> }
+                                @foreach (var option in activationScopes) { <option value="@option.Value" selected="@(option.Value == selectedScope)">@option.Label</option> }
                             </select></div>
                         <div class="tf-field tf-field--full"><label class="tf-label" for="tf-b-why">Justification</label><textarea id="tf-b-why" name="justification" class="tf-textarea" required minlength="10" maxlength="1024" placeholder="Incident INC-2291: customer data needed to restore bookings">@Session.FormValue("justification", null)</textarea></div>
                     </div>
@@ -31,18 +29,27 @@
         </div>
     }
     <div class="tf-card">
-        <div class="tf-card__header"><div class="tf-card__title">Active elevations</div></div>
+        <div class="tf-card__header"><div><div class="tf-card__title">Active elevations</div>
+            @if (listing == ElevationListing.Own)
+            {
+                <div class="tf-card__description">Your own elevations. Listing everyone's requires <span class="tf-code">access:manage</span>.</div>
+            }
+        </div></div>
         <div class="tf-card__content tf-stack tf-stack--sm">
             @foreach (var grant in active)
             {
-                <div class="tf-row tf-row--between">
-                    <span>@SubjectLabel(grant.Grant.Subject) · @grant.Grant.Role.Value</span>
+                <div class="tf-row tf-row--between" data-break-glass-grant="@grant.Grant.Id.Value">
+                    <span>@SubjectLabel(grant.Grant.Subject) · @grant.Grant.Role.Value · @ScopeLabel(grant.Grant.Scope)</span>
                     <span class="tf-badge tf-badge--warning">until @UiFormat.Short(grant.Grant.ValidUntil)</span>
                 </div>
             }
-            @if (active.Count == 0)
+            @if (listing == ElevationListing.Unavailable)
             {
-                <div class="tf-small tf-muted">No active break-glass grants.</div>
+                <div class="tf-small tf-muted" data-break-glass-unavailable>Active elevations are not available to you here.</div>
+            }
+            else if (active.Count == 0)
+            {
+                <div class="tf-small tf-muted">@(listing == ElevationListing.Own ? "You have no active break-glass grants." : "No active break-glass grants.")</div>
             }
         </div>
     </div>
@@ -50,8 +57,25 @@
 </AccessGate>
 
 @code {
+    private const int ListedPerTarget = 200;
+
+    private enum ElevationListing
+    {
+        /// <summary>Every break-glass grant on the targets the viewer manages access on.</summary>
+        Managed,
+
+        /// <summary>Only the viewer's own break-glass grants (no access:manage anywhere).</summary>
+        Own,
+
+        /// <summary>Listing was refused or is not configured: never claim there are none.</summary>
+        Unavailable,
+    }
+
     private List<AccessRole> roles = [];
     private readonly List<StoredAccessGrant> active = [];
+    private IReadOnlyList<UiScopeOption> activationScopes = [];
+    private string? selectedScope;
+    private ElevationListing listing = ElevationListing.Unavailable;
     private bool canActivate;
 
     private static bool IsEligibleBreakGlassRole(AccessRole role) =>
@@ -68,6 +92,14 @@
         _ => "—",
     };
 
+    private string ScopeLabel(GrantScope scope) => scope switch
+    {
+        WorkspaceGrantScope => "Workspace",
+        TeamGrantScope team => "Team · " + TeamName(team.Team),
+        InboxGrantScope inbox => "Inbox · " + InboxName(inbox.Inbox),
+        _ => "Tenant",
+    };
+
     protected override async Task OnInitializedAsync()
     {
         canActivate = Session.Can(AccessPermissions.AccessBreakGlass);
@@ -79,14 +111,59 @@
         }
         await LoadWorkspaceAsync();
         roles = [.. BuiltInRoles.All.Where(IsEligibleBreakGlassRole)];
-        // Activation is decided by the administrator (access:break-glass); listings below need access:manage and are optional here.
+        // Activation targets: only where the viewer may break glass (an inbox responder never defaults to the whole workspace).
+        if (canActivate)
+        {
+            activationScopes = await ScopeOptionsAsync(AccessPermissions.AccessBreakGlass);
+            var posted = Session.FormValue("scope", null);
+            selectedScope = activationScopes.FirstOrDefault(option => option.Value == posted)?.Value ?? activationScopes.FirstOrDefault()?.Value;
+        }
+        // Activation is decided by the administrator (access:break-glass); listings below need access:manage on each target.
         if (Service<IAccessAdministrator>() is { } administrator)
         {
             if (await administrator.ListRolesAsync(Actor, Aborted) is TicketValue<IReadOnlyList<AccessRoleListing>> custom)
                 roles.AddRange(custom.Value.Where(item => item.Revision is not null).Select(item => item.Role).Where(IsEligibleBreakGlassRole));
-            if (await administrator.ListGrantsAsync(Actor, new WorkspaceGrantScope(Session.Scope.WorkspaceId), AccessLimits.MaximumTargetPage, null, Aborted) is TicketValue<IReadOnlyList<StoredAccessGrant>> listed)
-                active.AddRange(listed.Value.Where(grant => grant.Grant.Kind == GrantKind.BreakGlass && grant.Grant.ValidUntil > Now));
+            await ListElevationsAsync(administrator);
         }
         await Session.LoadUsersAsync(active.Select(grant => grant.Grant.Subject.Value is UserId user ? (UserId?)user : null));
+    }
+
+    /// <summary>
+    /// Active break-glass grants on the workspace and on every listed team and inbox the viewer manages access on (store-filtered, one
+    /// bounded page per target), plus the viewer's own active elevations when they may break glass (as the MCP listing does).
+    /// </summary>
+    private async Task ListElevationsAsync(IAccessAdministrator administrator)
+    {
+        var managed = await ScopeOptionsAsync(AccessPermissions.AccessManage);
+        var seen = new HashSet<GrantId>();
+        var anyListed = false;
+        foreach (var option in managed)
+            if (await administrator.ListBreakGlassGrantsAsync(Actor, option.Scope, ListedPerTarget, null, Now, Aborted) is TicketValue<IReadOnlyList<StoredAccessGrant>> listed)
+            {
+                anyListed = true;
+                foreach (var grant in listed.Value)
+                    if (seen.Add(grant.Grant.Id))
+                        active.Add(grant);
+            }
+        if (anyListed)
+            listing = ElevationListing.Managed;
+        // Responders always see their own elevations, including on targets they do not manage access on.
+        if (!canActivate || Service<IAccessGrantStore>() is not { } grantStore)
+            return;
+        GrantSubject[] subjects = Actor switch
+        {
+            UserPrincipal user => [user.UserId, .. user.Teams.Select(static team => (GrantSubject)team)],
+            ApiClientPrincipal client => [client.ClientId],
+            _ => [],
+        };
+        if (subjects.Length == 0)
+            return;
+        var workspace = Session.Scope.WorkspaceId;
+        var own = await grantStore.ListForSubjectsAsync(AccessPartition.From(Session.Scope), workspace, subjects, Aborted);
+        active.AddRange(own
+            .Where(grant => grant.Grant.Kind == GrantKind.BreakGlass && grant.Grant.IsValidAt(Now) && grant.Grant.Workspace == workspace && seen.Add(grant.Grant.Id))
+            .OrderBy(grant => grant.Grant.Id.Value, StringComparer.Ordinal));
+        if (!anyListed)
+            listing = ElevationListing.Own;
     }
 }

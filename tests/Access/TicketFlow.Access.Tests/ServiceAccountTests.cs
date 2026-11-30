@@ -12,6 +12,44 @@ public sealed partial class ServiceAccountTests
     private static partial Regex ApiKeyFormatRegex();
 
     [TestMethod]
+    public async Task GrantsForAServiceAccountNeverReachBeyondItsOwnScope()
+    {
+        using var fixture = AccessFixture.Create();
+        var service = fixture.Provider.CreateScope().ServiceProvider.GetRequiredService<IServiceAccountService>();
+        var owner = fixture.User("owner");
+        await fixture.GrantAsync(owner.UserId, BuiltInRoles.Owner, TenantGrantScope.Instance);
+        var inbox = new InboxGrantScope(fixture.Scope.WorkspaceId, new InboxId("billing"));
+        var clientId = new ApiClientId("inbox-bot");
+        Assert.IsTrue((await service.CreateServiceAccountAsync(owner, new ServiceAccount(clientId, fixture.Partition, inbox, "Inbox Bot"))).IsSuccess);
+
+        AccessGrant For(string id, GrantScope scope, GrantEffect effect = GrantEffect.Allow) => new(new GrantId(id), fixture.Partition, clientId, BuiltInRoles.Viewer.Id, scope, effect);
+        foreach (var (id, broader) in new (string, GrantScope)[]
+        {
+            ("sa-g-workspace", fixture.Workspace),
+            ("sa-g-tenant", TenantGrantScope.Instance),
+            ("sa-g-sibling-inbox", new InboxGrantScope(fixture.Scope.WorkspaceId, new InboxId("sales"))),
+            ("sa-g-team", new TeamGrantScope(fixture.Scope.WorkspaceId, new TeamId("tier1"))),
+        })
+        {
+            var refused = await fixture.Admin.CreateGrantAsync(owner, For(id, broader));
+            Assert.IsTrue(refused.TryGetValue(out TicketFailure failure), id);
+            Assert.AreEqual(TicketFailureKind.Invalid, failure.Kind, id);
+            Assert.IsNull(await fixture.Grants.GetAsync(fixture.Partition, new GrantId(id)), id);
+        }
+        Assert.IsTrue((await fixture.Admin.CreateGrantAsync(owner, For("sa-g-workspace-deny", fixture.Workspace, GrantEffect.Deny))).TryGetValue(out TicketFailure _),
+            "deny grants are held to the same ceiling");
+        Assert.IsTrue((await fixture.Admin.CreateGrantAsync(owner, For("sa-g-inbox", inbox))).IsSuccess, "a grant within the account's own scope is allowed");
+
+        // Updates cannot widen an existing grant past the ceiling either.
+        var widened = await fixture.Admin.UpdateGrantAsync(owner, For("sa-g-inbox", fixture.Workspace), 1);
+        Assert.IsTrue(widened.TryGetValue(out TicketFailure widenFailure));
+        Assert.AreEqual(TicketFailureKind.Invalid, widenFailure.Kind);
+
+        // API clients without a registered service account keep the plain grant rules.
+        Assert.IsTrue((await fixture.Admin.CreateGrantAsync(owner, new AccessGrant(new GrantId("plain-client"), fixture.Partition, new ApiClientId("unregistered"), BuiltInRoles.Viewer.Id, fixture.Workspace))).IsSuccess);
+    }
+
+    [TestMethod]
     public async Task ServiceAccountLifecycleAndApiKeyAuthenticationWorkEndToEnd()
     {
         using var fixture = AccessFixture.Create();

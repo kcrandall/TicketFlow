@@ -20,12 +20,36 @@ public sealed class SlaClockTime
     /// <summary>The calculator, or <see langword="null"/> for calendar time.</summary>
     public BusinessCalendarCalculator? Calculator => calculator;
 
-    /// <summary>Measured time in [<paramref name="from"/>, <paramref name="to"/>); zero when <paramref name="to"/> precedes <paramref name="from"/>.</summary>
+    /// <summary>
+    /// Most <see cref="BusinessCalendarCalculator.MaximumHorizon"/>-sized chunks one business-time measurement scans (about a century of
+    /// wall-clock time); longer spans saturate at the time measured over those chunks.
+    /// </summary>
+    public const int MaximumBusinessChunks = 10;
+
+    /// <summary>
+    /// Measured time in [<paramref name="from"/>, <paramref name="to"/>); zero when <paramref name="to"/> precedes <paramref name="from"/>.
+    /// Business-time spans beyond the calculator horizon (a clock left running for more than ten years, typically long breached) are
+    /// measured in horizon-sized chunks, at most <see cref="MaximumBusinessChunks"/>; past that the result saturates at the time
+    /// measured so far, which is far beyond any SLA target, so reads never fail and stay bounded.
+    /// </summary>
     public TimeSpan Between(DateTimeOffset from, DateTimeOffset to)
     {
         if (to <= from)
             return TimeSpan.Zero;
-        return calculator is null ? to - from : calculator.BusinessTimeBetween(from, to);
+        if (calculator is null)
+            return to - from;
+        var horizon = BusinessCalendarCalculator.MaximumHorizon;
+        if (to - from <= horizon)
+            return calculator.BusinessTimeBetween(from, to);
+        var total = TimeSpan.Zero;
+        var cursor = from;
+        for (var chunk = 0; chunk < MaximumBusinessChunks && cursor < to; chunk++)
+        {
+            var end = to - cursor > horizon ? cursor + horizon : to;
+            total += calculator.BusinessTimeBetween(cursor, end);
+            cursor = end;
+        }
+        return total;
     }
 
     /// <summary>The earliest instant at which <paramref name="duration"/> of measured time has accumulated since <paramref name="from"/>, or <see langword="null"/> beyond the calculator horizon.</summary>

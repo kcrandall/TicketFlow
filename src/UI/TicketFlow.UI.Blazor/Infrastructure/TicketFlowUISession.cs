@@ -268,9 +268,8 @@ public sealed class TicketFlowUISession
         ITicketFlowPrincipalResolver? ticketFlowResolver,
         IAccessPrincipalResolver? accessResolver)
     {
-        if (accessResolver is not null && IsTicketFlowApiKey(http.User))
-            return await accessResolver.ResolveAsync(http.User, scope, http.RequestAborted).ConfigureAwait(false);
-
+        // A configured host resolver is authoritative for every caller, including native TicketFlow API keys, matching the
+        // MCP and HTTP endpoint resolution order: a host refusal (null) must never be bypassed by the built-in claims resolver.
         var hasConfiguredHostResolver = ticketFlowResolver is not null
             && (ticketFlowResolver is not OptionsTicketFlowPrincipalResolver
                 || http.RequestServices.GetService<IOptions<TicketFlowEndpointOptions>>()?.Value.ResolvePrincipal is not null);
@@ -317,11 +316,6 @@ public sealed class TicketFlowUISession
             _ => principal,
         };
     }
-
-    private static bool IsTicketFlowApiKey(ClaimsPrincipal user) =>
-        user.Identity is { IsAuthenticated: true } identity
-        && string.Equals(identity.AuthenticationType, "ApiKey", StringComparison.Ordinal)
-        && user.HasClaim(static c => string.Equals(c.Type, "api_key_id", StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(c.Value));
 
     private static AccessPartition? PartitionFromClaims(ClaimsPrincipal user)
     {

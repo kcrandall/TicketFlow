@@ -337,6 +337,47 @@ public sealed class AccessToolTests
     }
 
     [TestMethod]
+    public async Task ListBreakGlassReturnsBoundedPagesWithACursor()
+    {
+        await using var host = await McpTestHost.CreateAsync(features: false);
+        var now = DateTimeOffset.UtcNow;
+        await using (var scope = host.Services.CreateAsyncScope())
+        {
+            var grants = scope.ServiceProvider.GetRequiredService<IAccessGrantStore>();
+            var partition = AccessPartition.From(host.Scope);
+            var target = new WorkspaceGrantScope(host.Scope.WorkspaceId);
+            for (var i = 0; i < 5; i++)
+                await grants.CreateAsync(new AccessGrant(new GrantId($"bg-{i:D2}"), partition, new UserId($"responder-{i}"), BuiltInRoles.Supervisor.Id, target,
+                    validFrom: now.AddMinutes(-1), validUntil: now.AddHours(1), justification: "Incident 2020 paging check", kind: GrantKind.BreakGlass));
+            await grants.CreateAsync(new AccessGrant(new GrantId("bg-02-expired"), partition, new UserId("responder-x"), BuiltInRoles.Supervisor.Id, target,
+                validFrom: now.AddHours(-3), validUntil: now.AddHours(-2), justification: "Incident 2020 paging check", kind: GrantKind.BreakGlass));
+        }
+
+        var seen = new List<string?>();
+        string? cursor = null;
+        var pages = 0;
+        do
+        {
+            var (failed, page) = await host.CallAsync("access_list_break_glass", new Dictionary<string, object?> { ["limit"] = 2, ["cursor"] = cursor }, user: "owner");
+            Assert.IsFalse(failed, page.GetRawText());
+            var items = page.GetProperty("items").EnumerateArray().Select(item => item.GetProperty("id").GetString()).ToList();
+            Assert.IsLessThanOrEqualTo(2, items.Count);
+            seen.AddRange(items);
+            cursor = page.TryGetProperty("next", out var next) && next.ValueKind == System.Text.Json.JsonValueKind.String ? next.GetString() : null;
+            pages++;
+        }
+        while (cursor is not null && pages < 10);
+        CollectionAssert.AreEqual(new[] { "bg-00", "bg-01", "bg-02", "bg-03", "bg-04" }, seen, "expired grants are filtered by the store and pages never overlap");
+        Assert.AreEqual(3, pages);
+
+        var (withExpiredFailed, withExpired) = await host.CallAsync("access_list_break_glass", new Dictionary<string, object?> { ["includeExpired"] = true, ["limit"] = 200 }, user: "owner");
+        Assert.IsFalse(withExpiredFailed, withExpired.GetRawText());
+        Assert.AreEqual(6, withExpired.GetProperty("items").GetArrayLength());
+        var (tooLargeFailed, _) = await host.CallAsync("access_list_break_glass", new Dictionary<string, object?> { ["limit"] = 5000 }, user: "owner");
+        Assert.IsTrue(tooLargeFailed, "page sizes are bounded");
+    }
+
+    [TestMethod]
     public async Task SingleIdAccessToolsReturnOpaqueNotFoundForCrossWorkspaceAndTenantRecordsAndHideForbiddenDetails()
     {
         await using var host = await McpTestHost.CreateAsync(features: false);

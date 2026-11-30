@@ -119,14 +119,23 @@ public sealed class InMemoryContactLinkingStore : IContactLinkingStore
                 result = new StoreConflict(existing.Revision);
             else if (!SameIdentity(existing.Suggestion, suggestion))
                 throw new ArgumentException("A suggestion's pair, evidence and creation fields are immutable.", nameof(suggestion));
-            else if (suggestion.Status == ContactLinkSuggestionStatus.Pending && existing.Suggestion.Status != ContactLinkSuggestionStatus.Pending)
+            else if (suggestion.Status == ContactLinkSuggestionStatus.Pending && existing.Suggestion.Status != ContactLinkSuggestionStatus.Pending
+                && !IContactLinkingStore.IsAcceptanceClaim(existing.Suggestion))
                 throw new ArgumentException("A decided suggestion cannot become pending again.", nameof(suggestion));
+            else if (suggestion.Status == ContactLinkSuggestionStatus.Pending && existing.Suggestion.Status != ContactLinkSuggestionStatus.Pending
+                && bucket.PendingByPair.ContainsKey((suggestion.Candidate, suggestion.Account)))
+                result = new StoreConflict(existing.Revision);
+            else if (suggestion.Status == ContactLinkSuggestionStatus.Pending && existing.Suggestion.Status != ContactLinkSuggestionStatus.Pending
+                && bucket.PendingByPair.Count >= IContactLinkingStore.MaximumPendingSuggestions)
+                result = new StoreRejected<ContactWriteRejection>(ContactWriteRejection.CapacityExceeded);
             else
             {
                 var stored = new StoredContactLinkSuggestion(scope, suggestion, checked(existing.Revision + 1));
                 bucket.ById[suggestion.Id] = stored;
                 if (existing.Suggestion.Status == ContactLinkSuggestionStatus.Pending && suggestion.Status != ContactLinkSuggestionStatus.Pending)
                     bucket.PendingByPair.Remove((suggestion.Candidate, suggestion.Account));
+                else if (existing.Suggestion.Status != ContactLinkSuggestionStatus.Pending && suggestion.Status == ContactLinkSuggestionStatus.Pending)
+                    bucket.PendingByPair[(suggestion.Candidate, suggestion.Account)] = suggestion.Id;
                 result = new StoreApplied<StoredContactLinkSuggestion>(stored);
             }
             return Task.FromResult(result);

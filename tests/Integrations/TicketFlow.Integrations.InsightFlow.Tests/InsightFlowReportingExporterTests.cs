@@ -96,6 +96,51 @@ public sealed class InsightFlowReportingExporterTests
     }
 
     [TestMethod]
+    public async Task LateProjectedFactWithEarlierEventTimeIsExportedOnTheNextRun()
+    {
+        var noon = new DateTimeOffset(2026, 6, 1, 12, 0, 0, TimeSpan.Zero);
+        var clock = TestClock.Create(noon);
+        var store = new InMemoryReportingStore(time: clock);
+        var checkpoints = new InMemoryInsightFlowExportCheckpointStore();
+        var handler = new ScriptedHandler((_, _) => new HttpResponseMessage(HttpStatusCode.OK));
+        using var exporter = new InsightFlowReportingExporter(store, checkpoints, Options.Create(OptionsFor()), clock, handler);
+
+        // 12:00: the exporter polls an empty window; the checkpoint must not move past facts the projector has yet to commit.
+        var empty = await exporter.ExportOnceAsync(FactScope);
+        Assert.AreEqual((0, false), (empty.Exported, empty.HasMore));
+        Assert.IsNull(await checkpoints.GetAsync(FactScope));
+
+        // 12:00:30: the asynchronous projector commits a fact stamped with its original timeline instant, 11:59.
+        clock.Advance(TimeSpan.FromSeconds(30));
+        var conv = new ConversationId("late");
+        var occurred = noon.AddMinutes(-1);
+        var dims = new ReportDimensions(new InboxId("email"), new TeamId("billing"), new UserId("ann"), "email", ConversationPriority.High, []);
+        var state = new ReportConversationState(conv, dims.Inbox, dims.Channel, occurred, ConversationStatusKind.Open, dims.Agent, dims.Team, dims.Priority, dims.Labels, null, null, 0, 1);
+        var late = new ReportFact(ReportFactIds.Created(FactScope, conv), ReportMetric.ConversationCreated, conv, occurred, dims);
+        await store.ApplyAsync(FactScope, new ReportProjection(state, [late]), null);
+
+        // 12:05: the next run exports the 11:59 fact, once.
+        clock.Advance(TimeSpan.FromMinutes(4.5));
+        var exported = await exporter.ExportOnceAsync(FactScope);
+        Assert.AreEqual(1, exported.Exported);
+        var sent = handler.Requests.Single().Body.RootElement.GetProperty("events");
+        Assert.AreEqual("late", sent[0].GetProperty("properties").GetProperty("conversation_id").GetString());
+        Assert.AreEqual(1, (await checkpoints.GetAsync(FactScope))!.TotalExported);
+        Assert.AreEqual(0, (await exporter.ExportOnceAsync(FactScope)).Exported);
+        Assert.HasCount(1, handler.Requests, "exported facts are never sent twice");
+
+        // An even later projection of an even earlier fact is still picked up after the checkpoint.
+        clock.Advance(TimeSpan.FromMinutes(1));
+        var older = new ConversationId("older");
+        var olderState = new ReportConversationState(older, dims.Inbox, dims.Channel, noon.AddHours(-3), ConversationStatusKind.Open, dims.Agent, dims.Team, dims.Priority, dims.Labels,
+            null, null, 0, 1);
+        await store.ApplyAsync(FactScope, new ReportProjection(olderState,
+            [new ReportFact(ReportFactIds.Created(FactScope, older), ReportMetric.ConversationCreated, older, noon.AddHours(-3), dims)]), null);
+        Assert.AreEqual(1, (await exporter.ExportOnceAsync(FactScope)).Exported);
+        Assert.AreEqual(2, (await checkpoints.GetAsync(FactScope))!.TotalExported);
+    }
+
+    [TestMethod]
     public async Task CheckpointsAdvanceAcrossPagesAndHoldOnFailure()
     {
         var clock = TestClock.Create(Start.AddHours(1));

@@ -71,6 +71,9 @@ public sealed class ContactLinkingTests
         var store = new InMemoryContactLinkingStore(contacts);
         await ContactLinkingStoreContract.VerifyPolicyAsync(store, store);
         await ContactLinkingStoreContract.VerifySuggestionsAsync(contacts, store, store);
+        var claimContacts = new InMemoryContactStore();
+        var claimStore = new InMemoryContactLinkingStore(claimContacts);
+        await ContactLinkingStoreContract.VerifyClaimReleaseAsync(claimContacts, claimStore, claimStore);
         var pruneContacts = new InMemoryContactStore();
         await ContactLinkingStoreContract.VerifyPruneAsync(pruneContacts, new InMemoryContactLinkingStore(pruneContacts));
     }
@@ -486,6 +489,126 @@ public sealed class ContactLinkingReviewTests
         CollectionAssert.AreEqual(new[] { ContactChangeKind.Created, ContactChangeKind.IdentityLinked, ContactChangeKind.Updated, ContactChangeKind.IdentityUnlinked },
             log.Select(change => change.Event.Kind).ToArray());
         Assert.IsTrue(log.All(change => change.Event.Contact == created.Contact.Id));
+    }
+
+    private static async Task<(ContactFixture Fixture, PausingLinkingStore Store, ContactLinkSuggestionView View)> PendingSuggestionAsync()
+    {
+        PausingLinkingStore? pausing = null;
+        var fixture = await ContactFixture.CreateAsync(configure: services =>
+            services.AddSingleton<IContactLinkingStore>(provider => pausing = new PausingLinkingStore(new InMemoryContactLinkingStore(provider.GetRequiredService<IContactStore>()))));
+        Assert.AreEqual("applied", ContactFixture.Describe(await fixture.Linking.SetPolicyAsync(fixture.Owner, LinkingSuggest.Instance, null)));
+        var email = ContactFixture.Email("race@example.com");
+        await fixture.CreateAsync("widget-race", identities: [fixture.Claimed(email)]);
+        Assert.IsInstanceOfType<CustomerResolved>((await fixture.Linking.ResolveCustomerAsync(fixture.Portal, new CustomerResolveRequest(Account, "acme-login", [new CustomerClaim(email, true)]))).Value);
+        var view = ContactFixture.Applied(await fixture.Linking.ListSuggestionsAsync(fixture.Owner, new ContactLinkSuggestionQuery())).Suggestions.Single();
+        return (fixture, pausing!, view);
+    }
+
+    [TestMethod]
+    public async Task RejectionThatWinsTheRaceRefusesTheConcurrentAcceptanceWithoutMerging()
+    {
+        var (fixture, pausing, view) = await PendingSuggestionAsync();
+        using var _ = fixture;
+        TicketResult<ContactLinkSuggestionView, ContactRefused>? rejected = null;
+        // The acceptance has read the pending revision; the rejection commits right before the acceptance's first suggestion write.
+        pausing.BeforeNextUpdate = async () => rejected = await fixture.Linking.RejectSuggestionAsync(fixture.Owner, view.Id, view.Revision);
+
+        var accepted = await fixture.Linking.AcceptSuggestionAsync(fixture.Owner, view.Id, view.Revision);
+
+        Assert.AreEqual(ContactLinkSuggestionStatus.Rejected, ContactFixture.Applied(rejected!.Value).Status);
+        var refused = Assert.IsInstanceOfType<ContactRefused>(accepted.Value, "the losing acceptance gets an explicit refusal, never an accepted result");
+        Assert.AreEqual(ContactRefusal.Conflict, refused.Reason);
+        Assert.AreEqual(2L, refused.CurrentRevision);
+        Assert.IsNull((await fixture.Store.GetAsync(fixture.Scope, new ContactId("widget-race")))!.Contact.MergedInto, "no merge runs once the rejection won");
+        var stored = await fixture.LinkingStore.GetSuggestionAsync(fixture.Scope, view.Id);
+        Assert.AreEqual(ContactLinkSuggestionStatus.Rejected, stored!.Suggestion.Status);
+        Assert.IsFalse(fixture.Store.AuditEvents.Any(item => item.Kind == ContactAuditKind.LinkSuggestionAccepted));
+    }
+
+    [TestMethod]
+    public async Task AcceptanceThatWinsTheRaceRefusesTheConcurrentRejection()
+    {
+        var (fixture, pausing, view) = await PendingSuggestionAsync();
+        using var _ = fixture;
+        ContactLinkSuggestionAcceptResult? accepted = null;
+        // The rejection has read the pending revision; the whole acceptance (claim, merge, record) commits before its write.
+        pausing.BeforeNextUpdate = async () => accepted = await fixture.Linking.AcceptSuggestionAsync(fixture.Owner, view.Id, view.Revision);
+
+        var rejected = await fixture.Linking.RejectSuggestionAsync(fixture.Owner, view.Id, view.Revision);
+
+        var won = Assert.IsInstanceOfType<ContactLinkSuggestionAccepted>(accepted!.Value.Value);
+        Assert.AreEqual(ContactLinkSuggestionStatus.Accepted, won.Suggestion.Status);
+        Assert.AreEqual(won.Merge.MergeId, won.Suggestion.Merge);
+        var refused = Assert.IsInstanceOfType<ContactRefused>(rejected.Value, "a higher revision is not proof the rejection won");
+        Assert.AreEqual(ContactRefusal.Conflict, refused.Reason);
+        Assert.AreEqual(won.Suggestion.Revision, refused.CurrentRevision);
+        Assert.IsNotNull((await fixture.Store.GetAsync(fixture.Scope, new ContactId("widget-race")))!.Contact.MergedInto);
+        Assert.IsFalse(fixture.Store.AuditEvents.Any(item => item.Kind == ContactAuditKind.LinkSuggestionRejected));
+        Assert.AreEqual(1, fixture.Store.AuditEvents.Count(item => item.Kind == ContactAuditKind.LinkSuggestionAccepted && item.Merge == won.Merge.MergeId));
+    }
+
+    [TestMethod]
+    public async Task ClaimedAcceptanceWhoseMergeIsRefusedReleasesTheSuggestionForRetry()
+    {
+        var (fixture, pausing, view) = await PendingSuggestionAsync();
+        using var _ = fixture;
+        // A concurrent contact edit lands between the acceptance's reads and its claim, so the fenced merge conflicts.
+        pausing.BeforeNextUpdate = async () =>
+        {
+            var candidate = (await fixture.Store.GetAsync(fixture.Scope, new ContactId("widget-race")))!;
+            ContactFixture.Applied(await fixture.Contacts.UpdateAsync(fixture.Owner, candidate.Id, candidate.Revision, [new AddContactLabel(new LabelId("edited"))]));
+        };
+
+        var first = await fixture.Linking.AcceptSuggestionAsync(fixture.Owner, view.Id, view.Revision);
+
+        Assert.IsInstanceOfType<ContactRefused>(first.Value);
+        Assert.IsNull((await fixture.Store.GetAsync(fixture.Scope, new ContactId("widget-race")))!.Contact.MergedInto);
+        var released = (await fixture.LinkingStore.GetSuggestionAsync(fixture.Scope, view.Id))!;
+        Assert.AreEqual(ContactLinkSuggestionStatus.Pending, released.Suggestion.Status, "the claim is released when its merge is refused");
+        Assert.IsNull(released.Suggestion.DecidedBy);
+        Assert.AreEqual(view.Revision + 2, released.Revision);
+        Assert.AreEqual("refused:Conflict:3", ContactFixture.Describe(await fixture.Linking.RejectSuggestionAsync(fixture.Owner, view.Id, view.Revision)));
+
+        var retried = Assert.IsInstanceOfType<ContactLinkSuggestionAccepted>((await fixture.Linking.AcceptSuggestionAsync(fixture.Owner, view.Id, released.Revision)).Value);
+        Assert.AreEqual(ContactLinkSuggestionStatus.Accepted, retried.Suggestion.Status);
+        Assert.AreEqual(retried.Merge.MergeId, retried.Suggestion.Merge);
+        Assert.IsInstanceOfType<ContactRefused>((await fixture.Linking.AcceptSuggestionAsync(fixture.Owner, view.Id, retried.Suggestion.Revision)).Value,
+            "a recorded acceptance is never accepted twice");
+        Assert.AreEqual(1, fixture.Store.AuditEvents.Count(item => item.Kind == ContactAuditKind.LinkSuggestionAccepted));
+    }
+
+    /// <summary>Runs <see cref="BeforeNextUpdate"/> (once) before the next suggestion update reaches the inner store.</summary>
+    private sealed class PausingLinkingStore(IContactLinkingStore inner) : IContactLinkingStore
+    {
+        public Func<Task>? BeforeNextUpdate { get; set; }
+
+        public Task<StoredContactLinkingPolicy?> GetPolicyAsync(TicketScope scope, CancellationToken cancellationToken = default) => inner.GetPolicyAsync(scope, cancellationToken);
+
+        public Task<StoreWriteResult<StoredContactLinkingPolicy, ContactWriteRejection>> PutPolicyAsync(TicketScope scope, ContactLinkingPolicy policy, long? expectedRevision,
+            CancellationToken cancellationToken = default) => inner.PutPolicyAsync(scope, policy, expectedRevision, cancellationToken);
+
+        public Task<StoredContactLinkSuggestion?> GetSuggestionAsync(TicketScope scope, Guid id, CancellationToken cancellationToken = default) =>
+            inner.GetSuggestionAsync(scope, id, cancellationToken);
+
+        public Task<StoreWriteResult<StoredLinkSuggestionWrite, ContactWriteRejection>> CreateSuggestionAsync(TicketScope scope, ContactLinkSuggestion suggestion,
+            CancellationToken cancellationToken = default) => inner.CreateSuggestionAsync(scope, suggestion, cancellationToken);
+
+        public async Task<StoreWriteResult<StoredContactLinkSuggestion, ContactWriteRejection>> UpdateSuggestionAsync(TicketScope scope, ContactLinkSuggestion suggestion,
+            long expectedRevision, CancellationToken cancellationToken = default)
+        {
+            if (BeforeNextUpdate is { } hook)
+            {
+                BeforeNextUpdate = null;
+                await hook().ConfigureAwait(false);
+            }
+            return await inner.UpdateSuggestionAsync(scope, suggestion, expectedRevision, cancellationToken).ConfigureAwait(false);
+        }
+
+        public Task<ContactLinkSuggestionStorePage> ListSuggestionsAsync(TicketScope scope, ContactLinkSuggestionQuery query, AccessFilter filter, CancellationToken cancellationToken = default) =>
+            inner.ListSuggestionsAsync(scope, query, filter, cancellationToken);
+
+        public Task<int> PruneDecidedSuggestionsAsync(DateTimeOffset decidedBefore, int limit, CancellationToken cancellationToken = default) =>
+            inner.PruneDecidedSuggestionsAsync(decidedBefore, limit, cancellationToken);
     }
 
     [TestMethod]

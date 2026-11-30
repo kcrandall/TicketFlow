@@ -80,6 +80,35 @@ public interface IAccessGrantStore
     /// </summary>
     Task<IReadOnlyList<StoredAccessGrant>> ListForTargetAsync(AccessPartition partition, GrantScope target, int limit, GrantId? after = null, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Break-glass grants (<see cref="GrantKind.BreakGlass"/>) whose scope equals <paramref name="target"/> (as for
+    /// <see cref="ListForTargetAsync"/>), ordered by grant identifier (ordinal), after <paramref name="after"/> when supplied, at most
+    /// <paramref name="limit"/> (1-<see cref="AccessLimits.MaximumTargetPage"/>); when <paramref name="validAt"/> is supplied only grants
+    /// valid at that instant (<see cref="AccessGrant.IsValidAt"/>). Stores filter in the query so the work is bounded by the page; the
+    /// default implementation pages <see cref="ListForTargetAsync"/> and filters, for stores that predate this member.
+    /// </summary>
+    async Task<IReadOnlyList<StoredAccessGrant>> ListBreakGlassForTargetAsync(AccessPartition partition, GrantScope target, int limit, GrantId? after = null,
+        DateTimeOffset? validAt = null, CancellationToken cancellationToken = default)
+    {
+        AccessGrantTargets.Validate(target, limit, after);
+        var result = new List<StoredAccessGrant>(Math.Min(limit, 64));
+        var cursor = after;
+        while (true)
+        {
+            var page = await ListForTargetAsync(partition, target, AccessLimits.MaximumTargetPage, cursor, cancellationToken).ConfigureAwait(false);
+            foreach (var item in page)
+                if (item.Grant.Kind == GrantKind.BreakGlass && (validAt is not { } at || item.Grant.IsValidAt(at)))
+                {
+                    result.Add(item);
+                    if (result.Count == limit)
+                        return result;
+                }
+            if (page.Count < AccessLimits.MaximumTargetPage || page[^1].Grant.Id == cursor)
+                return result;
+            cursor = page[^1].Grant.Id;
+        }
+    }
+
     Task<StoreWriteResult<StoredAccessGrant, AccessWriteRejection>> CreateAsync(AccessGrant grant, CancellationToken cancellationToken = default);
 
     Task<StoreWriteResult<StoredAccessGrant, AccessWriteRejection>> UpdateAsync(AccessGrant grant, long expectedRevision, CancellationToken cancellationToken = default);

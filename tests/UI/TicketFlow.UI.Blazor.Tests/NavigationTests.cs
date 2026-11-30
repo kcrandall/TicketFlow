@@ -3,6 +3,7 @@ using Microsoft.Extensions.DependencyInjection;
 using TicketFlow.Access;
 using TicketFlow.Automation;
 using TicketFlow.Contacts;
+using TicketFlow.Core;
 using TicketFlow.Conversations;
 using TicketFlow.Reporting;
 using TicketFlow.UI.Blazor.Components;
@@ -174,6 +175,89 @@ public sealed class NavigationTests
         var checkboxes = rolePage.FindAll("input[type=checkbox][name=permission]");
         Assert.IsNotEmpty(checkboxes);
         Assert.IsTrue(checkboxes.All(cb => cb.HasAttribute("checked")), "Owner role must show every catalog permission checked.");
+    }
+
+    private static async Task<BunitContext> AccessWorkspaceContextAsync()
+    {
+        var scope = UiTestSupport.Scope;
+        var context = UiTestSupport.Context(services => services.AddTicketFlow().AddAccessControl().AddInMemoryAccessStores().AddWorkspaces().AddInMemoryWorkspaceStores());
+        var inboxes = context.Services.GetRequiredService<IInboxStore>();
+        await inboxes.CreateAsync(scope, new Inbox(new InboxId("billing"), "Billing", new ChannelBinding(new ChannelKind("email"), "cfg-billing")));
+        await inboxes.CreateAsync(scope, new Inbox(new InboxId("sales"), "Sales", new ChannelBinding(new ChannelKind("email"), "cfg-sales")));
+        await context.Services.GetRequiredService<ITeamStore>().CreateAsync(scope, new Team(new TeamId("tier1"), "Tier 1", "First line", []));
+        return context;
+    }
+
+    private static AccessGrant BreakGlassGrant(string id, GrantSubject subject, GrantScope target, DateTimeOffset now) =>
+        new(new GrantId(id), AccessPartition.From(UiTestSupport.Scope), subject, BuiltInRoles.Supervisor.Id, target,
+            validFrom: now.AddMinutes(-5), validUntil: now.AddHours(1), justification: "Incident 77 escalation", kind: GrantKind.BreakGlass);
+
+    [TestMethod]
+    public async Task BreakGlassPageListsTeamAndInboxElevationsAndOwnElevationsForResponders()
+    {
+        var scope = UiTestSupport.Scope;
+        var partition = AccessPartition.From(scope);
+        var now = TimeProvider.System.GetUtcNow();
+        using var context = await AccessWorkspaceContextAsync();
+        var grants = context.Services.GetRequiredService<IAccessGrantStore>();
+        var team = new TeamGrantScope(scope.WorkspaceId, new TeamId("tier1"));
+        var inbox = new InboxGrantScope(scope.WorkspaceId, new InboxId("billing"));
+        await grants.CreateAsync(BreakGlassGrant("bg-team", new UserId("responder-a"), team, now));
+        await grants.CreateAsync(BreakGlassGrant("bg-inbox", new UserId("responder-b"), inbox, now));
+        await grants.CreateAsync(BreakGlassGrant("bg-own", new UserId("agent"), inbox, now));
+        await grants.CreateAsync(BreakGlassGrant("bg-workspace", new UserId("responder-c"), new WorkspaceGrantScope(scope.WorkspaceId), now));
+
+        // An administrator sees team and inbox activations, not only workspace ones.
+        await grants.CreateAsync(new AccessGrant(new GrantId("g-agent-owner"), partition, new UserId("agent"), BuiltInRoles.Owner.Id, new WorkspaceGrantScope(scope.WorkspaceId)));
+        var admin = context.Render<TicketFlow.UI.Blazor.Pages.BreakGlassPage>(p => p.AddCascadingValue(UiTestSupport.Session(context, [AccessPermissions.AccessManage])));
+        var listed = admin.FindAll("[data-break-glass-grant]").Select(row => row.GetAttribute("data-break-glass-grant")).ToList();
+        CollectionAssert.AreEquivalent(new[] { "bg-team", "bg-inbox", "bg-own", "bg-workspace" }, listed);
+        Assert.IsFalse(admin.Markup.Contains("No active break-glass grants", StringComparison.Ordinal));
+
+        // A responder without access:manage sees their own elevations, never others', and never a misleading "none".
+        Assert.IsInstanceOfType<StoreApplied<StoredAccessGrant>>((await grants.DeleteAsync(partition, new GrantId("g-agent-owner"), 1)).Value);
+        await context.Services.GetRequiredService<IAccessRoleStore>().CreateAsync(scope, new AccessRole(new RoleId("responder"), "Responder",
+            [AccessPermissions.AccessBreakGlass, AccessPermissions.InboxRead, AccessPermissions.TeamRead]));
+        await grants.CreateAsync(new AccessGrant(new GrantId("g-agent-responder"), partition, new UserId("agent"), new RoleId("responder"), new WorkspaceGrantScope(scope.WorkspaceId)));
+        var responder = context.Render<TicketFlow.UI.Blazor.Pages.BreakGlassPage>(p => p.AddCascadingValue(UiTestSupport.Session(context, [AccessPermissions.AccessBreakGlass])));
+        CollectionAssert.AreEqual(new[] { "bg-own" }, responder.FindAll("[data-break-glass-grant]").Select(row => row.GetAttribute("data-break-glass-grant")).ToList());
+        StringAssert.Contains(responder.Markup, "Your own elevations", StringComparison.Ordinal);
+
+        // A viewer whose cached navigation still says access:manage but who cannot list anything sees an explicit notice.
+        Assert.IsInstanceOfType<StoreApplied<StoredAccessGrant>>((await grants.DeleteAsync(partition, new GrantId("g-agent-responder"), 1)).Value);
+        var stale = context.Render<TicketFlow.UI.Blazor.Pages.BreakGlassPage>(p => p.AddCascadingValue(UiTestSupport.Session(context, [AccessPermissions.AccessManage])));
+        Assert.IsNotNull(stale.Find("[data-break-glass-unavailable]"));
+        Assert.IsFalse(stale.Markup.Contains("No active break-glass grants", StringComparison.Ordinal), "a refused listing must not claim there are none");
+    }
+
+    [TestMethod]
+    public async Task AccessFormsOfferOnlyTargetsWithinTheActorAndTargetAccountAuthority()
+    {
+        var scope = UiTestSupport.Scope;
+        var partition = AccessPartition.From(scope);
+        using var context = await AccessWorkspaceContextAsync();
+        var grants = context.Services.GetRequiredService<IAccessGrantStore>();
+
+        // Inbox-scoped responder: break-glass activation offers only the inbox it may break glass on, never the whole workspace.
+        await context.Services.GetRequiredService<IAccessRoleStore>().CreateAsync(scope, new AccessRole(new RoleId("inbox-responder"), "Inbox Responder",
+            [AccessPermissions.AccessBreakGlass]));
+        await grants.CreateAsync(new AccessGrant(new GrantId("g-agent-viewer"), partition, new UserId("agent"), BuiltInRoles.Viewer.Id, new WorkspaceGrantScope(scope.WorkspaceId)));
+        await grants.CreateAsync(new AccessGrant(new GrantId("g-agent-bg-billing"), partition, new UserId("agent"), new RoleId("inbox-responder"),
+            new InboxGrantScope(scope.WorkspaceId, new InboxId("billing"))));
+        var breakGlass = context.Render<TicketFlow.UI.Blazor.Pages.BreakGlassPage>(p => p.AddCascadingValue(UiTestSupport.Session(context, [AccessPermissions.AccessBreakGlass])));
+        CollectionAssert.AreEqual(new[] { "inbox:billing" }, breakGlass.FindAll("#tf-b-scope option").Select(option => option.GetAttribute("value")).ToList());
+
+        // Workspace administrator granting to a narrower service account: only the account's own inbox is offered.
+        await grants.CreateAsync(new AccessGrant(new GrantId("g-agent-admin"), partition, new UserId("agent"), BuiltInRoles.Owner.Id, new WorkspaceGrantScope(scope.WorkspaceId)));
+        var accounts = context.Services.GetRequiredService<IServiceAccountStore>();
+        await accounts.CreateAsync(new ServiceAccount(new ApiClientId("sa-billing"), partition, new InboxGrantScope(scope.WorkspaceId, new InboxId("billing")), "Billing Bot"), "system:test");
+        await accounts.CreateAsync(new ServiceAccount(new ApiClientId("sa-workspace"), partition, new WorkspaceGrantScope(scope.WorkspaceId), "Workspace Bot"), "system:test");
+        var serviceAccounts = context.Render<TicketFlow.UI.Blazor.Pages.ServiceAccountsPage>(p => p.AddCascadingValue(
+            UiTestSupport.Session(context, [AccessPermissions.AccessManage, AccessPermissions.AccessManageTenant])));
+        List<string?> GrantScopes(string clientId) => [.. serviceAccounts.Find($"[data-service-account=\"{clientId}\"]")
+            .QuerySelectorAll("form select[name=scope] option").Select(option => option.GetAttribute("value"))];
+        CollectionAssert.AreEqual(new[] { "inbox:billing" }, GrantScopes("sa-billing"), "a narrower service account is never offered the workspace or sibling targets");
+        CollectionAssert.AreEqual(new[] { "workspace", "team:tier1", "inbox:billing", "inbox:sales" }, GrantScopes("sa-workspace"));
     }
 
     [TestMethod]

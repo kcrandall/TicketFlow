@@ -64,6 +64,9 @@ public sealed class ConcurrencyTests
         public Task<ReportFactPage> ListFactsAsync(TicketScope scope, ReportFactQuery query, AccessFilter filter, CancellationToken cancellationToken = default) =>
             inner.ListFactsAsync(scope, query, filter, cancellationToken);
 
+        public Task<ReportFactFeedPage> ListProjectedFactsAsync(TicketScope scope, ReportFactFeedQuery query, AccessFilter filter, CancellationToken cancellationToken = default) =>
+            inner.ListProjectedFactsAsync(scope, query, filter, cancellationToken);
+
         public Task<int> PruneFactsAsync(DateTimeOffset olderThan, int limit, CancellationToken cancellationToken = default) => inner.PruneFactsAsync(olderThan, limit, cancellationToken);
 
         public Task<int> PruneRollupsAsync(DateTimeOffset olderThan, int limit, CancellationToken cancellationToken = default) => inner.PruneRollupsAsync(olderThan, limit, cancellationToken);

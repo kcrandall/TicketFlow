@@ -191,6 +191,32 @@ public sealed class InMemoryAccessGrantStore : IAccessGrantStore
         }
     }
 
+    public Task<IReadOnlyList<StoredAccessGrant>> ListBreakGlassForTargetAsync(AccessPartition partition, GrantScope target, int limit, GrantId? after = null,
+        DateTimeOffset? validAt = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(partition);
+        AccessGrantTargets.Validate(target, limit, after);
+        lock (gate)
+        {
+            if (!byTarget.TryGetValue(partition, target, out var ids) || ids.Count == 0)
+                return Task.FromResult<IReadOnlyList<StoredAccessGrant>>([]);
+            var matching = new List<StoredAccessGrant>(Math.Min(ids.Count, limit));
+            foreach (var id in ids)
+            {
+                if (after is { } cursor && string.CompareOrdinal(id.Value, cursor.Value) <= 0)
+                    continue;
+                var stored = grants[partition, id];
+                if (stored.Grant.Kind == GrantKind.BreakGlass && (validAt is not { } at || stored.Grant.IsValidAt(at)))
+                    matching.Add(stored);
+            }
+            if (matching.Count > 1)
+                matching.Sort(static (left, right) => string.CompareOrdinal(left.Grant.Id.Value, right.Grant.Id.Value));
+            if (matching.Count > limit)
+                matching.RemoveRange(limit, matching.Count - limit);
+            return Task.FromResult<IReadOnlyList<StoredAccessGrant>>(matching);
+        }
+    }
+
     public Task<StoreWriteResult<StoredAccessGrant, AccessWriteRejection>> CreateAsync(AccessGrant grant, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(grant);

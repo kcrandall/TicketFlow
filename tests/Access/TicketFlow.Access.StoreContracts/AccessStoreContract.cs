@@ -115,6 +115,42 @@ public static class AccessStoreContract
         CollectionAssert.AreEqual(new[] { "t-a", "t-c" }, (await primary.ListForTargetAsync(partition, inbox, 100)).Select(entry => entry.Grant.Id.Value).ToArray());
     }
 
+    /// <summary>Break-glass target listings filter kind and validity in the store, page by identifier and never cross targets.</summary>
+    public static async Task VerifyBreakGlassTargetsAsync(IAccessGrantStore primary, IAccessGrantStore competing)
+    {
+        var scope = TestScopes.Create(workspaceId: "break-glass-targets");
+        var partition = AccessPartition.From(scope);
+        var team = new TeamGrantScope(scope.WorkspaceId, new TeamId("tier2"));
+        var workspace = new WorkspaceGrantScope(scope.WorkspaceId);
+        var now = new DateTimeOffset(2026, 3, 2, 12, 0, 0, TimeSpan.Zero);
+        AccessGrant BreakGlass(string id, GrantScope target, DateTimeOffset from, DateTimeOffset until) =>
+            new(new GrantId(id), partition, new UserId("responder"), BuiltInRoles.Supervisor.Id, target, validFrom: from, validUntil: until,
+                justification: "Incident 4242 escalation", kind: GrantKind.BreakGlass);
+        AccessGrant[] seeded =
+        [
+            BreakGlass("bg-a", team, now.AddMinutes(-5), now.AddHours(1)),
+            BreakGlass("bg-b-expired", team, now.AddHours(-3), now.AddHours(-1)),
+            BreakGlass("bg-c", team, now.AddMinutes(-1), now.AddMinutes(30)),
+            BreakGlass("bg-d-future", team, now.AddHours(1), now.AddHours(2)),
+            BreakGlass("bg-e", team, now.AddMinutes(-1), now.AddMinutes(30)),
+            new(new GrantId("bg-0-standard"), partition, new UserId("ada"), BuiltInRoles.Agent.Id, team),
+            BreakGlass("bg-ws", workspace, now.AddMinutes(-5), now.AddHours(1)),
+        ];
+        foreach (var grant in seeded)
+            Assert.AreEqual("applied:1", Grant(await primary.CreateAsync(grant)));
+
+        string[] Ids(IReadOnlyList<StoredAccessGrant> page) => [.. page.Select(entry => entry.Grant.Id.Value)];
+        CollectionAssert.AreEqual(new[] { "bg-a", "bg-b-expired", "bg-c", "bg-d-future", "bg-e" }, Ids(await competing.ListBreakGlassForTargetAsync(partition, team, 100)));
+        CollectionAssert.AreEqual(new[] { "bg-a", "bg-c", "bg-e" }, Ids(await competing.ListBreakGlassForTargetAsync(partition, team, 100, validAt: now)));
+        CollectionAssert.AreEqual(new[] { "bg-a", "bg-c" }, Ids(await competing.ListBreakGlassForTargetAsync(partition, team, 2, validAt: now)));
+        CollectionAssert.AreEqual(new[] { "bg-e" }, Ids(await competing.ListBreakGlassForTargetAsync(partition, team, 2, new GrantId("bg-c"), now)));
+        CollectionAssert.AreEqual(new[] { "bg-ws" }, Ids(await competing.ListBreakGlassForTargetAsync(partition, workspace, 100, validAt: now)));
+        Assert.IsEmpty(await competing.ListBreakGlassForTargetAsync(partition, new InboxGrantScope(scope.WorkspaceId, new InboxId("email")), 100));
+        Assert.IsEmpty(await competing.ListBreakGlassForTargetAsync(AccessPartition.From(TestScopes.Create(projectId: "other-project", workspaceId: "break-glass-targets")), team, 100));
+        await Assert.ThrowsExactlyAsync<ArgumentException>(() => competing.ListBreakGlassForTargetAsync(partition, TenantGrantScope.Instance, 100));
+        await Assert.ThrowsExactlyAsync<ArgumentOutOfRangeException>(() => competing.ListBreakGlassForTargetAsync(partition, team, AccessLimits.MaximumTargetPage + 1));
+    }
+
     public static async Task VerifyGrantsAsync(IAccessGrantStore primary, IAccessGrantStore competing)
     {
         var scope = TestScopes.Create();

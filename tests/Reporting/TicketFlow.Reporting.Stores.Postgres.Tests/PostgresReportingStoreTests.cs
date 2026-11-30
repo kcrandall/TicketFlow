@@ -64,6 +64,28 @@ public sealed class PostgresReportingStoreTests
     }
 
     [TestMethod]
+    public async Task ProjectionFeedContractUsesIndependentClients()
+    {
+        await using var database = await Database.CreateAsync();
+        await ReportingStoreContract.VerifyProjectionFeedAsync(database.Store, database.Competing);
+    }
+
+    [TestMethod]
+    public async Task ProjectionFeedOnlyReadsFactsOlderThanTheSettleDelay()
+    {
+        await using var database = await Database.CreateAsync();
+        var scope = ReportingStoreContract.NewScope();
+        var fact = ReportingStoreContract.Count(ReportMetric.MessageReceived, ReportingStoreContract.Day.AddHours(1));
+        Assert.AreEqual("applied:1:1", ReportingStoreContract.W(await database.Store.ApplyAsync(scope, new ReportProjection(ReportingStoreContract.State(), [fact]), null)));
+        var since = DateTimeOffset.UtcNow.AddDays(-1);
+        Assert.IsEmpty((await database.Competing.ListProjectedFactsAsync(scope, new ReportFactFeedQuery(since, settle: TimeSpan.FromHours(1)), AllowAllFilter.Instance)).Items,
+            "rows stamped within the settle delay may still have uncommitted predecessors");
+        var settled = (await database.Competing.ListProjectedFactsAsync(scope, new ReportFactFeedQuery(since), AllowAllFilter.Instance)).Items.Single();
+        Assert.AreEqual(fact.SourceId, settled.Fact.SourceId);
+        Assert.AreNotEqual(fact.OccurredAt, settled.ProjectedAt, "new facts are stamped with the projection instant, not the occurrence instant");
+    }
+
+    [TestMethod]
     public async Task RetentionAndRebuildContract()
     {
         await using var database = await Database.CreateAsync();
@@ -93,7 +115,7 @@ public sealed class PostgresReportingStoreTests
         await using var database = await Database.CreateAsync();
         await database.Store.InitializeAsync();
         await database.Competing.InitializeAsync();
-        Assert.AreEqual(3, Convert.ToInt32(await database.ScalarAsync("SELECT max(version) FROM tf_store_migrations WHERE component = 'ticketflow.reporting'"), System.Globalization.CultureInfo.InvariantCulture));
+        Assert.AreEqual(4, Convert.ToInt32(await database.ScalarAsync("SELECT max(version) FROM tf_store_migrations WHERE component = 'ticketflow.reporting'"), System.Globalization.CultureInfo.InvariantCulture));
     }
 
     [TestMethod]

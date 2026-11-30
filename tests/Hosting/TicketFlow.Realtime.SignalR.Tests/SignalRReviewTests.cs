@@ -344,6 +344,59 @@ public sealed class SignalRReviewTests
     }
 
     [TestMethod]
+    public async Task VisitorIdentifyReturnsTheRotatedTokenWhenItsRealtimeSlotIsTakenDuringIdentification()
+    {
+        var secret = Encoding.UTF8.GetBytes("an-inbox-secret-of-at-least-32-bytes!!");
+        var stealNextConnect = 0;
+        await using var host = await CreateAsync(configureServices: services =>
+        {
+            services.AddSingleton<ILiveChatIdentitySecretResolver>(new FixedIdentitySecretResolver(secret));
+            services.AddSingleton<IRealtimeSubscriptions>(sp => new SlotStealingSubscriptions(
+                sp.GetRequiredService<RealtimeSubscriptionRegistry>(), () => Interlocked.CompareExchange(ref stealNextConnect, 0, 1) == 1));
+        });
+
+        var tab = host.Hub(VisitorPath);
+        await tab.StartAsync();
+        var preAuthToken = Ok(await tab.InvokeAsync<JsonElement>("Connect", WidgetKey, null)).GetProperty("token").GetString()!;
+
+        // Identify detaches this connection's slot; another connection takes it before the elevated session re-attaches.
+        Volatile.Write(ref stealNextConnect, 1);
+        var sig = VisitorIdentityHmac.Compute(secret, "user-slot");
+        var identified = Ok(await tab.InvokeAsync<JsonElement>("Identify", "hmac", "user-slot", sig, "Ada"));
+        Assert.IsTrue(identified.GetProperty("verified").GetBoolean());
+        Assert.IsTrue(identified.GetProperty("reconnectRequired").GetBoolean());
+        Assert.AreEqual("limit-reached", identified.GetProperty("realtime").GetString());
+        var rotatedToken = identified.GetProperty("token").GetString();
+        Assert.IsFalse(string.IsNullOrEmpty(rotatedToken), "the committed rotated token must reach the client even when re-attaching failed");
+        Assert.AreNotEqual(preAuthToken, rotatedToken);
+        Assert.AreEqual("unauthenticated", Error(await tab.InvokeAsync<JsonElement>("SendMessage", "c1", "hi", null)), "the connection holds no session until it reconnects");
+
+        // The pre-elevation token is dead; the returned token resumes the verified session.
+        var other = host.Hub(VisitorPath);
+        await other.StartAsync();
+        Assert.AreEqual("unauthenticated", Error(await other.InvokeAsync<JsonElement>("Connect", WidgetKey, preAuthToken)));
+        var resumed = Ok(await tab.InvokeAsync<JsonElement>("Connect", WidgetKey, rotatedToken));
+        Assert.IsTrue(resumed.GetProperty("verified").GetBoolean());
+        Ok(await tab.InvokeAsync<JsonElement>("SendMessage", "c1", "hi", null));
+    }
+
+    /// <summary>Refuses the next transport registration with <see cref="RealtimeRefusal.LimitReached"/> when <paramref name="steal"/> says so.</summary>
+    private sealed class SlotStealingSubscriptions(IRealtimeSubscriptions inner, Func<bool> steal) : IRealtimeSubscriptions
+    {
+        public RealtimeConnectResult Connect(IRealtimeConnection connection) =>
+            steal() ? new RealtimeSubscriptionRefused(RealtimeRefusal.LimitReached) : inner.Connect(connection);
+
+        public Task<RealtimeSubscribeResult> SubscribeAsync(string connectionId, RealtimeTopic topic, CancellationToken cancellationToken = default) =>
+            inner.SubscribeAsync(connectionId, topic, cancellationToken);
+
+        public bool Unsubscribe(string connectionId, RealtimeTopic topic) => inner.Unsubscribe(connectionId, topic);
+
+        public void Disconnect(string connectionId) => inner.Disconnect(connectionId);
+
+        public IReadOnlyList<RealtimeTopic> Topics(string connectionId) => inner.Topics(connectionId);
+    }
+
+    [TestMethod]
     public async Task VisitorConnectRacingWithIdentifyDetachesStaleSubscriptionAndReceivesNoPostElevationEvents()
     {
         var secret = Encoding.UTF8.GetBytes("an-inbox-secret-of-at-least-32-bytes!!");

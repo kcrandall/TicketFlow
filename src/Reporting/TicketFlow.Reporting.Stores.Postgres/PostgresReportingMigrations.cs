@@ -74,5 +74,14 @@ public static class PostgresReportingMigrations
         new(3, "perf-indexes", """
         CREATE INDEX tf_report_rollups_scope_cell ON tf_report_rollups (scope_key, cell_us) WHERE label = '';
         CREATE INDEX tf_report_conversations_open_v2 ON tf_report_conversations (scope_key) INCLUDE (inbox_id, team_id, assignee_id, channel, priority) WHERE status NOT IN (4, 5);
+        """),
+        // Version 4: every fact records when it was projected, so exporters follow the projection feed instead of event time and never
+        // skip a fact projected late with an earlier occurrence instant. Existing facts are backfilled with their occurrence instant,
+        // which keeps event-time export cursors positioned where they were.
+        new(4, "fact-projection-feed", """
+        ALTER TABLE tf_report_facts ADD COLUMN projected_at timestamptz NULL;
+        UPDATE tf_report_facts SET projected_at = occurred_at;
+        ALTER TABLE tf_report_facts ALTER COLUMN projected_at SET NOT NULL, ALTER COLUMN projected_at SET DEFAULT clock_timestamp();
+        CREATE INDEX tf_report_facts_projection ON tf_report_facts (scope_key, projected_at, source_id, metric);
         """)]);
 }

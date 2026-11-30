@@ -53,6 +53,21 @@ describe("ChatClient", () => {
     expect(fetched).toEqual([0, 6]);
   });
 
+  it("keeps the rotated token and reconnects when identify could not re-attach the realtime slot", async () => {
+    const { client, hub, tokens } = setup("tfvs1.vs_1.secret");
+    await client.start();
+    hub.handlers.Identify = () => ({ ok: true, data: { verified: true, token: "tfvs1.vs_1.rotated", reconnectRequired: true, realtime: "limit-reached" } });
+    await client.identify("hmac", "user-42", "00");
+    expect(tokens.get()).toBe("tfvs1.vs_1.rotated");
+    expect(hub.calls.filter((call) => call.method === "Connect").map((call) => call.args[1])).toEqual(["tfvs1.vs_1.secret", "tfvs1.vs_1.rotated"]);
+
+    // Even when the re-connect is refused again, the committed token is never dropped.
+    hub.handlers.Identify = () => ({ ok: true, data: { verified: true, token: "tfvs1.vs_1.rotated-2", reconnectRequired: true, realtime: "limit-reached" } });
+    hub.handlers.Connect = () => ({ ok: false, error: "limit-reached" });
+    await expect(client.identify("hmac", "user-42", "00")).rejects.toMatchObject({ code: "limit-reached" });
+    expect(tokens.get()).toBe("tfvs1.vs_1.rotated-2");
+  });
+
   it("sends with a client message id, emits typing and read receipts", async () => {
     const { client, hub } = setup("tfvs1.vs_1.secret");
     await client.start();

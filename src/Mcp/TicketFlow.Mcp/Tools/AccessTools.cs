@@ -210,44 +210,29 @@ public sealed class AccessTools(TicketFlowToolContext context)
 
     // Break-glass elevation
 
-    [McpServerTool(Name = "access_list_break_glass", Title = "List break-glass grants", ReadOnly = true, Idempotent = true, UseStructuredContent = true, OutputSchemaType = typeof(ToolList<GrantOutput>))]
-    [Description("Lists active break-glass elevation grants on the workspace, a team or an inbox. Administrators (access:manage) see all break-glass grants on the target; responders with access:break-glass only see their own break-glass grants on the target.")]
+    [McpServerTool(Name = "access_list_break_glass", Title = "List break-glass grants", ReadOnly = true, Idempotent = true, UseStructuredContent = true, OutputSchemaType = typeof(ToolPage<GrantOutput>))]
+    [Description("Lists active break-glass elevation grants on the workspace, a team or an inbox, one bounded page at a time (pass next as cursor to continue). Administrators (access:manage) see all break-glass grants on the target; responders with access:break-glass only see their own break-glass grants on the target.")]
     [TicketFlowTool(P.AccessBreakGlass, P.AccessManage, AnyOf = true)]
     public Task<CallToolResult> ListBreakGlass(
         [Description("Target kind: workspace (default), team or inbox.")] string? scope = null,
         [Description("Team or inbox id for team/inbox targets.")] string? targetId = null,
         [Description("Include expired break-glass grants (default false).")] bool includeExpired = false,
+        [Description("Page size (1-200, default 50).")] int limit = DefaultBreakGlassPage,
+        [Description("Cursor from a previous page's next.")] string? cursor = null,
         [Description(WorkspaceHelp)] string? workspace = null,
         CancellationToken cancellationToken = default) =>
         context.RunAsync(workspace, async principal =>
         {
+            if (limit is < 1 or > MaximumBreakGlassPage)
+                throw new ArgumentOutOfRangeException(nameof(limit), $"The page size must be between 1 and {MaximumBreakGlassPage}.");
+            GrantId? after = string.IsNullOrEmpty(cursor) ? null : new GrantId(cursor);
             var target = BreakGlassTarget(principal.Scope, scope ?? "workspace", targetId);
             var now = (context.Services.GetService<TimeProvider>() ?? TimeProvider.System).GetUtcNow();
-            var listed = await Administrator.ListGrantsAsync(principal, target, AccessLimits.MaximumTargetPage, null, cancellationToken);
-            if (listed is TicketValue<IReadOnlyList<StoredAccessGrant>> firstPage)
-            {
-                var breakGlass = new List<GrantOutput>();
-                var page = firstPage.Value;
-                while (true)
-                {
-                    for (var i = 0; i < page.Count; i++)
-                    {
-                        var item = page[i];
-                        if (item.Grant.Kind == GrantKind.BreakGlass && (includeExpired || item.Grant.IsValidAt(now)))
-                            breakGlass.Add(Grant(item));
-                    }
-                    if (page.Count < AccessLimits.MaximumTargetPage)
-                        break;
-                    var after = page[^1].Grant.Id;
-                    var next = await Administrator.ListGrantsAsync(principal, target, AccessLimits.MaximumTargetPage, after, cancellationToken);
-                    if (next is not TicketValue<IReadOnlyList<StoredAccessGrant>> nextPage)
-                        return Refused((TicketFailure)next.Value!, "The break-glass grant");
-                    page = nextPage.Value;
-                    if (page.Count == 0 || page[^1].Grant.Id == after)
-                        break;
-                }
-                return new ToolList<GrantOutput>(breakGlass);
-            }
+            DateTimeOffset? validAt = includeExpired ? null : now;
+            // The store filters kind and validity and returns at most one page (plus one row to detect more): bounded work and memory.
+            var listed = await Administrator.ListBreakGlassGrantsAsync(principal, target, limit + 1, after, validAt, cancellationToken);
+            if (listed is TicketValue<IReadOnlyList<StoredAccessGrant>> page)
+                return BreakGlassPage(page.Value, limit);
 
             var refused = (TicketFailure)listed.Value!;
             if (refused.Kind == TicketFailureKind.Forbidden
@@ -259,15 +244,31 @@ public sealed class AccessTools(TicketFlowToolContext context)
                 {
                     var subjects = OwnSubjects(principal);
                     if (subjects.Count == 0)
-                        return new ToolList<GrantOutput>([]);
+                        return new ToolPage<GrantOutput>([], null);
+                    // Bounded by the per-subject grant limit times the principal's subjects.
                     var own = await grantStore.ListForSubjectsAsync(AccessPartition.From(principal.Scope), principal.Scope.WorkspaceId, subjects, cancellationToken);
-                    return new ToolList<GrantOutput>([.. own
-                        .Where(item => item.Grant.Kind == GrantKind.BreakGlass && item.Grant.Scope == target && (includeExpired || item.Grant.IsValidAt(now)))
-                        .Select(Grant)]);
+                    return BreakGlassPage([.. own
+                        .Where(item => item.Grant.Kind == GrantKind.BreakGlass && item.Grant.Scope == target && (validAt is not { } at || item.Grant.IsValidAt(at))
+                            && (after is not { } from || string.CompareOrdinal(item.Grant.Id.Value, from.Value) > 0))
+                        .OrderBy(item => item.Grant.Id.Value, StringComparer.Ordinal)
+                        .Take(limit + 1)], limit);
                 }
             }
             return Refused(refused, "The break-glass grant");
         }, cancellationToken);
+
+    private const int DefaultBreakGlassPage = 50;
+    private const int MaximumBreakGlassPage = 200;
+
+    private static ToolPage<GrantOutput> BreakGlassPage(IReadOnlyList<StoredAccessGrant> rows, int limit)
+    {
+        var more = rows.Count > limit;
+        var count = more ? limit : rows.Count;
+        var items = new GrantOutput[count];
+        for (var i = 0; i < count; i++)
+            items[i] = Grant(rows[i]);
+        return new ToolPage<GrantOutput>(items, more ? rows[count - 1].Grant.Id.Value : null);
+    }
 
     [McpServerTool(Name = "access_activate_break_glass", Title = "Activate break-glass", Destructive = true, Idempotent = false, UseStructuredContent = true, OutputSchemaType = typeof(GrantOutput))]
     [Description("Activates a time-bound break-glass elevation grant for the calling principal on the workspace, a team or an inbox. Requires access:break-glass; roles containing access-management or break-glass permissions are rejected; activation and every use are audited.")]

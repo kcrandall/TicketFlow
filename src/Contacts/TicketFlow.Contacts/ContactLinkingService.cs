@@ -543,29 +543,75 @@ public sealed class ContactLinkingService : IContactLinkingService
     {
         var scope = RequireActor(actor);
         ArgumentOutOfRangeException.ThrowIfLessThan(expectedRevision, 1);
-        var (stored, candidate, account, refused) = await LoadPendingAsync(actor, scope, suggestion, expectedRevision, cancellationToken).ConfigureAwait(false);
+        var (stored, candidate, account, refused) = await LoadPendingAsync(actor, scope, suggestion, expectedRevision, cancellationToken, requireMerge: true).ConfigureAwait(false);
         if (refused is not null)
             return refused;
         if (!stored!.Suggestion.EvidenceVerified && !confirmClaimedEvidence)
             return ContactRefused.Invalid("The suggestion rests on claimed (unverified) evidence; accept it with explicit confirmation.");
         if (candidate!.Contact.MergedInto is not null || account!.Contact.MergedInto is not null)
         {
-            await DecideAsync(actor, scope, stored!, ContactLinkSuggestionStatus.Superseded, null, cancellationToken).ConfigureAwait(false);
-            return new ContactRefused(ContactRefusal.Rejected, ["The suggestion no longer applies: a contact was merged."]);
+            var superseded = await DecideAsync(actor, scope, stored!, ContactLinkSuggestionStatus.Superseded, null, cancellationToken).ConfigureAwait(false);
+            return superseded.Applied
+                ? new ContactRefused(ContactRefusal.Rejected, ["The suggestion no longer applies: a contact was merged."])
+                : new ContactRefused(ContactRefusal.Conflict, [], superseded.Current.Revision);
         }
         if (SharesNamespaceWithOtherAccount(candidate.Contact, account.Contact))
             return new ContactLinkConflict(ContactLinkConflictReason.OtherAccount, [candidate.Id]);
+
+        // Fence the decision BEFORE merging: claim the pending suggestion at the caller's expected revision (Accepted without a merge
+        // yet). A concurrent rejection (or acceptance) that wins the compare-and-set makes this claim conflict, so no merge ever runs
+        // for a suggestion another decision already settled; once the claim holds, competing decisions conflict instead.
+        var claim = await ClaimAsync(actor, scope, stored, cancellationToken).ConfigureAwait(false);
+        if (claim is not { } claimed)
+            return new ContactRefused(ContactRefusal.Conflict, [], (await linking.GetSuggestionAsync(scope, stored.Suggestion.Id, cancellationToken).ConfigureAwait(false))?.Revision);
         return await MergeAsync(actor, scope, account, candidate, AcceptJustification, cancellationToken).ConfigureAwait(false) switch
         {
-            ContactMergedInto merged => await FinishAcceptSuggestionAsync(actor, scope, stored!, merged, cancellationToken).ConfigureAwait(false),
-            ContactRefused mergeRefused => mergeRefused,
+            ContactMergedInto merged => await FinishAcceptSuggestionAsync(actor, scope, claimed, merged, cancellationToken).ConfigureAwait(false),
+            ContactRefused mergeRefused => await ReleaseClaimAsync(scope, claimed, mergeRefused, cancellationToken).ConfigureAwait(false),
         };
     }
 
-    private async Task<ContactLinkSuggestionAcceptResult> FinishAcceptSuggestionAsync(PrincipalRef actor, TicketScope scope, StoredContactLinkSuggestion stored,
+    /// <summary>Claims a pending suggestion for acceptance (compare-and-set on its revision); <see langword="null"/> when another decision won.</summary>
+    private async Task<StoredContactLinkSuggestion?> ClaimAsync(PrincipalRef actor, TicketScope scope, StoredContactLinkSuggestion stored, CancellationToken cancellationToken)
+    {
+        var claim = stored.Suggestion.Decide(ContactLinkSuggestionStatus.Accepted, AccessActor.From(actor), Now);
+        return await linking.UpdateSuggestionAsync(scope, claim, stored.Revision, cancellationToken).ConfigureAwait(false) switch
+        {
+            StoreApplied<StoredContactLinkSuggestion> applied => applied.Value,
+            StoreNotFound or StoreConflict or StoreRejected<ContactWriteRejection> => null,
+        };
+    }
+
+    /// <summary>
+    /// The merge was refused after the claim: release the claim back to pending so the suggestion can be retried or rejected. When the
+    /// pair gained another pending suggestion meanwhile, the claim is superseded instead. Either way no merge happened.
+    /// </summary>
+    private async Task<ContactLinkSuggestionAcceptResult> ReleaseClaimAsync(TicketScope scope, StoredContactLinkSuggestion claimed, ContactRefused mergeRefused,
+        CancellationToken cancellationToken)
+    {
+        var claim = claimed.Suggestion;
+        var released = new ContactLinkSuggestion(claim.Id, claim.Candidate, claim.Account, claim.Evidence, claim.EvidenceVerified, ContactLinkSuggestionStatus.Pending,
+            claim.CreatedAt, Now < claim.UpdatedAt ? claim.UpdatedAt : Now, claim.CreatedBy);
+        if (await linking.UpdateSuggestionAsync(scope, released, claimed.Revision, cancellationToken).ConfigureAwait(false) is not { Value: StoreApplied<StoredContactLinkSuggestion> })
+            _ = await linking.UpdateSuggestionAsync(scope, claim.Decide(ContactLinkSuggestionStatus.Superseded, null, Now), claimed.Revision, cancellationToken).ConfigureAwait(false);
+        return mergeRefused;
+    }
+
+    private async Task<ContactLinkSuggestionAcceptResult> FinishAcceptSuggestionAsync(PrincipalRef actor, TicketScope scope, StoredContactLinkSuggestion claimed,
         ContactMergedInto merged, CancellationToken cancellationToken)
     {
-        var decided = await DecideAsync(actor, scope, stored, ContactLinkSuggestionStatus.Accepted, merged.MergeId, cancellationToken).ConfigureAwait(false);
+        var now = Now;
+        var actorRecord = AccessActor.From(actor);
+        var final = claimed.Suggestion.Decide(ContactLinkSuggestionStatus.Accepted, actorRecord, now, merged.MergeId);
+        // Only the claim holder writes a claimed suggestion, so recording the merge cannot lose to a competing decision.
+        var decided = await linking.UpdateSuggestionAsync(scope, final, claimed.Revision, cancellationToken).ConfigureAwait(false) switch
+        {
+            StoreApplied<StoredContactLinkSuggestion> applied => applied.Value,
+            StoreNotFound or StoreConflict or StoreRejected<ContactWriteRejection> => await linking.GetSuggestionAsync(scope, claimed.Suggestion.Id, cancellationToken).ConfigureAwait(false)
+                ?? claimed,
+        };
+        await audit.RecordAsync(new ContactAuditEvent(Guid.CreateVersion7(), now, scope, ContactAuditKind.LinkSuggestionAccepted, actorRecord,
+            claimed.Suggestion.Candidate, claimed.Suggestion.Account, merged.MergeId) { Suggestion = claimed.Suggestion.Id }, cancellationToken).ConfigureAwait(false);
         return new ContactLinkSuggestionAccepted(ContactLinkSuggestionView.From(decided), merged);
     }
 
@@ -580,13 +626,14 @@ public sealed class ContactLinkingService : IContactLinkingService
         if (refused is not null)
             return refused;
         var decided = await DecideAsync(actor, scope, stored!, ContactLinkSuggestionStatus.Rejected, null, cancellationToken, justification).ConfigureAwait(false);
-        return decided.Revision == stored!.Revision
-            ? new ContactRefused(ContactRefusal.Conflict, [], decided.Revision)
-            : new TicketValue<ContactLinkSuggestionView>(ContactLinkSuggestionView.From(decided));
+        // Only this call's own compare-and-set proves the rejection won; a higher reloaded revision may be a competing acceptance.
+        return decided.Applied
+            ? new TicketValue<ContactLinkSuggestionView>(ContactLinkSuggestionView.From(decided.Current))
+            : new ContactRefused(ContactRefusal.Conflict, [], decided.Current.Revision);
     }
 
     private async Task<(StoredContactLinkSuggestion? Stored, StoredContact? Candidate, StoredContact? Account, ContactRefused? Refused)> LoadPendingAsync(
-        PrincipalRef actor, TicketScope scope, Guid id, long expectedRevision, CancellationToken cancellationToken)
+        PrincipalRef actor, TicketScope scope, Guid id, long expectedRevision, CancellationToken cancellationToken, bool requireMerge = false)
     {
         if (id == Guid.Empty)
             throw new ArgumentException("A suggestion identifier is required.", nameof(id));
@@ -594,26 +641,19 @@ public sealed class ContactLinkingService : IContactLinkingService
         if (stored is null)
             return (null, null, null, ContactRefused.NotFound);
         var loadedTask = store.GetManyAsync(scope, [stored.Suggestion.Candidate, stored.Suggestion.Account], cancellationToken);
-        var decisionsTask = evaluator.LoadDecisionContextAsync(actor, scope, [ContactPermissions.Read, ContactPermissions.Link], cancellationToken);
+        Permission[] permissions = requireMerge
+            ? [ContactPermissions.Read, ContactPermissions.Link, ContactPermissions.Merge]
+            : [ContactPermissions.Read, ContactPermissions.Link];
+        var decisionsTask = evaluator.LoadDecisionContextAsync(actor, scope, permissions, cancellationToken);
         await Task.WhenAll(loadedTask, decisionsTask).ConfigureAwait(false);
         var loaded = loadedTask.Result;
         var decisions = decisionsTask.Result;
         var hasCandidate = loaded.TryGetValue(stored.Suggestion.Candidate, out var candidate);
         var hasAccount = loaded.TryGetValue(stored.Suggestion.Account, out var account);
-        if (hasCandidate)
-        {
-            var candidateResource = ContactAccess.Resource(candidate!);
-            if (!(await decisions.DecideAsync(ContactPermissions.Read, candidateResource, cancellationToken).ConfigureAwait(false)).IsPermitted
-                || !(await decisions.DecideAsync(ContactPermissions.Link, candidateResource, cancellationToken).ConfigureAwait(false)).IsPermitted)
-                return (null, null, null, ContactRefused.Forbidden);
-        }
-        if (hasAccount)
-        {
-            var accountResource = ContactAccess.Resource(account!);
-            if (!(await decisions.DecideAsync(ContactPermissions.Read, accountResource, cancellationToken).ConfigureAwait(false)).IsPermitted
-                || !(await decisions.DecideAsync(ContactPermissions.Link, accountResource, cancellationToken).ConfigureAwait(false)).IsPermitted)
-                return (null, null, null, ContactRefused.Forbidden);
-        }
+        if (hasCandidate && !await PermitsAllAsync(decisions, permissions, ContactAccess.Resource(candidate!), cancellationToken).ConfigureAwait(false))
+            return (null, null, null, ContactRefused.Forbidden);
+        if (hasAccount && !await PermitsAllAsync(decisions, permissions, ContactAccess.Resource(account!), cancellationToken).ConfigureAwait(false))
+            return (null, null, null, ContactRefused.Forbidden);
         if (!hasCandidate || !hasAccount)
             return (null, null, null, ContactRefused.NotFound);
         if (stored.Revision != expectedRevision)
@@ -623,19 +663,29 @@ public sealed class ContactLinkingService : IContactLinkingService
         return (stored, candidate, account, null);
     }
 
-    /// <summary>Records the decision (compare-and-set) and its audit event; returns the stored state (unchanged when a concurrent decision won).</summary>
-    private async Task<StoredContactLinkSuggestion> DecideAsync(PrincipalRef actor, TicketScope scope, StoredContactLinkSuggestion stored, ContactLinkSuggestionStatus status,
-        Guid? merge, CancellationToken cancellationToken, string? justification = null)
+    private static async Task<bool> PermitsAllAsync(IAccessDecisionContext decisions, Permission[] permissions, AccessResource resource, CancellationToken cancellationToken)
+    {
+        foreach (var permission in permissions)
+            if (!(await decisions.DecideAsync(permission, resource, cancellationToken).ConfigureAwait(false)).IsPermitted)
+                return false;
+        return true;
+    }
+
+    /// <summary>
+    /// Records the decision (compare-and-set) and its audit event. <c>Applied</c> is true only when this call's write won; otherwise
+    /// <c>Current</c> is the reloaded state a concurrent decision left.
+    /// </summary>
+    private async Task<(StoredContactLinkSuggestion Current, bool Applied)> DecideAsync(PrincipalRef actor, TicketScope scope, StoredContactLinkSuggestion stored,
+        ContactLinkSuggestionStatus status, Guid? merge, CancellationToken cancellationToken, string? justification = null)
     {
         var now = Now;
         var actorRecord = AccessActor.From(actor);
         var decided = stored.Suggestion.Decide(status, status == ContactLinkSuggestionStatus.Superseded ? null : actorRecord, now, merge);
         return await linking.UpdateSuggestionAsync(scope, decided, stored.Revision, cancellationToken).ConfigureAwait(false) switch
         {
-            StoreApplied<StoredContactLinkSuggestion> applied => await FinishDecideAsync(scope, stored, status, actorRecord, now, merge, justification, applied.Value, cancellationToken).ConfigureAwait(false),
-            StoreNotFound => await linking.GetSuggestionAsync(scope, stored.Suggestion.Id, cancellationToken).ConfigureAwait(false) ?? stored,
-            StoreConflict => await linking.GetSuggestionAsync(scope, stored.Suggestion.Id, cancellationToken).ConfigureAwait(false) ?? stored,
-            StoreRejected<ContactWriteRejection> => await linking.GetSuggestionAsync(scope, stored.Suggestion.Id, cancellationToken).ConfigureAwait(false) ?? stored,
+            StoreApplied<StoredContactLinkSuggestion> applied => (await FinishDecideAsync(scope, stored, status, actorRecord, now, merge, justification, applied.Value, cancellationToken).ConfigureAwait(false), true),
+            StoreNotFound or StoreConflict or StoreRejected<ContactWriteRejection> =>
+                (await linking.GetSuggestionAsync(scope, stored.Suggestion.Id, cancellationToken).ConfigureAwait(false) ?? stored, false),
         };
     }
 

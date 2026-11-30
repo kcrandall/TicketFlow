@@ -140,6 +140,18 @@ internal sealed class AccessEngine(
         return (null, stored);
     }
 
+    /// <summary>
+    /// True unless <paramref name="grant"/> names a registered service account (API client subject) whose own resource ceiling does not
+    /// contain the grant's scope: a grant can never reach further than the service account it is for.
+    /// </summary>
+    public async ValueTask<bool> GrantFitsSubjectServiceAccountAsync(AccessGrant grant, CancellationToken cancellationToken)
+    {
+        if (grant.Subject.Value is not ApiClientId client || serviceAccounts is null)
+            return true;
+        var stored = await serviceAccounts.FindAsync(grant.Partition, client, cancellationToken).ConfigureAwait(false);
+        return stored is null || (stored.Account.Partition == grant.Partition && ScopeContains(stored.Account.Scope, grant.Scope));
+    }
+
     public static bool ScopeContains(GrantScope container, GrantScope candidate) => container switch
     {
         TenantGrantScope => true,

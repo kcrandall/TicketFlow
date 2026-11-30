@@ -194,3 +194,42 @@ public sealed record ReportFactQuery
 }
 
 public sealed record ReportFactPage(IReadOnlyList<ReportFact> Items, ReportFactCursor? Next);
+
+/// <summary>A fact with the store instant it was projected (inserted) at.</summary>
+public sealed record ProjectedReportFact(ReportFact Fact, DateTimeOffset ProjectedAt);
+
+/// <summary>
+/// A bounded read of the projection feed: facts projected (inserted) at or after <see cref="ProjectedFrom"/>, after the keyset
+/// <see cref="After"/> (whose <see cref="ReportFactCursor.OccurredAt"/> carries the projection instant), in (projected at, source id,
+/// metric) order, at most <see cref="Limit"/> (1-1000) per page. Unlike <see cref="ReportFactQuery"/> (event time), a consumer
+/// following this feed never misses a fact projected late with an earlier event time. Stores whose commits can become visible out of
+/// projection order return only facts projected at least <see cref="Settle"/> ago by the store clock, so a fact that commits later can
+/// never land behind a consumer's cursor.
+/// </summary>
+public sealed record ReportFactFeedQuery
+{
+    public static readonly TimeSpan MaximumSettle = TimeSpan.FromHours(1);
+
+    public ReportFactFeedQuery(DateTimeOffset projectedFrom, ReportFactCursor? after = null, int limit = 500, TimeSpan settle = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, ReportFactQuery.MaximumLimit);
+        if (settle < TimeSpan.Zero || settle > MaximumSettle)
+            throw new ArgumentOutOfRangeException(nameof(settle), "The settle delay must be between zero and one hour.");
+        if (after is not null && (after.SourceId == Guid.Empty || !Enum.IsDefined(after.Metric)))
+            throw new ArgumentException("The cursor is invalid.", nameof(after));
+        ProjectedFrom = ReportText.Instant(projectedFrom);
+        After = after is null ? null : after with { OccurredAt = ReportText.Instant(after.OccurredAt) };
+        Limit = limit;
+        Settle = settle;
+    }
+
+    public DateTimeOffset ProjectedFrom { get; }
+    public ReportFactCursor? After { get; }
+    public int Limit { get; }
+    public TimeSpan Settle { get; }
+}
+
+/// <summary>A projection-feed page; <see cref="Next"/> continues the same feed (its instant is a projection instant).</summary>
+public sealed record ReportFactFeedPage(IReadOnlyList<ProjectedReportFact> Items, ReportFactCursor? Next);
+

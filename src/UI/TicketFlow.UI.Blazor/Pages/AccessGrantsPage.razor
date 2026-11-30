@@ -39,6 +39,12 @@
 <div class="tf-card">
     <div class="tf-card__header"><div><div class="tf-card__title">New grant</div><div class="tf-card__description">You can only grant roles whose permissions you hold on the target.</div></div></div>
     <div class="tf-card__content">
+        @if (scopeOptions.Count == 0)
+        {
+            <div class="tf-small tf-muted" data-no-grant-targets>You do not manage access on any target in this workspace.</div>
+        }
+        else
+        {
         <TfForm Action="access.grant.create" Class="tf-form">
             <div class="tf-form-grid">
                 <div class="tf-field"><label class="tf-label" for="tf-g-kind">Subject type</label>
@@ -48,9 +54,7 @@
                     <select id="tf-g-role" name="role" class="tf-select">@foreach (var role in roleNames) { <option value="@role.Key">@role.Value</option> }</select></div>
                 <div class="tf-field"><label class="tf-label" for="tf-g-scope">Scope</label>
                     <select id="tf-g-scope" name="scope" class="tf-select">
-                        <option value="workspace">Whole workspace</option>
-                        @foreach (var team in Teams) { <option value="team:@team.Id.Value">Team · @team.Name</option> }
-                        @foreach (var inbox in Inboxes) { <option value="inbox:@inbox.Inbox.Id.Value">Inbox · @inbox.Inbox.Name</option> }
+                        @foreach (var option in scopeOptions) { <option value="@option.Value" selected="@(option.Value == selectedScope)">@option.Label</option> }
                     </select></div>
                 <div class="tf-field"><label class="tf-label" for="tf-g-effect">Effect</label>
                     <select id="tf-g-effect" name="effect" class="tf-select"><option value="Allow">Allow</option><option value="Deny">Deny</option></select></div>
@@ -58,6 +62,7 @@
             </div>
             <div class="tf-form-actions"><BbButton Type="ButtonType.Submit"><LucideIcon Name="key-round" Size="14" />Create grant</BbButton></div>
         </TfForm>
+        }
     </div>
 </div>
 </AccessGate>
@@ -65,6 +70,8 @@
 @code {
     private readonly List<StoredAccessGrant> grants = [];
     private readonly Dictionary<string, string> roleNames = [];
+    private IReadOnlyList<UiScopeOption> scopeOptions = [];
+    private string? selectedScope;
 
     private string RoleName(RoleId role) => roleNames.GetValueOrDefault(role.Value, role.Value);
 
@@ -93,6 +100,10 @@
             return;
         foreach (var role in roles)
             roleNames[role.Role.Id.Value] = role.Role.Name;
+        // Only targets the viewer manages access on (an inbox- or team-scoped administrator never defaults to the whole workspace).
+        scopeOptions = await ScopeOptionsAsync(AccessPermissions.AccessManage);
+        var posted = Session.FormValue("scope", null);
+        selectedScope = scopeOptions.FirstOrDefault(option => option.Value == posted)?.Value ?? scopeOptions.FirstOrDefault()?.Value;
         var targets = new List<GrantScope>(1 + Teams.Count + Inboxes.Count) { new WorkspaceGrantScope(Session.Scope.WorkspaceId) };
         foreach (var team in Teams)
             targets.Add(new TeamGrantScope(Session.Scope.WorkspaceId, team.Id));

@@ -63,5 +63,10 @@ public static class PostgresAccessMigrations
         ALTER TABLE tf_access_grants ADD COLUMN target_key bytea GENERATED ALWAYS AS
             (tf_key_v1(tenant_id, project_id, environment_id, app_id, workspace_id, scope_level::text, coalesce(team_id, inbox_id, ''))) STORED;
         CREATE INDEX tf_access_grants_target ON tf_access_grants (target_key) WHERE target_key IS NOT NULL;
+        """),
+        // Version 3: break-glass listings read a partial index of the target's break-glass grants only, so listing them never scans
+        // the target's standard grants (bounded hash key only, like every other access index).
+        new(3, "break-glass-target-index", """
+        CREATE INDEX tf_access_grants_break_glass ON tf_access_grants (target_key) WHERE grant_kind = 2 AND target_key IS NOT NULL;
         """)]);
 }

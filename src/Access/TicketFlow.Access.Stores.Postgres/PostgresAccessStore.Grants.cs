@@ -60,6 +60,17 @@ public sealed partial class PostgresAccessStore
         ORDER BY grant_id COLLATE "C" LIMIT @limit
         """;
 
+    private const string ListBreakGlassForTargetSql = $"""
+        SELECT {GrantColumns} FROM tf_access_grants
+        WHERE target_key=tf_key_v1(@tenant, @project, @environment, @app, @workspace, @scope_level::text, coalesce(@team, @inbox, ''))
+          AND {ScopeWhere} AND scope_level=@scope_level AND workspace_id=@workspace
+          AND team_id IS NOT DISTINCT FROM @team AND inbox_id IS NOT DISTINCT FROM @inbox
+          AND grant_kind=2
+          AND (@after::text IS NULL OR grant_id COLLATE "C" > @after)
+          AND (@valid_at::timestamptz IS NULL OR ((valid_from IS NULL OR valid_from <= @valid_at) AND (valid_until IS NULL OR valid_until > @valid_at)))
+        ORDER BY grant_id COLLATE "C" LIMIT @limit
+        """;
+
     public async Task<StoredAccessGrant?> GetAsync(AccessPartition partition, GrantId id, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(partition);
@@ -165,6 +176,34 @@ public sealed partial class PostgresAccessStore
         AddText(command, "inbox", inbox);
         if (after is { } cursor)
             AddText(command, "after", cursor.Value);
+        AddInt(command, "limit", limit);
+        var result = new List<StoredAccessGrant>(Math.Min(limit, 256));
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            result.Add(ReadGrant(reader, partition));
+        return result;
+    }
+
+    public async Task<IReadOnlyList<StoredAccessGrant>> ListBreakGlassForTargetAsync(AccessPartition partition, GrantScope target, int limit, GrantId? after = null,
+        DateTimeOffset? validAt = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(partition);
+        AccessGrantTargets.Validate(target, limit, after);
+        var (level, workspace, team, inbox) = target switch
+        {
+            TenantGrantScope => throw new ArgumentException("Tenant scopes cannot be listed by target.", nameof(target)),
+            WorkspaceGrantScope scope => ((short)2, scope.Workspace.Value, (string?)null, (string?)null),
+            TeamGrantScope scope => ((short)3, scope.Workspace.Value, scope.Team.Value, null),
+            InboxGrantScope scope => ((short)4, scope.Workspace.Value, null, scope.Inbox.Value),
+        };
+        await using var command = source.CreateCommand(ListBreakGlassForTargetSql);
+        AddPartition(command, partition);
+        AddShort(command, "scope_level", level);
+        AddText(command, "workspace", workspace);
+        AddText(command, "team", team);
+        AddText(command, "inbox", inbox);
+        AddText(command, "after", after?.Value);
+        command.Parameters.Add(new NpgsqlParameter<DateTimeOffset?>("valid_at", NpgsqlTypes.NpgsqlDbType.TimestampTz) { TypedValue = validAt?.ToUniversalTime() });
         AddInt(command, "limit", limit);
         var result = new List<StoredAccessGrant>(Math.Min(limit, 256));
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);

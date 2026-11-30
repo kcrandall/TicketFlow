@@ -387,7 +387,10 @@ public readonly record struct StoredLinkSuggestionWrite(StoredContactLinkSuggest
 /// <item>At most one <see cref="ContactLinkSuggestionStatus.Pending"/> suggestion exists per (candidate, account) pair, enforced
 /// atomically: creating a duplicate returns the existing pending suggestion with <see cref="StoredLinkSuggestionWrite.Created"/> false.
 /// At most <see cref="MaximumPendingSuggestions"/> pending suggestions exist per scope.</item>
-/// <item>Suggestion updates are compare-and-set; the pair, evidence and creation fields are immutable.</item>
+/// <item>Suggestion updates are compare-and-set; the pair, evidence and creation fields are immutable. A decided suggestion never becomes
+/// pending again, except an acceptance claim (<see cref="IsAcceptanceClaim"/>: accepted without a merge yet) released after its merge
+/// was refused; releasing applies the one-pending-per-pair rule atomically and returns a conflict when the pair gained another pending
+/// suggestion meanwhile.</item>
 /// <item>Listing applies the <see cref="AccessFilter"/> to both the candidate and the account contact (resource shape of
 /// <see cref="ContactAccess.Resource(StoredContact)"/>, tombstones included) inside a bounded keyset scan; suggestions whose contacts
 /// no longer exist are never returned.</item>
@@ -397,6 +400,16 @@ public interface IContactLinkingStore
 {
     public const int MaximumPendingSuggestions = 100_000;
     public const int MaximumPruneBatch = 10_000;
+
+    /// <summary>
+    /// An acceptance claim: the suggestion was fenced as accepted on its pending revision before the merge ran, and no merge is recorded
+    /// yet. Only the claim holder writes it next (recording the merge, or releasing it back to pending when the merge was refused).
+    /// </summary>
+    public static bool IsAcceptanceClaim(ContactLinkSuggestion suggestion)
+    {
+        ArgumentNullException.ThrowIfNull(suggestion);
+        return suggestion.Status == ContactLinkSuggestionStatus.Accepted && suggestion.Merge is null;
+    }
 
     Task<StoredContactLinkingPolicy?> GetPolicyAsync(TicketScope scope, CancellationToken cancellationToken = default);
 

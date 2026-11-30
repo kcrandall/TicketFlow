@@ -614,6 +614,57 @@ public sealed partial class ServiceAccountsAndRoleFederationTests
             Assert.AreEqual(TicketFlow.UI.Blazor.Infrastructure.UiSessionState.NoPrincipal, session.State);
         }
 
+        // 1b. A configured host resolver is authoritative for native TicketFlow API keys too: an enabled, in-scope native
+        //     API key refused (null) by the host resolver MUST NOT get a ready UI session via the built-in claims resolver.
+        var apiKeyServices = new ServiceCollection();
+        apiKeyServices.AddTicketFlow()
+            .AddAccessControl()
+            .AddInMemoryAccessStores()
+            .AddTicketFlowEndpoints(o => o.Partition = partition)
+            .AddTicketFlowBlazorUI(o => o.Workspace = workspace);
+        apiKeyServices.AddScoped<ITicketFlowPrincipalResolver, NullReturningResolver>();
+        var nativeKeyClient = new ApiClientId("sa-native-key-ui");
+        System.Security.Claims.ClaimsPrincipal NativeApiKeyUser() => new(new System.Security.Claims.ClaimsIdentity(
+        [
+            new System.Security.Claims.Claim("client_id", nativeKeyClient.Value),
+            new System.Security.Claims.Claim("amr", "api_key"),
+            new System.Security.Claims.Claim("api_key_id", "key-native-ui"),
+            new System.Security.Claims.Claim("api_key_prefix", "tf_sa_native"),
+            new System.Security.Claims.Claim("tenant_id", partition.TenantId),
+            new System.Security.Claims.Claim("project_id", partition.ProjectId),
+            new System.Security.Claims.Claim("environment_id", partition.EnvironmentId),
+            new System.Security.Claims.Claim("app_id", partition.AppId),
+        ], "ApiKey"));
+
+        await using (var provider = apiKeyServices.BuildServiceProvider())
+        {
+            await provider.GetRequiredService<IServiceAccountStore>().CreateAsync(
+                new ServiceAccount(nativeKeyClient, partition, new WorkspaceGrantScope(workspace), "Native Key UI SA"), "system:test");
+            using var serviceScope = provider.CreateScope();
+            var http = new Microsoft.AspNetCore.Http.DefaultHttpContext { RequestServices = serviceScope.ServiceProvider, User = NativeApiKeyUser() };
+            var session = await TicketFlow.UI.Blazor.Infrastructure.TicketFlowUISession.ResolvePrincipalAsync(http);
+            Assert.AreEqual(TicketFlow.UI.Blazor.Infrastructure.UiSessionState.NoPrincipal, session.State,
+                "A host principal resolver refusal must be authoritative for native API keys in the UI, matching MCP and HTTP endpoints.");
+        }
+
+        // Without a configured host resolver the same native API key still resolves through the built-in claims resolver.
+        var builtInOnlyServices = new ServiceCollection();
+        builtInOnlyServices.AddTicketFlow()
+            .AddAccessControl()
+            .AddInMemoryAccessStores()
+            .AddTicketFlowEndpoints(o => o.Partition = partition)
+            .AddTicketFlowBlazorUI(o => o.Workspace = workspace);
+        await using (var provider = builtInOnlyServices.BuildServiceProvider())
+        {
+            await provider.GetRequiredService<IServiceAccountStore>().CreateAsync(
+                new ServiceAccount(nativeKeyClient, partition, new WorkspaceGrantScope(workspace), "Native Key UI SA"), "system:test");
+            using var serviceScope = provider.CreateScope();
+            var http = new Microsoft.AspNetCore.Http.DefaultHttpContext { RequestServices = serviceScope.ServiceProvider, User = NativeApiKeyUser() };
+            var session = await TicketFlow.UI.Blazor.Infrastructure.TicketFlowUISession.ResolvePrincipalAsync(http);
+            Assert.AreEqual(TicketFlow.UI.Blazor.Infrastructure.UiSessionState.Ready, session.State);
+            Assert.AreEqual(nativeKeyClient, Assert.IsInstanceOfType<ApiClientPrincipal>(session.Principal).ClientId);
+        }
+
         // 2. Staff-mapped user (sub != UserId) still gets ExternalRoles and IdentityProvider enriched cleanly!
         var mappedServices = new ServiceCollection();
         mappedServices.AddTicketFlow()

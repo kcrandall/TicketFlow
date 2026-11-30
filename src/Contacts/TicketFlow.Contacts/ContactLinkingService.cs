@@ -564,7 +564,24 @@ public sealed class ContactLinkingService : IContactLinkingService
         var claim = await ClaimAsync(actor, scope, stored, cancellationToken).ConfigureAwait(false);
         if (claim is not { } claimed)
             return new ContactRefused(ContactRefusal.Conflict, [], (await linking.GetSuggestionAsync(scope, stored.Suggestion.Id, cancellationToken).ConfigureAwait(false))?.Revision);
-        return await MergeAsync(actor, scope, account, candidate, AcceptJustification, cancellationToken).ConfigureAwait(false) switch
+        ContactMergeAttempt mergeAttempt;
+        try
+        {
+            mergeAttempt = await MergeAsync(actor, scope, account, candidate, AcceptJustification, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            try
+            {
+                await ReleaseClaimCoreAsync(scope, claimed, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Preserve the original merge failure while releasing the claim best-effort.
+            }
+            throw;
+        }
+        return mergeAttempt switch
         {
             ContactMergedInto merged => await FinishAcceptSuggestionAsync(actor, scope, claimed, merged, cancellationToken).ConfigureAwait(false),
             ContactRefused mergeRefused => await ReleaseClaimAsync(scope, claimed, mergeRefused, cancellationToken).ConfigureAwait(false),
@@ -583,18 +600,23 @@ public sealed class ContactLinkingService : IContactLinkingService
     }
 
     /// <summary>
-    /// The merge was refused after the claim: release the claim back to pending so the suggestion can be retried or rejected. When the
-    /// pair gained another pending suggestion meanwhile, the claim is superseded instead. Either way no merge happened.
+    /// The merge was refused or threw after the claim: release the claim back to pending so the suggestion can be retried or rejected. When
+    /// the pair gained another pending suggestion meanwhile, the claim is superseded instead. Either way no merge happened.
     /// </summary>
     private async Task<ContactLinkSuggestionAcceptResult> ReleaseClaimAsync(TicketScope scope, StoredContactLinkSuggestion claimed, ContactRefused mergeRefused,
         CancellationToken cancellationToken)
+    {
+        await ReleaseClaimCoreAsync(scope, claimed, cancellationToken).ConfigureAwait(false);
+        return mergeRefused;
+    }
+
+    private async Task ReleaseClaimCoreAsync(TicketScope scope, StoredContactLinkSuggestion claimed, CancellationToken cancellationToken)
     {
         var claim = claimed.Suggestion;
         var released = new ContactLinkSuggestion(claim.Id, claim.Candidate, claim.Account, claim.Evidence, claim.EvidenceVerified, ContactLinkSuggestionStatus.Pending,
             claim.CreatedAt, Now < claim.UpdatedAt ? claim.UpdatedAt : Now, claim.CreatedBy);
         if (await linking.UpdateSuggestionAsync(scope, released, claimed.Revision, cancellationToken).ConfigureAwait(false) is not { Value: StoreApplied<StoredContactLinkSuggestion> })
             _ = await linking.UpdateSuggestionAsync(scope, claim.Decide(ContactLinkSuggestionStatus.Superseded, null, Now), claimed.Revision, cancellationToken).ConfigureAwait(false);
-        return mergeRefused;
     }
 
     private async Task<ContactLinkSuggestionAcceptResult> FinishAcceptSuggestionAsync(PrincipalRef actor, TicketScope scope, StoredContactLinkSuggestion claimed,

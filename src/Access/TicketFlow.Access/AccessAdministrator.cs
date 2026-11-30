@@ -862,10 +862,10 @@ public sealed class AccessAdministrator : IAccessAdministrator
         var role = BuiltInRoles.Find(grant.Role) ?? (await roles.GetAsync(actor.Scope, grant.Role, cancellationToken).ConfigureAwait(false))?.Role;
         if (AccessGrantValidator.Validate(grant, role, engine.Now) is GrantInvalid invalid)
             return new(TicketFailureKind.Invalid, invalid.Errors);
-        if (!await engine.GrantFitsSubjectServiceAccountAsync(grant, cancellationToken).ConfigureAwait(false))
-            return new(TicketFailureKind.Invalid, ["The grant is broader than the target service account's scope."]);
         if (grant.Effect == GrantEffect.Deny)
             return null;
+        if (!await engine.GrantFitsSubjectServiceAccountAsync(grant, cancellationToken).ConfigureAwait(false))
+            return new(TicketFailureKind.Invalid, ["The grant is broader than the target service account's scope."]);
         var granted = role!.IncludesAllPermissions ? engine.Catalog.Definitions.Select(definition => definition.Permission) : role.Permissions;
         return RequireHeld(loadedContext, granted, AccessEngine.Target(actor.Scope, grant.Scope), grant.Scope is TenantGrantScope);
     }

@@ -577,10 +577,34 @@ public sealed class ContactLinkingReviewTests
         Assert.AreEqual(1, fixture.Store.AuditEvents.Count(item => item.Kind == ContactAuditKind.LinkSuggestionAccepted));
     }
 
-    /// <summary>Runs <see cref="BeforeNextUpdate"/> (once) before the next suggestion update reaches the inner store.</summary>
+    [TestMethod]
+    public async Task ClaimedAcceptanceWhoseMergeThrowsOrCancelsReleasesTheSuggestionForRetry()
+    {
+        var (fixture, pausing, view) = await PendingSuggestionAsync();
+        using var _ = fixture;
+        using var cts = new CancellationTokenSource();
+        // Cancel the caller's token right after the claim write commits so MergeAsync throws OperationCanceledException.
+        pausing.AfterNextUpdate = () => cts.CancelAsync();
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            fixture.Linking.AcceptSuggestionAsync(fixture.Owner, view.Id, view.Revision, cancellationToken: cts.Token));
+
+        Assert.IsNull((await fixture.Store.GetAsync(fixture.Scope, new ContactId("widget-race")))!.Contact.MergedInto);
+        var released = (await fixture.LinkingStore.GetSuggestionAsync(fixture.Scope, view.Id))!;
+        Assert.AreEqual(ContactLinkSuggestionStatus.Pending, released.Suggestion.Status, "the claim must roll back even when the caller token was canceled");
+        Assert.IsNull(released.Suggestion.DecidedBy);
+        Assert.AreEqual(view.Revision + 2, released.Revision);
+
+        var retried = Assert.IsInstanceOfType<ContactLinkSuggestionAccepted>((await fixture.Linking.AcceptSuggestionAsync(fixture.Owner, view.Id, released.Revision)).Value);
+        Assert.AreEqual(ContactLinkSuggestionStatus.Accepted, retried.Suggestion.Status);
+        Assert.AreEqual(retried.Merge.MergeId, retried.Suggestion.Merge);
+    }
+
+    /// <summary>Runs <see cref="BeforeNextUpdate"/> (once) before and <see cref="AfterNextUpdate"/> (once) after the next suggestion update reaches the inner store.</summary>
     private sealed class PausingLinkingStore(IContactLinkingStore inner) : IContactLinkingStore
     {
         public Func<Task>? BeforeNextUpdate { get; set; }
+        public Func<Task>? AfterNextUpdate { get; set; }
 
         public Task<StoredContactLinkingPolicy?> GetPolicyAsync(TicketScope scope, CancellationToken cancellationToken = default) => inner.GetPolicyAsync(scope, cancellationToken);
 
@@ -596,12 +620,18 @@ public sealed class ContactLinkingReviewTests
         public async Task<StoreWriteResult<StoredContactLinkSuggestion, ContactWriteRejection>> UpdateSuggestionAsync(TicketScope scope, ContactLinkSuggestion suggestion,
             long expectedRevision, CancellationToken cancellationToken = default)
         {
-            if (BeforeNextUpdate is { } hook)
+            if (BeforeNextUpdate is { } before)
             {
                 BeforeNextUpdate = null;
-                await hook().ConfigureAwait(false);
+                await before().ConfigureAwait(false);
             }
-            return await inner.UpdateSuggestionAsync(scope, suggestion, expectedRevision, cancellationToken).ConfigureAwait(false);
+            var result = await inner.UpdateSuggestionAsync(scope, suggestion, expectedRevision, cancellationToken).ConfigureAwait(false);
+            if (AfterNextUpdate is { } after)
+            {
+                AfterNextUpdate = null;
+                await after().ConfigureAwait(false);
+            }
+            return result;
         }
 
         public Task<ContactLinkSuggestionStorePage> ListSuggestionsAsync(TicketScope scope, ContactLinkSuggestionQuery query, AccessFilter filter, CancellationToken cancellationToken = default) =>

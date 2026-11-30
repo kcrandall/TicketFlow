@@ -36,8 +36,11 @@ public sealed partial class ServiceAccountTests
             Assert.AreEqual(TicketFailureKind.Invalid, failure.Kind, id);
             Assert.IsNull(await fixture.Grants.GetAsync(fixture.Partition, new GrantId(id)), id);
         }
-        Assert.IsTrue((await fixture.Admin.CreateGrantAsync(owner, For("sa-g-workspace-deny", fixture.Workspace, GrantEffect.Deny))).TryGetValue(out TicketFailure _),
-            "deny grants are held to the same ceiling");
+        // Broader Deny kill-switch grants remain allowed and updatable for registered service accounts.
+        Assert.IsTrue((await fixture.Admin.CreateGrantAsync(owner, For("sa-g-workspace-deny", fixture.Workspace, GrantEffect.Deny))).IsSuccess,
+            "broader deny kill-switch grants remain allowed");
+        Assert.IsTrue((await fixture.Admin.UpdateGrantAsync(owner, For("sa-g-workspace-deny", TenantGrantScope.Instance, GrantEffect.Deny), 1)).IsSuccess,
+            "broader deny kill-switch grants remain updatable");
         Assert.IsTrue((await fixture.Admin.CreateGrantAsync(owner, For("sa-g-inbox", inbox))).IsSuccess, "a grant within the account's own scope is allowed");
 
         // Updates cannot widen an existing grant past the ceiling either.

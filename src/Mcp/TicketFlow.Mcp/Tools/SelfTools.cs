@@ -138,7 +138,9 @@ public sealed class SelfTools(TicketFlowToolContext context)
             else
                 permissions = [new Permission(permission!).Value];
 
-            var (resource, described) = await ResourceAsync(principal, conversationId, contactId, inboxId, teamId, cancellationToken);
+            var (resource, described) = descriptor?.WorkspaceOnly == true
+                ? (WorkspaceResources.Workspace(principal.Scope), "workspace")
+                : await ResourceAsync(principal, conversationId, contactId, inboxId, teamId, cancellationToken);
             if (resource is null)
                 return TicketFlowToolError.NotFound(described);
             var evaluator = context.Service<IAccessEvaluator>();

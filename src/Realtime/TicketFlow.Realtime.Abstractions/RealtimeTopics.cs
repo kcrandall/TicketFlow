@@ -90,14 +90,23 @@ public sealed record AgentSubscriber : RealtimeSubscriber
 /// </summary>
 public sealed record VisitorSubscriber : RealtimeSubscriber
 {
-    public VisitorSubscriber(TicketScope scope, VisitorSessionId session)
+    public VisitorSubscriber(TicketScope scope, VisitorSessionId session, long? sessionRevision = null)
     {
         Scope = scope ?? throw new ArgumentNullException(nameof(scope));
         Session = session.IsInitialized ? session : throw new ArgumentException("A session identifier is required.", nameof(session));
+        if (sessionRevision is <= 0)
+            throw new ArgumentOutOfRangeException(nameof(sessionRevision), "Session revisions are positive.");
+        SessionRevision = sessionRevision;
     }
 
     public override TicketScope Scope { get; }
     public VisitorSessionId Session { get; }
+
+    /// <summary>
+    /// Optional session revision at which this connection authenticated. When present, <see cref="VisitorSessionEndedEvent"/> instances
+    /// with <see cref="VisitorSessionEndedEvent.BeforeRevision"/> less than or equal to this revision do not close this connection.
+    /// </summary>
+    public long? SessionRevision { get; }
 
     public override string ToString() => "VisitorSubscriber { <redacted> }";
 }

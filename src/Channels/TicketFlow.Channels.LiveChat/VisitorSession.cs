@@ -112,12 +112,14 @@ public sealed record VisitorSession
         DateTimeOffset? tokenIssuedAt = null,
         DateTimeOffset? expiresAt = null,
         (ReadOnlyMemory<byte> Hash, DateTimeOffset ValidUntil)? previous = null,
+        bool clearPrevious = false,
         VerifiedVisitorIdentity? identity = null,
         string? displayName = null,
         IReadOnlyDictionary<string, string>? prechat = null,
         bool? revoked = null) =>
         new(Id, ConfigurationId, Inbox, VisitorId, tokenHash ?? TokenHash, CreatedAt, tokenIssuedAt ?? TokenIssuedAt, expiresAt ?? ExpiresAt,
-            previous is { } p ? p.Hash : PreviousTokenHash, previous is { } q ? q.ValidUntil : PreviousTokenValidUntil,
+            clearPrevious ? null : previous is { } p ? p.Hash : PreviousTokenHash,
+            clearPrevious ? null : previous is { } q ? q.ValidUntil : PreviousTokenValidUntil,
             identity ?? Identity, displayName ?? DisplayName, prechat ?? Prechat, revoked ?? Revoked);
 
     public bool Equals(VisitorSession? other) =>

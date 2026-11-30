@@ -1,6 +1,8 @@
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Http.Metadata;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -52,21 +54,39 @@ public static class TicketFlowSignalRExtensions
     public static RouteHandlerBuilder MapLiveChatAttachmentUpload(this IEndpointRouteBuilder endpoints, string pattern = "/ticketflow/livechat/attachments")
     {
         ArgumentNullException.ThrowIfNull(endpoints);
-        return endpoints.MapPost(pattern, async (HttpContext http, ILiveChatVisitorService visitors, IVisitorPartitionResolver partitions, IOptions<TicketFlowSignalROptions> options) =>
+        var builder = endpoints.MapPost(pattern, async (HttpContext http, ILiveChatVisitorService visitors, IVisitorPartitionResolver partitions, IOptions<TicketFlowSignalROptions> options) =>
         {
             if (partitions.Resolve(http) is not { } partition)
                 return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
             var authorization = http.Request.Headers.Authorization.ToString();
             if (!authorization.StartsWith("Bearer ", StringComparison.Ordinal))
                 return Results.Unauthorized();
-            if (http.Request.ContentLength is { } length && length > options.Value.MaximumUploadBytes)
+            var maxUploadBytes = Math.Max(0L, options.Value.MaximumUploadBytes);
+            if (http.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } bodySizeFeature)
+                bodySizeFeature.MaxRequestBodySize = maxUploadBytes;
+            if (http.Request.ContentLength is { } length && length > maxUploadBytes)
                 return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
             var origin = http.Request.Headers.Origin.ToString() is { Length: > 0 } header ? header : null;
             var session = await visitors.AuthenticateAsync(partition, authorization["Bearer ".Length..].Trim(), origin, http.RequestAborted).ConfigureAwait(false);
             if (session.Value is not TicketValue<VisitorSessionContext> authenticated)
                 return session.Value is LiveChatRefused { Reason: LiveChatRefusal.OriginNotAllowed } ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Unauthorized();
             var fileName = Uri.UnescapeDataString(http.Request.Headers[FileNameHeader].ToString());
-            var result = await visitors.UploadAttachmentAsync(authenticated.Value, fileName, http.Request.ContentType ?? string.Empty, http.Request.Body, http.RequestAborted).ConfigureAwait(false);
+            var boundedBody = new BoundedUploadStream(http.Request.Body, maxUploadBytes);
+            TicketResult<AttachmentRef, LiveChatRefused> result;
+            try
+            {
+                result = await visitors.UploadAttachmentAsync(authenticated.Value, fileName, http.Request.ContentType ?? string.Empty, boundedBody, http.RequestAborted).ConfigureAwait(false);
+            }
+            catch (UploadLimitExceededException)
+            {
+                return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
+            }
+            catch (BadHttpRequestException error) when (error.StatusCode == StatusCodes.Status413PayloadTooLarge)
+            {
+                return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
+            }
+            if (boundedBody.LimitExceeded)
+                return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
             return result.Value switch
             {
                 TicketValue<AttachmentRef> stored => Results.Json(RealtimeWireFormat.Attachment(stored.Value), JsonSerializerOptions.Web),
@@ -77,5 +97,75 @@ public static class TicketFlowSignalRExtensions
                 _ => Results.BadRequest(),
             };
         }).DisableAntiforgery();
+        if (endpoints.ServiceProvider.GetService<IOptions<TicketFlowSignalROptions>>()?.Value.MaximumUploadBytes is { } configuredLimit)
+            builder.WithMetadata(new UploadRequestSizeLimitMetadata(Math.Max(0L, configuredLimit)));
+        return builder;
+    }
+
+    private sealed class UploadRequestSizeLimitMetadata(long maxRequestBodySize) : IRequestSizeLimitMetadata
+    {
+        public long? MaxRequestBodySize { get; } = maxRequestBodySize;
+    }
+
+    private sealed class UploadLimitExceededException() : IOException("The upload body exceeds MaximumUploadBytes.");
+
+    private sealed class BoundedUploadStream(Stream inner, long maximumBytes) : Stream
+    {
+        private long read;
+        private bool limitExceeded;
+
+        public bool LimitExceeded => limitExceeded;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => read; set => throw new NotSupportedException(); }
+
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+        public override int Read(Span<byte> buffer)
+        {
+            var cap = SliceForLimit(buffer.Length);
+            return Count(inner.Read(buffer[..cap]));
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            var cap = SliceForLimit(buffer.Length);
+            return Count(await inner.ReadAsync(buffer[..cap], cancellationToken).ConfigureAwait(false));
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override void Flush()
+        {
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        private int SliceForLimit(int requested)
+        {
+            if (limitExceeded)
+                throw new UploadLimitExceededException();
+            if (requested <= 0)
+                return 0;
+            var remaining = maximumBytes - read;
+            return remaining >= requested ? requested : (int)(remaining + 1);
+        }
+
+        private int Count(int bytes)
+        {
+            read += bytes;
+            if (read > maximumBytes)
+            {
+                limitExceeded = true;
+                throw new UploadLimitExceededException();
+            }
+            return bytes;
+        }
     }
 }

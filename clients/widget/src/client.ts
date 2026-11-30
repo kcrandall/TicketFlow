@@ -99,7 +99,8 @@ export class ChatClient {
 
   /** Verifies the visitor: `hmac` (value = user id, signature = hex HMAC from the site's backend) or `token` (value = signed token). */
   async identify(method: "hmac" | "token", value: string, signature?: string, displayName?: string): Promise<void> {
-    await this.call("Identify", method, value, signature ?? null, displayName ?? null);
+    const data = await this.call<{ verified?: boolean; token?: string | null }>("Identify", method, value, signature ?? null, displayName ?? null);
+    if (data?.token) this.tokens.set(data.token);
   }
 
   async send(text: string, attachments: Attachment[] = []): Promise<SendResult> {

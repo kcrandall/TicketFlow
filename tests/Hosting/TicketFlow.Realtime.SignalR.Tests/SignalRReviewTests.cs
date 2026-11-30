@@ -1,9 +1,13 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.DependencyInjection;
 using TicketFlow.Access;
 using TicketFlow.Channels;
 using TicketFlow.Channels.LiveChat;
+using TicketFlow.Conversations;
 using TicketFlow.Core;
 using TicketFlow.Realtime;
 using TicketFlow.Workspaces;
@@ -200,6 +204,174 @@ public sealed class SignalRReviewTests
         Assert.AreEqual("limit-reached", Error(await visitor.InvokeAsync<JsonElement>("Connect", WidgetKey, null)));
         Assert.IsEmpty(tracker.ActiveConnections, "Subscribe failure must disconnect the hub registration.");
         Assert.AreEqual("unauthenticated", Error(await visitor.InvokeAsync<JsonElement>("SendMessage", "c1", "hi", null)));
+    }
+
+    [TestMethod]
+    public async Task AttachmentUploadEnforcesMaximumUploadBytesForChunkedRequestsWithoutOrphanAttachments()
+    {
+        var store = new CountingAttachmentStore();
+        long? observedContentLength = -1;
+        await using var host = await CreateAsync(
+            configure: options => options.MaximumUploadBytes = 16,
+            onRequest: http =>
+            {
+                if (http.Request.Path == "/ticketflow/livechat/attachments")
+                    observedContentLength = http.Request.ContentLength;
+            },
+            configureServices: services => services.AddSingleton<IAttachmentStore>(store));
+
+        var visitor = host.Hub(VisitorPath);
+        await visitor.StartAsync();
+        var token = Ok(await visitor.InvokeAsync<JsonElement>("Connect", WidgetKey, null)).GetProperty("token").GetString()!;
+        var client = host.Server.CreateClient();
+
+        HttpRequestMessage ChunkedUpload(byte[] payload)
+        {
+            var request = new HttpRequestMessage(HttpMethod.Post, "/ticketflow/livechat/attachments") { Content = new ChunkedBytesContent(payload) };
+            request.Content.Headers.ContentType = new MediaTypeHeaderValue("image/png");
+            request.Headers.Add("Origin", Origin);
+            request.Headers.Add(TicketFlowSignalRExtensions.FileNameHeader, "photo.png");
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            return request;
+        }
+
+        // Exact limit succeeds when Content-Length is absent (chunked transfer).
+        var exact = await client.SendAsync(ChunkedUpload(new byte[16]));
+        Assert.IsNull(observedContentLength, "Chunked request must omit Content-Length.");
+        Assert.AreEqual(HttpStatusCode.OK, exact.StatusCode);
+        Assert.AreEqual(16, JsonElement.Parse(await exact.Content.ReadAsStringAsync()).GetProperty("sizeBytes").GetInt64());
+        Assert.AreEqual(1, store.StoredCount);
+
+        // One byte over MaximumUploadBytes with no Content-Length returns 413 and leaves no orphan attachment.
+        var oneOver = await client.SendAsync(ChunkedUpload(new byte[17]));
+        Assert.IsNull(observedContentLength);
+        Assert.AreEqual(HttpStatusCode.RequestEntityTooLarge, oneOver.StatusCode);
+        Assert.AreEqual(1, store.StoredCount, "Exceeded chunked upload must not leave an orphan attachment.");
+
+        // Larger chunked payload also returns 413 without storing.
+        var large = await client.SendAsync(ChunkedUpload(new byte[1024]));
+        Assert.IsNull(observedContentLength);
+        Assert.AreEqual(HttpStatusCode.RequestEntityTooLarge, large.StatusCode);
+        Assert.AreEqual(1, store.StoredCount);
+
+        // Fixed Content-Length fast-path still returns 413.
+        var fixedOver = new HttpRequestMessage(HttpMethod.Post, "/ticketflow/livechat/attachments") { Content = new ByteArrayContent(new byte[17]) };
+        fixedOver.Content.Headers.ContentType = new MediaTypeHeaderValue("image/png");
+        fixedOver.Headers.Add("Origin", Origin);
+        fixedOver.Headers.Add(TicketFlowSignalRExtensions.FileNameHeader, "photo.png");
+        fixedOver.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        Assert.AreEqual(HttpStatusCode.RequestEntityTooLarge, (await client.SendAsync(fixedOver)).StatusCode);
+        Assert.AreEqual(1, store.StoredCount);
+    }
+
+    [TestMethod]
+    public async Task VisitorIdentifyRotatesTokenAndDisconnectsPreElevationConnections()
+    {
+        var secret = Encoding.UTF8.GetBytes("an-inbox-secret-of-at-least-32-bytes!!");
+        await using var host = await CreateAsync(configureServices: services =>
+            services.AddSingleton<ILiveChatIdentitySecretResolver>(new FixedIdentitySecretResolver(secret)));
+
+        // Attacker pre-seeds / shares an anonymous visitor session token and stays connected on the hub.
+        var victimTab = host.Hub(VisitorPath);
+        var victimEvents = SignalRHost.Events(victimTab);
+        await victimTab.StartAsync();
+        var preAuthToken = Ok(await victimTab.InvokeAsync<JsonElement>("Connect", WidgetKey, null)).GetProperty("token").GetString()!;
+
+        var attackerTab = host.Hub(VisitorPath);
+        var attackerEvents = SignalRHost.Events(attackerTab);
+        var attackerClosed = new TaskCompletionSource();
+        attackerTab.Closed += _ =>
+        {
+            attackerClosed.TrySetResult();
+            return Task.CompletedTask;
+        };
+        await attackerTab.StartAsync();
+        Ok(await attackerTab.InvokeAsync<JsonElement>("Connect", WidgetKey, preAuthToken));
+
+        // Rejected identification keeps the victim's connection alive and subscribed.
+        Assert.AreEqual("identity-rejected", Error(await victimTab.InvokeAsync<JsonElement>("Identify", "hmac", "user-42", new string('0', 64), "Ada")));
+        Assert.IsFalse(attackerClosed.Task.IsCompleted);
+
+        // Legitimate identification rotates the token, keeps victimTab alive, and disconnects attackerTab.
+        var sig = VisitorIdentityHmac.Compute(secret, "user-42");
+        var identified = Ok(await victimTab.InvokeAsync<JsonElement>("Identify", "hmac", "user-42", sig, "Ada"));
+        Assert.IsTrue(identified.GetProperty("verified").GetBoolean());
+        var rotatedToken = identified.GetProperty("token").GetString();
+        Assert.IsNotNull(rotatedToken);
+        Assert.AreNotEqual(preAuthToken, rotatedToken);
+
+        Assert.AreEqual("rotated", (await NextAsync(attackerEvents, "session.ended")).GetProperty("data").GetProperty("reason").GetString());
+        await attackerClosed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.AreEqual(HubConnectionState.Disconnected, attackerTab.State);
+
+        // Victim continues chatting on the elevated connection and receives agent replies; attacker receives nothing.
+        var sent = Ok(await victimTab.InvokeAsync<JsonElement>("SendMessage", "c1", "Private billing question", null));
+        var conversation = sent.GetProperty("conversation").GetString()!;
+        Assert.AreEqual("Private billing question", (await NextAsync(victimEvents, "message")).GetProperty("data").GetProperty("body").GetString());
+        Assert.IsInstanceOfType<ConversationApplied>((await host.ReplyAsync(conversation, "Your private balance is $100")).Value);
+        await host.DispatchAsync();
+        Assert.AreEqual("Your private balance is $100", (await NextAsync(victimEvents, "message")).GetProperty("data").GetProperty("body").GetString());
+        Assert.IsFalse(attackerEvents.Reader.TryRead(out _), "Disconnected attacker must receive no post-elevation events.");
+
+        // Reconnecting or uploading with the pre-elevation anonymous token is rejected immediately.
+        var attackerRetry = host.Hub(VisitorPath);
+        await attackerRetry.StartAsync();
+        Assert.AreEqual("unauthenticated", Error(await attackerRetry.InvokeAsync<JsonElement>("Connect", WidgetKey, preAuthToken)));
+
+        var client = host.Server.CreateClient();
+        HttpRequestMessage Upload(string bearer)
+        {
+            var request = new HttpRequestMessage(HttpMethod.Post, "/ticketflow/livechat/attachments") { Content = new ByteArrayContent([1, 2, 3]) };
+            request.Content.Headers.ContentType = new MediaTypeHeaderValue("image/png");
+            request.Headers.Add("Origin", Origin);
+            request.Headers.Add(TicketFlowSignalRExtensions.FileNameHeader, "receipt.png");
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
+            return request;
+        }
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await client.SendAsync(Upload(preAuthToken))).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await client.SendAsync(Upload(rotatedToken))).StatusCode);
+
+        // Reconnecting with the rotated token works and sees the verified session.
+        var victimSecondTab = host.Hub(VisitorPath);
+        await victimSecondTab.StartAsync();
+        var resumed = Ok(await victimSecondTab.InvokeAsync<JsonElement>("Connect", WidgetKey, rotatedToken));
+        Assert.IsTrue(resumed.GetProperty("verified").GetBoolean());
+        Assert.AreEqual(conversation, resumed.GetProperty("conversations")[0].GetProperty("conversation").GetString());
+    }
+
+    private sealed class ChunkedBytesContent(byte[] bytes) : HttpContent
+    {
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) => stream.WriteAsync(bytes).AsTask();
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
+
+    private sealed class CountingAttachmentStore : IAttachmentStore
+    {
+        private readonly InMemoryAttachmentStore inner = new();
+        private int stored;
+
+        public int StoredCount => Volatile.Read(ref stored);
+
+        public async Task<StoredAttachment> StoreAsync(AttachmentUpload upload, CancellationToken cancellationToken = default)
+        {
+            var result = await inner.StoreAsync(upload, cancellationToken).ConfigureAwait(false);
+            Interlocked.Increment(ref stored);
+            return result;
+        }
+
+        public Task<AttachmentRef?> FindAsync(TicketScope scope, VisitorSessionId session, string storageRef, CancellationToken cancellationToken = default) =>
+            inner.FindAsync(scope, session, storageRef, cancellationToken);
+    }
+
+    private sealed class FixedIdentitySecretResolver(byte[] secret) : ILiveChatIdentitySecretResolver
+    {
+        public Task<ReadOnlyMemory<byte>?> ResolveAsync(TicketScope scope, string configurationId, CancellationToken cancellationToken = default) =>
+            Task.FromResult<ReadOnlyMemory<byte>?>(secret);
     }
 
     private sealed class FailingSubscribeSubscriptions : IRealtimeSubscriptions

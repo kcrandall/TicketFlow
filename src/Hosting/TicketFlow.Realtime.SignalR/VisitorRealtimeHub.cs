@@ -69,27 +69,9 @@ public sealed class VisitorRealtimeHub(IRealtimeSubscriptions subscriptions, ILi
             }
         }
 
-        subscriptions.Disconnect(Context.ConnectionId);
         Context.Items.Remove(ContextKey);
-        var subscriber = new VisitorSubscriber(session.Scope, session.Session.Session.Id);
-        if (subscriptions.Connect(new SignalRRealtimeConnection(Context.ConnectionId, subscriber, hub.Clients.Client(Context.ConnectionId), Context.Abort)).Value is not RealtimeConnected)
+        if (!await AttachSubscriptionAsync(session).ConfigureAwait(false))
             return HubResult.Failure("limit-reached");
-        try
-        {
-            if ((await subscriptions.SubscribeAsync(Context.ConnectionId, new VisitorSessionTopic(session.Scope, session.Session.Session.Id), Context.ConnectionAborted).ConfigureAwait(false))
-                .Value is not RealtimeSubscribed)
-            {
-                subscriptions.Disconnect(Context.ConnectionId);
-                Context.Items.Remove(ContextKey);
-                return HubResult.Failure("limit-reached");
-            }
-        }
-        catch
-        {
-            subscriptions.Disconnect(Context.ConnectionId);
-            Context.Items.Remove(ContextKey);
-            throw;
-        }
         Context.Items[ContextKey] = session;
 
         var widgetTask = visitors.GetSessionWidgetAsync(session, Context.ConnectionAborted);
@@ -116,7 +98,11 @@ public sealed class VisitorRealtimeHub(IRealtimeSubscriptions subscriptions, ILi
         return Store(await visitors.SubmitPrechatAsync(session, answers ?? new Dictionary<string, string>(StringComparer.Ordinal), Context.ConnectionAborted).ConfigureAwait(false));
     }
 
-    /// <summary><paramref name="method"/> is <c>hmac</c> (<paramref name="value"/> = user id, <paramref name="signature"/> = hex HMAC) or <c>token</c> (<paramref name="value"/> = signed token).</summary>
+    /// <summary>
+    /// <paramref name="method"/> is <c>hmac</c> (<paramref name="value"/> = user id, <paramref name="signature"/> = hex HMAC) or
+    /// <c>token</c> (<paramref name="value"/> = signed token). Elevating an anonymous session rotates the session token immediately
+    /// (returned in <c>token</c>) and disconnects other connections authenticated with the pre-elevation token.
+    /// </summary>
     public async Task<HubResult> Identify(string method, string value, string? signature, string? displayName)
     {
         if (Session() is not { } session)
@@ -129,7 +115,38 @@ public sealed class VisitorRealtimeHub(IRealtimeSubscriptions subscriptions, ILi
         };
         if (identification.Value is null)
             return HubResult.Failure("invalid");
-        return Store(await visitors.IdentifyAsync(session, identification, Context.ConnectionAborted).ConfigureAwait(false));
+        var detached = session.Session.Session.Identity is null;
+        if (detached)
+        {
+            subscriptions.Disconnect(Context.ConnectionId);
+            Context.Items.Remove(ContextKey);
+        }
+        switch (await visitors.IdentifyAsync(session, identification, Context.ConnectionAborted).ConfigureAwait(false))
+        {
+            case TicketValue<VisitorSessionIdentified> identified:
+                if (detached && !await AttachSubscriptionAsync(identified.Value.Context).ConfigureAwait(false))
+                    return HubResult.Failure("limit-reached");
+                Context.Items[ContextKey] = identified.Value.Context;
+                return HubResult.Success(new Dictionary<string, object?>(2, StringComparer.Ordinal)
+                {
+                    ["verified"] = identified.Value.Context.Session.Session.Identity is not null,
+                    ["token"] = identified.Value.Token,
+                });
+            case LiveChatRefused refused:
+                if (refused.Reason == LiveChatRefusal.Unauthenticated)
+                {
+                    subscriptions.Disconnect(Context.ConnectionId);
+                    Context.Items.Remove(ContextKey);
+                }
+                else if (detached)
+                {
+                    if (!await AttachSubscriptionAsync(session).ConfigureAwait(false))
+                        return HubResult.Failure("limit-reached");
+                    Context.Items[ContextKey] = session;
+                }
+                return Failure(refused);
+        }
+        return HubResult.Failure("unavailable");
     }
 
     public async Task<HubResult> SendMessage(string clientMessageId, string? text, string[]? attachments)
@@ -230,6 +247,29 @@ public sealed class VisitorRealtimeHub(IRealtimeSubscriptions subscriptions, ILi
     }
 
     private VisitorSessionContext? Session() => Context.Items.TryGetValue(ContextKey, out var value) && value is VisitorSessionContext session ? session : null;
+
+    private async Task<bool> AttachSubscriptionAsync(VisitorSessionContext session)
+    {
+        subscriptions.Disconnect(Context.ConnectionId);
+        var subscriber = new VisitorSubscriber(session.Scope, session.Session.Session.Id, session.Session.Revision);
+        if (subscriptions.Connect(new SignalRRealtimeConnection(Context.ConnectionId, subscriber, hub.Clients.Client(Context.ConnectionId), Context.Abort)).Value is not RealtimeConnected)
+            return false;
+        try
+        {
+            if ((await subscriptions.SubscribeAsync(Context.ConnectionId, new VisitorSessionTopic(session.Scope, session.Session.Session.Id), Context.ConnectionAborted).ConfigureAwait(false))
+                .Value is not RealtimeSubscribed)
+            {
+                subscriptions.Disconnect(Context.ConnectionId);
+                return false;
+            }
+        }
+        catch
+        {
+            subscriptions.Disconnect(Context.ConnectionId);
+            throw;
+        }
+        return true;
+    }
 
     private HubResult Store(TicketResult<VisitorSessionContext, LiveChatRefused> result)
     {

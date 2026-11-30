@@ -115,7 +115,7 @@ public sealed partial class LiveChatVisitorService : ILiveChatVisitorService
             {
                 case StoreApplied<StoredVisitorSession> created:
                     var state = await StateAsync(found.Widget, found.Inbox, cancellationToken).ConfigureAwait(false);
-                    return Value(new VisitorSessionGrant(new VisitorSessionContext(created.Value, false), token.Token, state));
+                    return Value(new VisitorSessionGrant(new VisitorSessionContext(created.Value, false, token.Hash), token.Token, state));
                 case StoreConflict:
                     continue;
                 case StoreRejected<LiveChatWriteRejection>:
@@ -167,7 +167,7 @@ public sealed partial class LiveChatVisitorService : ILiveChatVisitorService
         }
         if (!OriginAllowed(resolvedWidget, origin))
             return Refused<VisitorSessionContext>(LiveChatRefusal.OriginNotAllowed);
-        return Value(new VisitorSessionContext(stored, now - stored.Session.TokenIssuedAt >= options.TokenRotationInterval));
+        return Value(new VisitorSessionContext(stored, now - stored.Session.TokenIssuedAt >= options.TokenRotationInterval, parsed.SecretHash));
     }
 
     public async Task<TicketResult<LiveChatWidgetState, LiveChatRefused>> GetSessionWidgetAsync(VisitorSessionContext context, CancellationToken cancellationToken = default)
@@ -185,25 +185,25 @@ public sealed partial class LiveChatVisitorService : ILiveChatVisitorService
             return Refused<VisitorTokenRotated>(LiveChatRefusal.Unauthenticated);
         var now = time.GetUtcNow();
         if (context.RotationRecommended && session.Session.TokenIssuedAt > now - options.TokenRotationInterval)
-            return Value(new VisitorTokenRotated(new VisitorSessionContext(session, false), null));
+            return Value(new VisitorTokenRotated(new VisitorSessionContext(session, false, context.AuthenticatedTokenHash), null));
         var token = VisitorSessionTokens.Issue(session.Session.Id);
         var rotated = session.Session.With(tokenHash: token.Hash, tokenIssuedAt: now, expiresAt: now + options.SessionLifetime,
             previous: (session.Session.TokenHash, now + options.TokenRotationGrace));
         return await UpdateAsync(session, rotated, cancellationToken).ConfigureAwait(false) switch
         {
-            TicketValue<StoredVisitorSession> updated => Value(new VisitorTokenRotated(new VisitorSessionContext(updated.Value, false), token.Token)),
+            TicketValue<StoredVisitorSession> updated => Value(new VisitorTokenRotated(new VisitorSessionContext(updated.Value, false, token.Hash), token.Token)),
             LiveChatRefused refused => refused,
         };
     }
 
-    public async Task<TicketResult<VisitorSessionContext, LiveChatRefused>> IdentifyAsync(VisitorSessionContext context, VisitorIdentification identification, CancellationToken cancellationToken = default)
+    public async Task<TicketResult<VisitorSessionIdentified, LiveChatRefused>> IdentifyAsync(VisitorSessionContext context, VisitorIdentification identification, CancellationToken cancellationToken = default)
     {
         if (identification.Value is null)
             throw new ArgumentException("An identification is required.", nameof(identification));
         if (await RequireLiveAsync(context, cancellationToken).ConfigureAwait(false) is not { } session)
-            return Refused<VisitorSessionContext>(LiveChatRefusal.Unauthenticated);
+            return Refused<VisitorSessionIdentified>(LiveChatRefusal.Unauthenticated);
         if (await LoadWidgetAsync(session.Scope, session.Session.ConfigurationId, cancellationToken).ConfigureAwait(false) is not { } found)
-            return Refused<VisitorSessionContext>(LiveChatRefusal.Unavailable);
+            return Refused<VisitorSessionIdentified>(LiveChatRefusal.Unavailable);
         var policy = found.Widget.Widget.Identity;
         var now = time.GetUtcNow();
         VerifiedVisitorIdentity identity;
@@ -212,16 +212,16 @@ public sealed partial class LiveChatVisitorService : ILiveChatVisitorService
         {
             case HmacVisitorIdentification hmac:
                 if (!policy.AllowHmac || secrets is null || !IsIdentityValue(policy.Namespace, hmac.UserId))
-                    return Refused<VisitorSessionContext>(LiveChatRefusal.IdentityRejected);
+                    return Refused<VisitorSessionIdentified>(LiveChatRefusal.IdentityRejected);
                 var secret = await secrets.ResolveAsync(session.Scope, session.Session.ConfigurationId, cancellationToken).ConfigureAwait(false);
                 if (secret is not { Length: >= 32 and <= 256 } key || !VisitorIdentityHmac.Verify(key.Span, hmac.UserId, hmac.Signature))
-                    return Refused<VisitorSessionContext>(LiveChatRefusal.IdentityRejected);
+                    return Refused<VisitorSessionIdentified>(LiveChatRefusal.IdentityRejected);
                 identity = new VerifiedVisitorIdentity(policy.Namespace, hmac.UserId, VisitorVerificationMethod.Hmac, now);
                 displayName = CleanName(hmac.DisplayName);
                 break;
             case SignedTokenVisitorIdentification signed:
                 if (!policy.AllowSignedToken || tokenValidator is null || string.IsNullOrEmpty(signed.Token) || signed.Token.Length > 16 * 1024)
-                    return Refused<VisitorSessionContext>(LiveChatRefusal.IdentityRejected);
+                    return Refused<VisitorSessionIdentified>(LiveChatRefusal.IdentityRejected);
                 switch (await tokenValidator.ValidateAsync(session.Scope, session.Session.ConfigurationId, signed.Token, cancellationToken).ConfigureAwait(false))
                 {
                     case VisitorTokenAccepted accepted when IsIdentityValue(accepted.Namespace, accepted.Subject):
@@ -230,7 +230,7 @@ public sealed partial class LiveChatVisitorService : ILiveChatVisitorService
                         break;
                     case VisitorTokenAccepted:
                     case VisitorTokenRejected:
-                        return Refused<VisitorSessionContext>(LiveChatRefusal.IdentityRejected);
+                        return Refused<VisitorSessionIdentified>(LiveChatRefusal.IdentityRejected);
                     default:
                         throw new UnreachableException();
                 }
@@ -241,21 +241,31 @@ public sealed partial class LiveChatVisitorService : ILiveChatVisitorService
         if (session.Session.Identity is { } existing)
         {
             if (!string.Equals(existing.Namespace, identity.Namespace, StringComparison.Ordinal) || !string.Equals(existing.Value, identity.Value, StringComparison.Ordinal))
-                return Refused<VisitorSessionContext>(LiveChatRefusal.Invalid, "The session is already verified as another identity; start a new session.");
-            return Value(new VisitorSessionContext(session, context.RotationRecommended));
+                return Refused<VisitorSessionIdentified>(LiveChatRefusal.Invalid, "The session is already verified as another identity; start a new session.");
+            return Value(new VisitorSessionIdentified(new VisitorSessionContext(session, context.RotationRecommended, context.AuthenticatedTokenHash), null));
         }
-        return await UpdateAsync(session, session.Session.With(identity: identity, displayName: session.Session.DisplayName ?? displayName), cancellationToken).ConfigureAwait(false) switch
+        var rotated = VisitorSessionTokens.Issue(session.Session.Id);
+        var elevated = session.Session.With(
+            tokenHash: rotated.Hash,
+            tokenIssuedAt: now,
+            expiresAt: now + options.SessionLifetime,
+            clearPrevious: true,
+            identity: identity,
+            displayName: session.Session.DisplayName ?? displayName);
+        return await UpdateAsync(session, elevated, cancellationToken).ConfigureAwait(false) switch
         {
-            TicketValue<StoredVisitorSession> updated => await FinishIdentifyAsync(updated.Value, identity, context.RotationRecommended, cancellationToken).ConfigureAwait(false),
+            TicketValue<StoredVisitorSession> updated => await FinishIdentifyAsync(updated.Value, identity, rotated, now, cancellationToken).ConfigureAwait(false),
             LiveChatRefused refused => refused,
         };
     }
 
-    private async Task<TicketResult<VisitorSessionContext, LiveChatRefused>> FinishIdentifyAsync(StoredVisitorSession updated, VerifiedVisitorIdentity identity, bool rotationRecommended,
-        CancellationToken cancellationToken)
+    private async Task<TicketResult<VisitorSessionIdentified, LiveChatRefused>> FinishIdentifyAsync(StoredVisitorSession updated, VerifiedVisitorIdentity identity,
+        IssuedVisitorToken rotated, DateTimeOffset now, CancellationToken cancellationToken)
     {
+        await PublishAsync(new RealtimePublication(new VisitorSessionTopic(updated.Scope, updated.Session.Id),
+            new VisitorSessionEndedEvent(updated.Scope, updated.Session.Id, VisitorSessionEnd.Rotated, now, BeforeRevision: updated.Revision)), cancellationToken).ConfigureAwait(false);
         await LinkVisitorContactAsync(updated, identity, cancellationToken).ConfigureAwait(false);
-        return Value(new VisitorSessionContext(updated, rotationRecommended));
+        return Value(new VisitorSessionIdentified(new VisitorSessionContext(updated, false, rotated.Hash), rotated.Token));
     }
 
     /// <summary>
@@ -329,7 +339,7 @@ public sealed partial class LiveChatVisitorService : ILiveChatVisitorService
             return Refused<VisitorSessionContext>(LiveChatRefusal.PrechatRequired, $"'{missing.Key}' is required.");
         return await UpdateAsync(session, session.Session.With(prechat: normalized, displayName: displayName), cancellationToken).ConfigureAwait(false) switch
         {
-            TicketValue<StoredVisitorSession> updated => Value(new VisitorSessionContext(updated.Value, context.RotationRecommended)),
+            TicketValue<StoredVisitorSession> updated => Value(new VisitorSessionContext(updated.Value, context.RotationRecommended, context.AuthenticatedTokenHash)),
             LiveChatRefused refused => refused,
             _ => throw new UnreachableException(),
         };
@@ -656,8 +666,14 @@ public sealed partial class LiveChatVisitorService : ILiveChatVisitorService
     private async Task<StoredVisitorSession?> RequireLiveAsync(VisitorSessionContext context, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(context);
+        var now = time.GetUtcNow();
         var current = await sessions.GetAsync(AccessPartition.From(context.Scope), context.Session.Session.Id, cancellationToken).ConfigureAwait(false);
-        return current is not null && current.Scope == context.Scope && current.Session.IsLive(time.GetUtcNow()) ? current : null;
+        return current is not null
+            && current.Scope == context.Scope
+            && current.Session.IsLive(now)
+            && VisitorSessionTokens.Verify(current.Session, context.AuthenticatedTokenHash.Span, now)
+            ? current
+            : null;
     }
 
     private Task<VisitorConversationLink?> LinkAsync(StoredVisitorSession session, ConversationId conversation, CancellationToken cancellationToken) =>

@@ -64,7 +64,7 @@ public sealed class WidgetAndAgentTests
     {
         await using var host = await CreateAsync();
         var grant = await host.StartAsync();
-        var context = Value(await host.Visitors.IdentifyAsync(grant.Context, new HmacVisitorIdentification("user-42", VisitorIdentityHmac.Compute(Secret, "user-42"))));
+        var context = Value(await host.Visitors.IdentifyAsync(grant.Context, new HmacVisitorIdentification("user-42", VisitorIdentityHmac.Compute(Secret, "user-42")))).Context;
         var accepted = Value(await host.Visitors.SendMessageAsync(context, new VisitorMessageDraft("c1", "Hi")));
         var agents = host.Host.Services.GetRequiredService<ILiveChatAgentService>();
 

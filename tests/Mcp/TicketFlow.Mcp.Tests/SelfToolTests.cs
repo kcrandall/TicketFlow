@@ -561,6 +561,120 @@ public sealed class SelfToolTests
         }
     }
 
+    [TestMethod]
+    public async Task BaseAdminServiceAccountAndFederationToolsEnforceWorkspaceOnlyAcrossListDescribeAndExplain()
+    {
+        string[] baseAdminTools =
+        [
+            "access_list_service_accounts",
+            "access_set_service_account_enabled",
+            "access_delete_service_account",
+            "access_list_api_keys",
+            "access_issue_api_key",
+            "access_revoke_api_key",
+            "access_list_federation_mappings",
+            "access_delete_federation_mapping",
+        ];
+        string[] scopedCreateTools =
+        [
+            "access_create_service_account",
+            "access_upsert_federation_mapping",
+        ];
+
+        await using var host = await McpTestHost.CreateAsync(options =>
+        {
+            options.ToolList = TicketFlowToolListMode.HideUnpermitted;
+            options.ProbeSensitivePermissions = true;
+        });
+
+        await using (var scope = host.Services.CreateAsyncScope())
+        {
+            var roles = scope.ServiceProvider.GetRequiredService<IAccessRoleStore>();
+            var grants = scope.ServiceProvider.GetRequiredService<IAccessGrantStore>();
+            var partition = AccessPartition.From(host.Scope);
+            await roles.CreateAsync(host.Scope, new AccessRole(new RoleId("deny-manage"), "Deny Manage", [AccessPermissions.AccessManage]));
+
+            // 1. Team-only Allow(access:manage) via Admin on team-a: no workspace access:manage, no access:manage-tenant.
+            var teamAdmin = new UserId("team-only-sa-admin");
+            await grants.CreateAsync(new AccessGrant(new GrantId("g-tosa-allow"), partition, teamAdmin, BuiltInRoles.Admin.Id,
+                new TeamGrantScope(host.Scope.WorkspaceId, new TeamId("team-a"))));
+
+            // 2. Tenant Allow(access:manage-tenant) without any Deny(access:manage).
+            var tenantOwner = new UserId("tenant-owner-clean");
+            await grants.CreateAsync(new AccessGrant(new GrantId("g-toc-owner"), partition, tenantOwner, BuiltInRoles.Owner.Id, TenantGrantScope.Instance));
+
+            // 3. Tenant Allow(access:manage-tenant) + workspace Deny(access:manage).
+            var tenantWsDenied = new UserId("tenant-ws-denied");
+            await grants.CreateAsync(new AccessGrant(new GrantId("g-twd-owner"), partition, tenantWsDenied, BuiltInRoles.Owner.Id, TenantGrantScope.Instance));
+            await grants.CreateAsync(new AccessGrant(new GrantId("g-twd-deny"), partition, tenantWsDenied, new RoleId("deny-manage"),
+                new WorkspaceGrantScope(host.Scope.WorkspaceId), GrantEffect.Deny));
+
+            // 4. Tenant Allow(access:manage-tenant) + team Deny(access:manage).
+            var tenantTeamDenied = new UserId("tenant-team-denied");
+            await grants.CreateAsync(new AccessGrant(new GrantId("g-ttd2-owner"), partition, tenantTeamDenied, BuiltInRoles.Owner.Id, TenantGrantScope.Instance));
+            await grants.CreateAsync(new AccessGrant(new GrantId("g-ttd2-deny"), partition, tenantTeamDenied, new RoleId("deny-manage"),
+                new TeamGrantScope(host.Scope.WorkspaceId, new TeamId("team-a")), GrantEffect.Deny));
+        }
+
+        // Case 1: Team-only Allow(access:manage) — all 8 base-admin tools are hidden/denied, while scoped create/upsert remain permitted.
+        host.Caller.User = "team-only-sa-admin";
+        var teamVisible = (await host.Client.ListToolsAsync()).Select(t => t.Name).ToList();
+        foreach (var name in baseAdminTools)
+            CollectionAssert.DoesNotContain(teamVisible, name, $"{name} must be hidden for team-only access:manage.");
+        foreach (var name in scopedCreateTools)
+            CollectionAssert.Contains(teamVisible, name, $"{name} accepts team targets and must remain visible for team-only access:manage.");
+
+        var (_, describedTeam) = await host.CallAsync("describe_tools", new() { ["toolset"] = "access", ["includeSensitive"] = true }, user: "team-only-sa-admin");
+        var describedTeamByName = describedTeam.GetProperty("tools").EnumerateArray().ToDictionary(t => t.GetProperty("name").GetString()!);
+        foreach (var name in baseAdminTools)
+            Assert.IsFalse(describedTeamByName[name].GetProperty("callerHasPermissions").GetBoolean(), $"describe_tools must report {name} as not permitted for team-only admin.");
+        foreach (var name in scopedCreateTools)
+            Assert.IsTrue(describedTeamByName[name].GetProperty("callerHasPermissions").GetBoolean(), $"describe_tools must report {name} as permitted for team-only admin.");
+
+        // explain_access on WorkspaceOnly tools evaluates strictly against workspace even when teamId/inboxId is supplied.
+        foreach (var name in baseAdminTools.Concat(["access_list_roles"]))
+        {
+            var (_, explainedTeam) = await host.CallAsync("explain_access", new() { ["tool"] = name, ["teamId"] = "team-a" }, user: "team-only-sa-admin");
+            Assert.AreEqual("workspace", explainedTeam.GetProperty("resource").GetString(), $"explain_access on WorkspaceOnly tool {name} must evaluate workspace.");
+            Assert.IsFalse(explainedTeam.GetProperty("allowed").GetBoolean(), $"explain_access on {name} with teamId must deny team-only admin.");
+        }
+        // Contrast: non-WorkspaceOnly tool still evaluates the supplied teamId resource.
+        var (_, explainedCreateOnTeam) = await host.CallAsync("explain_access", new() { ["tool"] = "access_create_service_account", ["teamId"] = "team-a" }, user: "team-only-sa-admin");
+        Assert.AreEqual("team:team-a", explainedCreateOnTeam.GetProperty("resource").GetString());
+        Assert.IsTrue(explainedCreateOnTeam.GetProperty("allowed").GetBoolean());
+
+        // Runtime execution agrees with tools/list, describe_tools and explain_access.
+        Assert.AreEqual("forbidden", McpTestHost.Code((await host.CallAsync("access_list_service_accounts", user: "team-only-sa-admin")).Content));
+        Assert.AreEqual("forbidden", McpTestHost.Code((await host.CallAsync("access_list_federation_mappings", user: "team-only-sa-admin")).Content));
+        Assert.IsFalse((await host.CallAsync("access_create_service_account", new() { ["clientId"] = "sa-team-a", ["displayName"] = "Team A SA", ["scope"] = "team", ["targetId"] = "team-a" }, user: "team-only-sa-admin")).IsError);
+
+        // Case 2: Tenant Allow(access:manage-tenant) without Deny(access:manage) — all 8 base-admin tools are allowed.
+        host.Caller.User = "tenant-owner-clean";
+        var tenantCleanVisible = (await host.Client.ListToolsAsync()).Select(t => t.Name).ToList();
+        foreach (var name in baseAdminTools)
+            CollectionAssert.Contains(tenantCleanVisible, name, $"{name} must be visible for tenant owner without deny.");
+        var (_, explainedClean) = await host.CallAsync("explain_access", new() { ["tool"] = "access_list_service_accounts", ["teamId"] = "team-a" }, user: "tenant-owner-clean");
+        Assert.AreEqual("workspace", explainedClean.GetProperty("resource").GetString());
+        Assert.IsTrue(explainedClean.GetProperty("allowed").GetBoolean());
+        Assert.IsFalse((await host.CallAsync("access_list_service_accounts", user: "tenant-owner-clean")).IsError);
+
+        // Cases 3 & 4: Tenant Allow(access:manage-tenant) + workspace or team Deny(access:manage) — all 8 base-admin tools are denied.
+        foreach (var deniedUser in new[] { "tenant-ws-denied", "tenant-team-denied" })
+        {
+            host.Caller.User = deniedUser;
+            var visible = (await host.Client.ListToolsAsync()).Select(t => t.Name).ToList();
+            foreach (var name in baseAdminTools)
+                CollectionAssert.DoesNotContain(visible, name, $"{name} must be hidden for {deniedUser}.");
+            foreach (var name in scopedCreateTools)
+                CollectionAssert.Contains(visible, name, $"{name} must remain visible for {deniedUser}.");
+
+            var (_, explainedDenied) = await host.CallAsync("explain_access", new() { ["tool"] = "access_list_service_accounts", ["teamId"] = "team-a" }, user: deniedUser);
+            Assert.AreEqual("workspace", explainedDenied.GetProperty("resource").GetString());
+            Assert.IsFalse(explainedDenied.GetProperty("allowed").GetBoolean());
+            Assert.AreEqual("forbidden", McpTestHost.Code((await host.CallAsync("access_list_service_accounts", user: deniedUser)).Content));
+        }
+    }
+
     private static async Task SeedWorkspaceOnlyTestUsersAsync(McpTestHost host)
     {
         await using var scope = host.Services.CreateAsyncScope();

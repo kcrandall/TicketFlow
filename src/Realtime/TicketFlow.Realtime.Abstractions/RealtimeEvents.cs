@@ -204,10 +204,14 @@ public enum VisitorSessionEnd
 {
     Revoked = 1,
     Expired = 2,
+    Rotated = 3,
 }
 
-/// <summary>A live-chat session ended; visitor connections should stop.</summary>
-public sealed record VisitorSessionEndedEvent(TicketScope Scope, VisitorSessionId Session, VisitorSessionEnd Reason, DateTimeOffset At) : RealtimeEvent(Scope);
+/// <summary>
+/// A live-chat session ended (or rotated its token on identity elevation); affected visitor connections should stop.
+/// When <see cref="BeforeRevision"/> is set, only connections authenticated before that session revision are closed.
+/// </summary>
+public sealed record VisitorSessionEndedEvent(TicketScope Scope, VisitorSessionId Session, VisitorSessionEnd Reason, DateTimeOffset At, long? BeforeRevision = null) : RealtimeEvent(Scope);
 
 /// <summary>One event addressed to one topic. The event's scope must equal the topic's.</summary>
 public sealed record RealtimePublication

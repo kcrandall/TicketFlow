@@ -331,6 +331,8 @@ public static class RealtimePublicationEnvelope
                 writer.WriteString("session"u8, e.Session.Value);
                 writer.WriteNumber("reason"u8, (int)e.Reason);
                 writer.WriteString("at"u8, e.At);
+                if (e.BeforeRevision is { } beforeRevision)
+                    writer.WriteNumber("beforeRevision"u8, beforeRevision);
                 break;
         }
         writer.WriteEndObject();
@@ -355,7 +357,8 @@ public static class RealtimePublicationEnvelope
             element.GetProperty("upToSequence").GetInt64(), RequireInstant(element, "at")),
         "visitor-message" => ReadVisitorMessage(element, scope),
         "visitor-session-ended" => new VisitorSessionEndedEvent(scope, new VisitorSessionId(RequireString(element, "session")),
-            RequireEnum<VisitorSessionEnd>(element, "reason"), RequireInstant(element, "at")),
+            RequireEnum<VisitorSessionEnd>(element, "reason"), RequireInstant(element, "at"),
+            element.TryGetProperty("beforeRevision", out var beforeRev) && beforeRev.ValueKind == JsonValueKind.Number ? beforeRev.GetInt64() : null),
         var unknown => throw new FormatException($"Unknown realtime event discriminator '{unknown}'."),
     };
 

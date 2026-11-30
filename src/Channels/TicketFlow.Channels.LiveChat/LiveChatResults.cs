@@ -65,14 +65,17 @@ public sealed record LiveChatWidgetState(
 
 /// <summary>
 /// An authenticated visitor session, obtainable only from <see cref="ILiveChatVisitorService"/> (start or token authentication).
-/// Visitor operations re-check that the session is still live.
+/// Visitor operations re-check that the session is still live and that the token hash used to establish this context is still accepted.
 /// </summary>
 public sealed record VisitorSessionContext
 {
-    internal VisitorSessionContext(StoredVisitorSession session, bool rotationRecommended)
+    private readonly byte[] authenticatedTokenHash;
+
+    internal VisitorSessionContext(StoredVisitorSession session, bool rotationRecommended, ReadOnlyMemory<byte>? authenticatedTokenHash = null)
     {
         Session = session;
         RotationRecommended = rotationRecommended;
+        this.authenticatedTokenHash = (authenticatedTokenHash ?? session.Session.TokenHash).ToArray();
     }
 
     public StoredVisitorSession Session { get; }
@@ -80,6 +83,14 @@ public sealed record VisitorSessionContext
 
     /// <summary>The token is older than <see cref="LiveChatOptions.TokenRotationInterval"/>; call <see cref="ILiveChatVisitorService.RotateTokenAsync"/>.</summary>
     public bool RotationRecommended { get; }
+
+    internal ReadOnlyMemory<byte> AuthenticatedTokenHash => authenticatedTokenHash;
+
+    public bool Equals(VisitorSessionContext? other) =>
+        other is not null && Session == other.Session && RotationRecommended == other.RotationRecommended
+        && authenticatedTokenHash.AsSpan().SequenceEqual(other.authenticatedTokenHash);
+
+    public override int GetHashCode() => HashCode.Combine(Session, RotationRecommended);
 
     public override string ToString() => "VisitorSessionContext { <redacted> }";
 }
@@ -97,6 +108,16 @@ public sealed record VisitorSessionGrant(VisitorSessionContext Context, string T
 public sealed record VisitorTokenRotated(VisitorSessionContext Context, string? Token)
 {
     public override string ToString() => "VisitorTokenRotated { <redacted> }";
+}
+
+/// <summary>
+/// The result of verifying a visitor's identity. When an anonymous session elevates to a verified identity, its session token is
+/// rotated immediately with no grace window for the pre-elevation token, and <see cref="Token"/> returns the new token once;
+/// <see cref="Token"/> is <see langword="null"/> when the session was already verified as the same identity.
+/// </summary>
+public sealed record VisitorSessionIdentified(VisitorSessionContext Context, string? Token)
+{
+    public override string ToString() => "VisitorSessionIdentified { <redacted> }";
 }
 
 /// <summary>A visitor message. <see cref="ClientMessageId"/> (1-64 printable ASCII) makes retries idempotent per session.</summary>

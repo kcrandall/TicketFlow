@@ -47,6 +47,7 @@ public sealed partial class WalFlowRealtimeTests
             new VisitorMessageEvent(Scope, session, conv, new MessageId("m2"), 2, MessageDirection.Outgoing, "Hello!", MessageContentType.PlainText,
                 [new AttachmentRef("s3://bucket/a.png", "a.png", "image/png", 128)], Now),
             new VisitorSessionEndedEvent(Scope, session, VisitorSessionEnd.Revoked, Now),
+            new VisitorSessionEndedEvent(Scope, session, VisitorSessionEnd.Rotated, Now, BeforeRevision: 4),
         };
 
         for (var i = 0; i < events.Length; i++)

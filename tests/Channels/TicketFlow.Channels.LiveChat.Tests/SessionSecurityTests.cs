@@ -171,7 +171,10 @@ public sealed class SessionSecurityTests
         Assert.AreEqual(LiveChatRefusal.IdentityRejected, Refusal(await host.Visitors.IdentifyAsync(grant.Context, new HmacVisitorIdentification("user-42", new string('0', 64)))));
         Assert.AreEqual(LiveChatRefusal.IdentityRejected, Refusal(await host.Visitors.IdentifyAsync(grant.Context, new SignedTokenVisitorIdentification("good-token"))),
             "The widget disables signed tokens.");
-        var context = Value(await host.Visitors.IdentifyAsync(grant.Context, new HmacVisitorIdentification("user-42", VisitorIdentityHmac.Compute(Secret, "user-42"))));
+        var identified = Value(await host.Visitors.IdentifyAsync(grant.Context, new HmacVisitorIdentification("user-42", VisitorIdentityHmac.Compute(Secret, "user-42"))));
+        var context = identified.Context;
+        Assert.IsNotNull(identified.Token);
+        Assert.AreNotEqual(grant.Token, identified.Token);
         Assert.AreEqual(new VerifiedVisitorIdentity("shop", "user-42", VisitorVerificationMethod.Hmac, host.Host.Clock.GetUtcNow()), context.Session.Session.Identity);
         Assert.AreEqual(LiveChatRefusal.Invalid, Refusal(await host.Visitors.IdentifyAsync(context, new HmacVisitorIdentification("user-7", VisitorIdentityHmac.Compute(Secret, "user-7")))));
 
@@ -199,7 +202,7 @@ public sealed class SessionSecurityTests
         var grant = Value(await host.Visitors.StartSessionAsync(host.Partition, WidgetKey, Origin));
         Assert.AreEqual(LiveChatRefusal.IdentityRejected, Refusal(await host.Visitors.IdentifyAsync(grant.Context, new HmacVisitorIdentification("u", VisitorIdentityHmac.Compute(Secret, "u")))));
         Assert.AreEqual(LiveChatRefusal.IdentityRejected, Refusal(await host.Visitors.IdentifyAsync(grant.Context, new SignedTokenVisitorIdentification("bad-token"))));
-        var verified = Value(await host.Visitors.IdentifyAsync(grant.Context, new SignedTokenVisitorIdentification("good-token")));
+        var verified = Value(await host.Visitors.IdentifyAsync(grant.Context, new SignedTokenVisitorIdentification("good-token"))).Context;
         Assert.AreEqual("idf", verified.Session.Session.Identity!.Namespace);
         Assert.AreEqual("subject-7", verified.Session.Session.Identity.Value);
         Assert.AreEqual("Grace", verified.Session.Session.DisplayName);
@@ -213,7 +216,7 @@ public sealed class SessionSecurityTests
         var grant = Value(await host.Visitors.StartSessionAsync(host.Partition, WidgetKey, Origin));
         Assert.IsTrue(grant.Widget.RequireVerifiedIdentity);
         Assert.AreEqual(LiveChatRefusal.IdentityRequired, Refusal(await host.Visitors.SendMessageAsync(grant.Context, new VisitorMessageDraft("c1", "Hi"))));
-        var context = Value(await host.Visitors.IdentifyAsync(grant.Context, new HmacVisitorIdentification("user-1", VisitorIdentityHmac.Compute(Secret, "user-1"))));
+        var context = Value(await host.Visitors.IdentifyAsync(grant.Context, new HmacVisitorIdentification("user-1", VisitorIdentityHmac.Compute(Secret, "user-1")))).Context;
         Assert.IsNotNull(Value(await host.Visitors.SendMessageAsync(context, new VisitorMessageDraft("c1", "Hi"))));
     }
 
@@ -232,7 +235,7 @@ public sealed class SessionSecurityTests
         Assert.AreEqual(0L, unverifiedStream.Position);
 
         // Once verified, uploading succeeds.
-        var verified = Value(await host.Visitors.IdentifyAsync(grant.Context, new HmacVisitorIdentification("user-1", VisitorIdentityHmac.Compute(Secret, "user-1"))));
+        var verified = Value(await host.Visitors.IdentifyAsync(grant.Context, new HmacVisitorIdentification("user-1", VisitorIdentityHmac.Compute(Secret, "user-1")))).Context;
         var uploaded = Value(await host.Visitors.UploadAttachmentAsync(verified, "a.png", "image/png", new MemoryStream([1, 2, 3, 4])));
         Assert.AreEqual(4, uploaded.SizeBytes);
 
@@ -243,5 +246,69 @@ public sealed class SessionSecurityTests
         using var disabledStream = new MemoryStream([5, 6, 7, 8]);
         Assert.AreEqual(LiveChatRefusal.Unavailable, Refusal(await host.Visitors.UploadAttachmentAsync(verified, "b.png", "image/png", disabledStream)));
         Assert.AreEqual(0L, disabledStream.Position);
+    }
+
+    [TestMethod]
+    public async Task IdentifyRotatesSessionTokenWithoutGraceWindowAndInvalidatesPreElevationAccess()
+    {
+        await using var host = await CreateAsync(options: options =>
+        {
+            options.TokenRotationInterval = TimeSpan.FromHours(1);
+            options.TokenRotationGrace = TimeSpan.FromMinutes(10);
+        });
+        var grant = await host.StartAsync();
+        var initialToken = grant.Token;
+
+        // Perform a routine anonymous rotation so PreviousTokenHash is populated before elevation.
+        host.Host.Clock.Advance(TimeSpan.FromHours(2));
+        var beforeRotate = Value(await host.Visitors.AuthenticateAsync(host.Partition, initialToken, Origin));
+        var anonRotated = Value(await host.Visitors.RotateTokenAsync(beforeRotate));
+        var preElevationToken = anonRotated.Token!;
+        var preElevationContext = anonRotated.Context;
+        Assert.IsNotNull(preElevationContext.Session.Session.PreviousTokenHash);
+
+        // Attacker holds a live pre-elevation context and realtime connection.
+        var attackerContext = Value(await host.Visitors.AuthenticateAsync(host.Partition, preElevationToken, Origin));
+        var attackerConnection = await host.ConnectVisitorAsync(attackerContext, "attacker-conn");
+
+        // Victim elevates the session to a verified identity.
+        var identified = Value(await host.Visitors.IdentifyAsync(preElevationContext, new HmacVisitorIdentification("user-42", VisitorIdentityHmac.Compute(Secret, "user-42"))));
+        Assert.IsNotNull(identified.Token, "Elevating an anonymous session must issue a fresh token.");
+        Assert.AreNotEqual(preElevationToken, identified.Token);
+        Assert.AreNotEqual(initialToken, identified.Token);
+        Assert.IsNull(identified.Context.Session.Session.PreviousTokenHash, "Pre-elevation tokens must not receive a grace window.");
+        Assert.IsNull(identified.Context.Session.Session.PreviousTokenValidUntil);
+        Assert.IsFalse(identified.Context.RotationRecommended);
+
+        // Pre-elevation tokens (both current-before-identify and prior grace token) are immediately rejected.
+        Assert.AreEqual(LiveChatRefusal.Unauthenticated, Refusal(await host.Visitors.AuthenticateAsync(host.Partition, preElevationToken, Origin)));
+        Assert.AreEqual(LiveChatRefusal.Unauthenticated, Refusal(await host.Visitors.AuthenticateAsync(host.Partition, initialToken, Origin)));
+
+        // Pre-elevation realtime connection is ended and closed by the server.
+        var ended = attackerConnection.Events<VisitorSessionEndedEvent>().SingleOrDefault();
+        Assert.IsNotNull(ended);
+        Assert.AreEqual(VisitorSessionEnd.Rotated, ended.Reason);
+        Assert.AreEqual(identified.Context.Session.Revision, ended.BeforeRevision);
+        Assert.IsTrue(attackerConnection.ClosedByServer);
+        Assert.IsEmpty(host.Registry.Topics("attacker-conn"));
+
+        // Pre-elevation contexts cannot read, write, upload, rotate, or revoke the elevated session.
+        var elevatedContext = identified.Context;
+        var accepted = Value(await host.Visitors.SendMessageAsync(elevatedContext, new VisitorMessageDraft("c1", "Secret authenticated message")));
+        Assert.AreEqual(LiveChatRefusal.Unauthenticated, Refusal(await host.Visitors.SendMessageAsync(attackerContext, new VisitorMessageDraft("c2", "forged"))));
+        Assert.AreEqual(LiveChatRefusal.Unauthenticated, Refusal(await host.Visitors.ReadMessagesAsync(attackerContext, accepted.Conversation)));
+        Assert.AreEqual(LiveChatRefusal.Unauthenticated, Refusal(await host.Visitors.ListConversationsAsync(attackerContext)));
+        Assert.AreEqual(LiveChatRefusal.Unauthenticated, Refusal(await host.Visitors.UploadAttachmentAsync(attackerContext, "a.png", "image/png", new MemoryStream([1, 2]))));
+        Assert.AreEqual(LiveChatRefusal.Unauthenticated, Refusal(await host.Visitors.EndSessionAsync(attackerContext)));
+
+        // The rotated token authenticates cleanly and accesses the verified session.
+        var reauthenticated = Value(await host.Visitors.AuthenticateAsync(host.Partition, identified.Token!, Origin));
+        Assert.AreEqual("user-42", reauthenticated.Session.Session.Identity!.Value);
+        Assert.HasCount(1, Value(await host.Visitors.ReadMessagesAsync(reauthenticated, accepted.Conversation)).Messages);
+
+        // Idempotent re-identify with the same identity does not rotate again.
+        var reidentified = Value(await host.Visitors.IdentifyAsync(reauthenticated, new HmacVisitorIdentification("user-42", VisitorIdentityHmac.Compute(Secret, "user-42"))));
+        Assert.IsNull(reidentified.Token);
+        Assert.IsNotNull(Value(await host.Visitors.AuthenticateAsync(host.Partition, identified.Token!, Origin)));
     }
 }

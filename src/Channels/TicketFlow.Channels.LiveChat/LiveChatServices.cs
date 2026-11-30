@@ -46,8 +46,12 @@ public interface ILiveChatVisitorService
     /// <summary>Issues a new token, extends the session and keeps the previous token valid for the grace window.</summary>
     Task<TicketResult<VisitorTokenRotated, LiveChatRefused>> RotateTokenAsync(VisitorSessionContext context, CancellationToken cancellationToken = default);
 
-    /// <summary>Verifies the visitor's identity (HMAC or signed token); later messages carry a verified <c>ExternalUser</c> identity.</summary>
-    Task<TicketResult<VisitorSessionContext, LiveChatRefused>> IdentifyAsync(VisitorSessionContext context, VisitorIdentification identification, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Verifies the visitor's identity (HMAC or signed token); later messages carry a verified <c>ExternalUser</c> identity.
+    /// Elevating an anonymous session atomically rotates the session token without a grace window (preventing session fixation) and
+    /// returns the new token once in <see cref="VisitorSessionIdentified.Token"/>.
+    /// </summary>
+    Task<TicketResult<VisitorSessionIdentified, LiveChatRefused>> IdentifyAsync(VisitorSessionContext context, VisitorIdentification identification, CancellationToken cancellationToken = default);
 
     Task<TicketResult<VisitorSessionContext, LiveChatRefused>> SubmitPrechatAsync(VisitorSessionContext context, IReadOnlyDictionary<string, string> answers, CancellationToken cancellationToken = default);
 

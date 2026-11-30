@@ -112,7 +112,10 @@ internal static class RealtimeDeliveryPolicy
             case VisitorMessageEvent message:
                 return message.Session == visitor.Session ? realtimeEvent : (RealtimeEvent?)null;
             case VisitorSessionEndedEvent ended:
-                return ended.Session == visitor.Session ? realtimeEvent : (RealtimeEvent?)null;
+                return ended.Session == visitor.Session
+                    && (ended.BeforeRevision is null || visitor.SessionRevision is null || visitor.SessionRevision.Value < ended.BeforeRevision.Value)
+                    ? realtimeEvent
+                    : (RealtimeEvent?)null;
             case TypingEvent typing:
                 return Anonymous(typing.Actor) is { } typingActor ? new TypingEvent(typing.Scope, typing.Conversation, typingActor, typing.Typing, typing.At) : (RealtimeEvent?)null;
             case ReadReceiptEvent read:

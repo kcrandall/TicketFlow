@@ -7,7 +7,7 @@ namespace TicketFlow.Sla;
 
 /// <summary>
 /// Versioned persisted JSON for <see cref="SlaTracker"/> state: <c>{"v":1,"conversation":…,"inbox":…,"applied":{…},"facts":{…},
-/// "clocks":[…],"pauses":[…],"pending":[…],"emissions":n,"access":{…},"lastSequence":n,"evaluatedAt":…,"schedule":{…}}</c>. The
+/// "clocks":[…],"pauses":[…],"pending":[…],"emissions":n,"access":{…},"lastSequence":n,"evaluatedAt":…,"calendarRevision":n?,"schedule":{…}}</c>. The
 /// applied rule uses the <see cref="SlaPolicyCodec"/> rule shape; pending emissions keep their <see cref="SlaEventCodec"/> kind and
 /// payload. Decoding re-validates every value and rejects unknown versions and properties.
 /// </summary>
@@ -108,6 +108,8 @@ public static class SlaTrackerCodec
             writer.WriteNumber("lastSequence", tracker.LastSequence);
             SlaJson.WriteInstant(writer, "evaluatedAt", tracker.EvaluatedAt);
             SlaJson.WriteOptionalInstant(writer, "flushRetryAt", tracker.FlushRetryAt);
+            if (tracker.CalendarRevision is { } calendarRevision)
+                writer.WriteNumber("calendarRevision", calendarRevision);
             var schedule = tracker.Schedule;
             writer.WriteStartObject("schedule");
             SlaJson.WriteOptionalInstant(writer, "next", schedule.NextCheckAt);
@@ -123,7 +125,7 @@ public static class SlaTrackerCodec
     /// <exception cref="FormatException">The payload is malformed, invalid or of an unknown version.</exception>
     public static SlaTracker Deserialize(string json) => SlaJson.Read(json, root =>
     {
-        SlaJson.RequireProperties(root, "v", "conversation", "inbox", "applied", "facts", "clocks", "pauses", "pending", "emissions", "access", "lastSequence", "evaluatedAt", "flushRetryAt", "schedule");
+        SlaJson.RequireProperties(root, "v", "conversation", "inbox", "applied", "facts", "clocks", "pauses", "pending", "emissions", "access", "lastSequence", "evaluatedAt", "flushRetryAt", "calendarRevision", "schedule");
         SlaJson.RequireVersion(root, FormatVersion);
         SlaAppliedRule? applied = null;
         if (root["applied"] is { } appliedElement)
@@ -169,7 +171,7 @@ public static class SlaTrackerCodec
             scheduleElement.OptionalInstant("risk"), scheduleElement.RequiredBool("breached"), scheduleElement.OptionalInstant("urgency"));
         return new SlaTracker(new ConversationId(root.RequiredString("conversation")), new InboxId(root.RequiredString("inbox")), applied, facts,
             clocks, pauses, pending, root.GetProperty("emissions").GetInt64(), access, root.GetProperty("lastSequence").GetInt64(),
-            root.RequiredInstant("evaluatedAt"), schedule, root.OptionalInstant("flushRetryAt"));
+            root.RequiredInstant("evaluatedAt"), schedule, root.OptionalInstant("flushRetryAt"), root["calendarRevision"]?.GetInt64());
     });
 
     private static SlaClock ReadClock(JsonElement element)

@@ -219,10 +219,16 @@ public sealed class InMemoryTeamStore(int maximumEntries = 10_000) : ITeamStore
     private static StoredTeam Project(TicketScope scope, InMemoryWorkspaceTable<Team>.Entry entry) => new(scope, entry.Value, entry.Revision);
 }
 
-/// <summary>Development-only business calendar store with the same non-durable, single-lock semantics as <see cref="InMemoryWorkspaceSettingsStore"/>.</summary>
-public sealed class InMemoryBusinessCalendarStore(int maximumEntries = 10_000) : IBusinessCalendarStore
+/// <summary>
+/// Development-only business calendar store with the same non-durable, single-lock semantics as <see cref="InMemoryWorkspaceSettingsStore"/>.
+/// Keeps the newest <see cref="WorkspaceLimits.MaximumCalendarRevisions"/> revisions of each calendar, stamped with <paramref name="time"/>.
+/// </summary>
+public sealed class InMemoryBusinessCalendarStore(int maximumEntries = 10_000, TimeProvider? time = null) : IBusinessCalendarStore
 {
     private readonly InMemoryWorkspaceTable<BusinessCalendar> table = new(maximumEntries, WorkspaceLimits.MaximumCalendarsPerWorkspace);
+    private readonly TimeProvider time = time ?? TimeProvider.System;
+    private readonly Lock gate = new();
+    private readonly Dictionary<(TicketScope Scope, string Calendar), List<BusinessCalendarRevision>> history = [];
 
     public Task<StoredBusinessCalendar?> GetAsync(TicketScope scope, BusinessCalendarId id, CancellationToken cancellationToken = default)
     {
@@ -240,7 +246,9 @@ public sealed class InMemoryBusinessCalendarStore(int maximumEntries = 10_000) :
     {
         ArgumentNullException.ThrowIfNull(scope);
         ArgumentNullException.ThrowIfNull(calendar);
-        return Task.FromResult(table.Create(scope, Key(calendar.Id), calendar, entry => Project(scope, entry)));
+        var key = Key(calendar.Id);
+        lock (gate)
+            return Task.FromResult(Record(scope, key, table.Create(scope, key, calendar, entry => Project(scope, entry)), replace: true));
     }
 
     public Task<StoreWriteResult<StoredBusinessCalendar, WorkspaceWriteRejection>> UpdateAsync(TicketScope scope, BusinessCalendar calendar, long expectedRevision, CancellationToken cancellationToken = default)
@@ -248,14 +256,50 @@ public sealed class InMemoryBusinessCalendarStore(int maximumEntries = 10_000) :
         ArgumentNullException.ThrowIfNull(scope);
         ArgumentNullException.ThrowIfNull(calendar);
         ArgumentOutOfRangeException.ThrowIfLessThan(expectedRevision, 1);
-        return Task.FromResult(table.Update(scope, Key(calendar.Id), expectedRevision, calendar, entry => Project(scope, entry)));
+        var key = Key(calendar.Id);
+        lock (gate)
+            return Task.FromResult(Record(scope, key, table.Update(scope, key, expectedRevision, calendar, entry => Project(scope, entry)), replace: false));
     }
 
     public Task<StoreWriteResult<StoredBusinessCalendar, WorkspaceWriteRejection>> DeleteAsync(TicketScope scope, BusinessCalendarId id, long expectedRevision, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(scope);
         ArgumentOutOfRangeException.ThrowIfLessThan(expectedRevision, 1);
-        return Task.FromResult(table.Delete(scope, Key(id), expectedRevision, entry => Project(scope, entry)));
+        var key = Key(id);
+        lock (gate)
+        {
+            var result = table.Delete(scope, key, expectedRevision, entry => Project(scope, entry));
+            if (result.Value is StoreApplied<StoredBusinessCalendar>)
+                history.Remove((scope, key));
+            return Task.FromResult(result);
+        }
+    }
+
+    public Task<IReadOnlyList<BusinessCalendarRevision>> ListRevisionsAsync(TicketScope scope, BusinessCalendarId id, long fromRevision, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        var key = Key(id);
+        lock (gate)
+            return Task.FromResult<IReadOnlyList<BusinessCalendarRevision>>(history.TryGetValue((scope, key), out var revisions)
+                ? [.. revisions.Where(revision => revision.Revision >= fromRevision)]
+                : []);
+    }
+
+    /// <summary>Appends an applied write's revision to the history (a create starts a fresh history), keeping the newest ones.</summary>
+    private StoreWriteResult<StoredBusinessCalendar, WorkspaceWriteRejection> Record(TicketScope scope, string key, StoreWriteResult<StoredBusinessCalendar, WorkspaceWriteRejection> result,
+        bool replace)
+    {
+        if (result.Value is not StoreApplied<StoredBusinessCalendar> applied)
+            return result;
+        if (replace || !history.TryGetValue((scope, key), out var revisions))
+            history[(scope, key)] = revisions = [];
+        var effectiveAt = time.GetUtcNow();
+        if (revisions.Count > 0 && revisions[^1].EffectiveAt > effectiveAt)
+            effectiveAt = revisions[^1].EffectiveAt;
+        revisions.Add(new BusinessCalendarRevision(applied.Value.Calendar, applied.Value.Revision, effectiveAt));
+        if (revisions.Count > WorkspaceLimits.MaximumCalendarRevisions)
+            revisions.RemoveAt(0);
+        return result;
     }
 
     private static string Key(BusinessCalendarId id) => id.IsInitialized ? id.Value : throw new ArgumentException("A calendar identifier is required.", nameof(id));

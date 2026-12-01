@@ -129,6 +129,137 @@ public sealed class SlaReviewRegressionTests
         Assert.AreEqual(1, (await fixture.SlaEventsAsync("c1")).Count);
     }
 
+    private static Task UseTieredPolicyAsync(SlaFixture fixture) => fixture.InScopeAsync(async services =>
+    {
+        var policies = services.GetRequiredService<ISlaPolicyService>();
+        Assert.IsInstanceOfType<TicketValue<StoredSlaPolicy>>((await policies.UpdateAsync(fixture.Owner, new SlaPolicy(new SlaPolicyId("standard"), "Tiered",
+        [
+            new SlaRule("urgent", new SlaCondition([ConversationPriority.Urgent]), new SlaTargets(TimeSpan.FromHours(1)), SlaClockBasis.CalendarTime),
+            new SlaRule("vip", new SlaCondition(labels: [new LabelId("vip")]), new SlaTargets(TimeSpan.FromHours(1)), SlaClockBasis.CalendarTime),
+            new SlaRule("default", SlaCondition.Always, new SlaTargets(TimeSpan.FromHours(8)), SlaClockBasis.CalendarTime),
+        ]), 1)).Value);
+        return 0;
+    });
+
+    private static async Task AssertNoRetroactiveUrgentBreachAsync(SlaFixture fixture, string id, string urgentRule, DateTimeOffset escalatedAt)
+    {
+        var events = await fixture.SlaEventsAsync(id);
+        var applied = events.Select(item => item.Value).OfType<SlaAppliedEvent>().ToList();
+        CollectionAssert.AreEqual(new[] { ("default", Friday), (urgentRule, escalatedAt) }, applied.Select(item => (item.RuleName, item.At)).ToArray(),
+            "the first sync applies the creation-time rule first and the escalation only when it happened");
+        var breach = events.Select(item => item.Value).OfType<SlaBreachedEvent>().Single();
+        Assert.AreEqual(escalatedAt, breach.At, "the urgent target counts only from the escalation (elapsed time carries over), never backdated to creation");
+    }
+
+    [TestMethod]
+    public async Task DelayedFirstSyncUsesTheCreationTimePriorityInsteadOfTheEscalatedOne()
+    {
+        using var fixture = await SlaFixture.CreateAsync(Friday);
+        await UseTieredPolicyAsync(fixture);
+        await fixture.StartAsync("c1");
+        AdvanceTo(fixture, Friday.AddHours(1));
+        Assert.IsInstanceOfType<ConversationApplied>((await fixture.CommandAsync(service => service.SetPriorityAsync(fixture.Owner, new ConversationId("c1"), ConversationPriority.High))).Value);
+        AdvanceTo(fixture, Friday.AddHours(3));
+        Assert.IsInstanceOfType<ConversationApplied>((await fixture.CommandAsync(service => service.SetPriorityAsync(fixture.Owner, new ConversationId("c1"), ConversationPriority.Urgent))).Value);
+        AdvanceTo(fixture, Friday.AddHours(3).AddMinutes(5));
+        await fixture.DispatchAsync();
+        await AssertNoRetroactiveUrgentBreachAsync(fixture, "c1", "urgent", Friday.AddHours(3));
+    }
+
+    [TestMethod]
+    public async Task DelayedFirstSyncReconstructsTheCreationTimeLabels()
+    {
+        using var fixture = await SlaFixture.CreateAsync(Friday);
+        await UseTieredPolicyAsync(fixture);
+        // Labels supplied by the start request have no timeline event and stay; later changes are undone newest first.
+        Assert.IsInstanceOfType<ConversationApplied>((await fixture.CommandAsync(service => service.StartAsync(fixture.Channel, new StartConversationRequest(new InboxId("email"),
+            new ContactId("ada"), Labels: [new LabelId("keep"), new LabelId("temp")], InitialMessage: new IncomingMessageDraft("Help please"), Id: new ConversationId("c1"))))).Value);
+        AdvanceTo(fixture, Friday.AddHours(1));
+        Assert.IsInstanceOfType<ConversationApplied>((await fixture.CommandAsync(service => service.UpdateLabelsAsync(fixture.Owner, new ConversationId("c1"), [new LabelId("other")], [new LabelId("temp")]))).Value);
+        AdvanceTo(fixture, Friday.AddHours(2));
+        Assert.IsInstanceOfType<ConversationApplied>((await fixture.CommandAsync(service => service.UpdateLabelsAsync(fixture.Owner, new ConversationId("c1"), [new LabelId("temp")], [new LabelId("other")]))).Value);
+        AdvanceTo(fixture, Friday.AddHours(3));
+        Assert.IsInstanceOfType<ConversationApplied>((await fixture.CommandAsync(service => service.UpdateLabelsAsync(fixture.Owner, new ConversationId("c1"), [new LabelId("vip")], [new LabelId("keep")]))).Value);
+        AdvanceTo(fixture, Friday.AddHours(3).AddMinutes(5));
+        await fixture.DispatchAsync();
+        await AssertNoRetroactiveUrgentBreachAsync(fixture, "c1", "vip", Friday.AddHours(3));
+        var stored = (await TrackerAsync(fixture, "c1"))!.Tracker;
+        CollectionAssert.AreEqual(new[] { "temp", "vip" }, stored.Access.Labels.Select(label => label.Value).ToArray());
+    }
+
+    [TestMethod]
+    public async Task EditingTheCalendarNeverChangesBusinessTimeAlreadyEarned()
+    {
+        // Monday 2026-03-09 09:00 EDT (13:00Z); 16 business hours of first response under Mon-Fri 09:00-17:00 New York.
+        var monday = Monday(13);
+        using var fixture = await SlaFixture.CreateAsync(monday);
+        await fixture.InScopeAsync(async services =>
+        {
+            Assert.IsInstanceOfType<TicketValue<StoredSlaPolicy>>((await services.GetRequiredService<ISlaPolicyService>().UpdateAsync(fixture.Owner,
+                new SlaPolicy(new SlaPolicyId("standard"), "Two days", [new SlaRule("default", SlaCondition.Always, new SlaTargets(TimeSpan.FromHours(16)), SlaClockBasis.BusinessHours)]), 1)).Value);
+            return 0;
+        });
+        await fixture.StartAsync("c1");
+        await fixture.DispatchAsync();
+        async Task<SlaClockView> FirstResponseAsync() =>
+            ((TicketValue<SlaStatusView>)(await fixture.InScopeAsync(services => services.GetRequiredService<ISlaService>().GetStatusAsync(fixture.Supervisor, new ConversationId("c1")))).Value!)
+            .Value.Clocks.Single(clock => clock.Metric == SlaMetric.FirstResponse);
+        Task SyncAsync() => fixture.InScopeAsync(async services =>
+        {
+            await services.GetRequiredService<SlaConversationTracker>().SyncAsync(fixture.Scope, new ConversationId("c1"));
+            return 0;
+        });
+        var calendars = fixture.Get<IBusinessCalendarStore>();
+
+        // Tuesday 12:00 EDT: 8 h on Monday + 3 h on Tuesday were earned. Today Monday is marked a holiday.
+        AdvanceTo(fixture, monday.AddDays(1).AddHours(3));
+        Assert.AreEqual(TimeSpan.FromHours(11), (await FirstResponseAsync()).Elapsed);
+        var holiday = SlaFixture.NewYork(CalendarDateOverride.Holiday(new DateOnly(2026, 3, 9), "Retroactive"));
+        Assert.IsInstanceOfType<StoreApplied<StoredBusinessCalendar>>((await calendars.UpdateAsync(fixture.Scope, holiday, 1)).Value);
+        Assert.AreEqual(TimeSpan.FromHours(11), (await FirstResponseAsync()).Elapsed, "the edit does not erase Monday's earned time (status view)");
+        await SyncAsync();
+        var synced = (await TrackerAsync(fixture, "c1"))!.Tracker;
+        Assert.AreEqual(2L, synced.CalendarRevision, "the tracker settled earlier time and now measures the edited revision");
+        Assert.AreEqual(TimeSpan.FromHours(11), synced.Clock(SlaMetric.FirstResponse)!.Elapsed);
+        Assert.AreEqual(monday.AddDays(1).AddHours(8), synced.Schedule.DueAt, "5 h remain: due Tuesday 17:00 EDT");
+        Assert.IsTrue(SlaTrackerCodec.Deserialize(SlaTrackerCodec.Serialize(synced)) is { CalendarRevision: 2 }, "the revision round-trips");
+
+        // Tuesday 13:00 EDT: Tuesday's hours are cut to 09:00-12:00. The 12:00-13:00 hour already earned stays; only later time changes.
+        AdvanceTo(fixture, monday.AddDays(1).AddHours(4));
+        var shortened = SlaFixture.NewYork(CalendarDateOverride.Holiday(new DateOnly(2026, 3, 9), "Retroactive"),
+            new CalendarDateOverride(new DateOnly(2026, 3, 10), [BusinessHours.From(9, 0, 12, 0)]));
+        Assert.IsInstanceOfType<StoreApplied<StoredBusinessCalendar>>((await calendars.UpdateAsync(fixture.Scope, shortened, 2)).Value);
+        var view = await FirstResponseAsync();
+        Assert.AreEqual(TimeSpan.FromHours(12), view.Elapsed);
+        Assert.AreEqual(monday.AddDays(2).AddHours(4), view.DueAt, "4 h remain from Wednesday 09:00 EDT: due 13:00 EDT");
+
+        // The timer (scheduled before the edit) finds the breach at the edited due instant, never earlier.
+        AdvanceTo(fixture, monday.AddDays(2).AddHours(5));
+        await fixture.RunTimersAsync();
+        var breach = (await fixture.SlaEventsAsync("c1")).Select(item => item.Value).OfType<SlaBreachedEvent>().Single();
+        Assert.AreEqual(monday.AddDays(2).AddHours(4), breach.At);
+        Assert.AreEqual(3L, (await TrackerAsync(fixture, "c1"))!.Tracker.CalendarRevision);
+    }
+
+    [TestMethod]
+    public void VersionedClockTimeMeasuresEachSpanUnderTheRevisionInForce()
+    {
+        var before = SlaClockTime.Business(new BusinessCalendarCalculator(SlaFixture.NewYork()), 1);
+        var after = SlaClockTime.Business(new BusinessCalendarCalculator(SlaFixture.NewYork(CalendarDateOverride.Holiday(new DateOnly(2026, 3, 9)))), 2);
+        var editedAt = Monday(20); // Monday 16:00 EDT
+        var time = SlaClockTime.Versioned([(before, editedAt)], after);
+        Assert.IsTrue(time.IsVersioned);
+        Assert.AreEqual(2L, time.Revision);
+        Assert.AreSame(after, SlaClockTime.Versioned([], after));
+        Assert.AreEqual(TimeSpan.FromHours(7), time.Between(Monday(13), editedAt), "Monday 09:00-16:00 under the old schedule");
+        Assert.AreEqual(TimeSpan.FromHours(7 + 8), time.Between(Monday(13), Monday(13).AddDays(1).AddHours(8)), "then Tuesday under the new one");
+        Assert.AreEqual(TimeSpan.Zero, time.Between(editedAt, Monday(21)), "Monday after the edit is a holiday");
+        Assert.AreEqual(Monday(19), time.Add(Monday(13), TimeSpan.FromHours(6)));
+        Assert.AreEqual(Monday(13).AddDays(1).AddHours(1), time.Add(Monday(13), TimeSpan.FromHours(8)), "the 8th hour falls on Tuesday 10:00 EDT");
+        Assert.ThrowsExactly<ArgumentException>(() => SlaClockTime.Versioned([(before, editedAt), (before, editedAt.AddHours(-1))], after));
+        Assert.ThrowsExactly<ArgumentException>(() => SlaClockTime.Versioned([(SlaClockTime.Calendar, editedAt)], after));
+    }
+
     [TestMethod]
     public async Task UnknownCalendarTimeZoneFallsBackToCalendarTimeWithoutThrowing()
     {

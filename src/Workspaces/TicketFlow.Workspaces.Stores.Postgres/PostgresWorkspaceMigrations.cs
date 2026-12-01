@@ -77,5 +77,19 @@ public static class PostgresWorkspaceMigrations
         CREATE INDEX tf_workspace_team_members_team_user ON tf_workspace_team_members (team_key, user_id COLLATE "C");
         CREATE INDEX tf_workspace_team_members_user_team ON tf_workspace_team_members (user_key, team_id COLLATE "C");
         CREATE INDEX tf_workspace_calendars_scope_id ON tf_workspace_calendars (scope_key, calendar_id COLLATE "C");
+        """),
+        // Retained calendar revisions with the instant each took effect; existing calendars are backfilled as in force from the upgrade.
+        new(4, "calendar-revision-history", $"""
+        CREATE TABLE tf_workspace_calendar_revisions (
+            {Scope}, calendar_id text NOT NULL,
+            revision bigint NOT NULL CHECK (revision > 0),
+            format_version smallint NOT NULL CHECK (format_version = 1),
+            name text NOT NULL, time_zone text NOT NULL, schedule text NOT NULL,
+            effective_at timestamptz NOT NULL,
+            calendar_key bytea GENERATED ALWAYS AS (tf_key_v1(tenant_id, project_id, environment_id, app_id, workspace_id, calendar_id)) STORED NOT NULL,
+            PRIMARY KEY (calendar_key, revision));
+        INSERT INTO tf_workspace_calendar_revisions(tenant_id, project_id, environment_id, app_id, workspace_id, calendar_id, revision, format_version, name, time_zone, schedule, effective_at)
+            SELECT tenant_id, project_id, environment_id, app_id, workspace_id, calendar_id, revision, format_version, name, time_zone, schedule, now()
+            FROM tf_workspace_calendars;
         """)]);
 }

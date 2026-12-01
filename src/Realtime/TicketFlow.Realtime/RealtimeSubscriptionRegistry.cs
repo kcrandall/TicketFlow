@@ -18,7 +18,9 @@ namespace TicketFlow.Realtime;
 /// and hands filtered events to a bounded per-connection queue (oldest dropped) drained by a per-connection sender, so a slow or
 /// failing client cannot delay others. Queue subscriptions re-check <c>inbox:read</c> whenever their filter is re-planned and are
 /// removed when it is revoked. A delivered <see cref="VisitorSessionEndedEvent"/> disconnects (and, when supported, closes) each
-/// connection of that session. Payloads are never logged.
+/// connection of that session. Visitor connections bound to a credential (<see cref="VisitorSubscriber.Credential"/>) receive other
+/// events only while <see cref="IVisitorCredentialValidator"/> accepts that credential, and are closed once it does not. Payloads are
+/// never logged.
 /// </summary>
 public sealed partial class RealtimeSubscriptionRegistry : IRealtimeSubscriptions, IDisposable
 {
@@ -230,6 +232,7 @@ public sealed partial class RealtimeSubscriptionRegistry : IRealtimeSubscription
 
         SubscriptionEntry? singleAgent = null;
         List<SubscriptionEntry>? multipleAgents = null;
+        List<(SubscriptionEntry Target, VisitorSubscriber Visitor, RealtimeEvent Event)>? bound = null;
         for (var i = 0; i < snapshot.Length; i++)
         {
             var target = snapshot[i];
@@ -239,7 +242,13 @@ public sealed partial class RealtimeSubscriptionRegistry : IRealtimeSubscription
             if (subscriber is VisitorSubscriber visitor)
             {
                 if (RealtimeDeliveryPolicy.ForVisitor(visitor, realtimeEvent) is { } visible)
-                    Enqueue(target.Connection, target.Topic, visible);
+                {
+                    // The session's end always reaches (and closes) the connection; anything else needs a still-accepted credential.
+                    if (visitor.Credential is null || visible is VisitorSessionEndedEvent)
+                        Enqueue(target.Connection, target.Topic, visible);
+                    else
+                        (bound ??= []).Add((target, visitor, visible));
+                }
             }
             else if (subscriber is AgentSubscriber)
             {
@@ -256,6 +265,8 @@ public sealed partial class RealtimeSubscriptionRegistry : IRealtimeSubscription
                 }
             }
         }
+        if (bound is not null)
+            await DeliverToBoundVisitorsAsync(bound).ConfigureAwait(false);
         if (singleAgent is null && multipleAgents is null)
             return;
 
@@ -397,6 +408,41 @@ public sealed partial class RealtimeSubscriptionRegistry : IRealtimeSubscription
         }
         if (filtered is { } delivered)
             Enqueue(target.Connection, target.Topic, delivered);
+    }
+
+    /// <summary>
+    /// Delivers to visitor connections bound to a credential only while <see cref="IVisitorCredentialValidator"/> still accepts it (one
+    /// check per distinct subscriber). A rejected credential (for example a rotated-out token past its grace window, or an ended session)
+    /// gets nothing and its connection is closed; a failing check delivers nothing (fail closed) but keeps the connection. Without a
+    /// registered validator bound subscribers cannot be verified and receive nothing.
+    /// </summary>
+    private async Task DeliverToBoundVisitorsAsync(List<(SubscriptionEntry Target, VisitorSubscriber Visitor, RealtimeEvent Event)> bound)
+    {
+        await using var scope = scopes.CreateAsyncScope();
+        var validator = scope.ServiceProvider.GetService<IVisitorCredentialValidator>();
+        Dictionary<VisitorSubscriber, bool?>? decisions = null;
+        for (var i = 0; i < bound.Count; i++)
+        {
+            var (target, visitor, visible) = bound[i];
+            bool? accepted = null;
+            if (validator is not null && !((decisions ??= []).TryGetValue(visitor, out accepted)))
+            {
+                try
+                {
+                    accepted = await validator.IsAcceptedAsync(visitor, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception error)
+                {
+                    LogCredentialCheckFailed(logger, error.GetType().Name);
+                    accepted = null;
+                }
+                decisions[visitor] = accepted;
+            }
+            if (accepted == true)
+                Enqueue(target.Connection, target.Topic, visible);
+            else if (accepted == false)
+                await CloseAsync(target.Connection).ConfigureAwait(false);
+        }
     }
 
     private async Task<bool> QueueAllowsAsync(SubscriptionEntry target, InboxQueueTopic queue, PrincipalRef principal, AccessResource resource, IAccessEvaluator evaluator,
@@ -550,6 +596,9 @@ public sealed partial class RealtimeSubscriptionRegistry : IRealtimeSubscription
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Realtime fan-out failed ({Error}); the event was not delivered.")]
     private static partial void LogFanOutFailed(ILogger logger, string error);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "A visitor credential check failed ({Error}); the event was not delivered to that connection.")]
+    private static partial void LogCredentialCheckFailed(ILogger logger, string error);
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "A realtime connection send failed ({Error}).")]
     private static partial void LogConnectionSendFailed(ILogger logger, string error);

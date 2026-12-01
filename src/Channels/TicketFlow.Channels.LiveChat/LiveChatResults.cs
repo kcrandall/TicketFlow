@@ -1,6 +1,7 @@
 using TicketFlow.Access;
 using TicketFlow.Conversations;
 using TicketFlow.Core;
+using TicketFlow.Realtime;
 
 namespace TicketFlow.Channels.LiveChat;
 
@@ -85,6 +86,13 @@ public sealed record VisitorSessionContext
     public bool RotationRecommended { get; }
 
     internal ReadOnlyMemory<byte> AuthenticatedTokenHash => authenticatedTokenHash;
+
+    /// <summary>
+    /// The realtime subscriber for a connection authenticated by this context, bound to the session revision and to the token that
+    /// authenticated it, so the connection stops receiving events (and is closed) once that token is no longer accepted, for example
+    /// after a rotation's grace window.
+    /// </summary>
+    public VisitorSubscriber ToSubscriber() => new(Scope, Session.Session.Id, Session.Revision, authenticatedTokenHash);
 
     public bool Equals(VisitorSessionContext? other) =>
         other is not null && Session == other.Session && RotationRecommended == other.RotationRecommended

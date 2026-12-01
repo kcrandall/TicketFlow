@@ -55,9 +55,18 @@ public sealed partial class PostgresWorkspaceStore
             if (reader.GetInt64(1) >= WorkspaceLimits.MaximumCalendarsPerWorkspace)
                 return new StoreRejected<WorkspaceWriteRejection>(WorkspaceWriteRejection.CapacityExceeded);
         }
+        // A new calendar starts a fresh revision history (a deleted calendar's history went with it; this only guards stray rows).
+        await using (var clear = new NpgsqlCommand($"DELETE FROM tf_workspace_calendar_revisions WHERE {CalendarKey}", connection, transaction))
+        {
+            BindCalendarKey(clear, scope, calendar.Id);
+            await clear.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
         await using (var insert = new NpgsqlCommand("""
-            INSERT INTO tf_workspace_calendars(tenant_id, project_id, environment_id, app_id, workspace_id, calendar_id, format_version, name, time_zone, schedule, revision)
-            VALUES(@tenant, @project, @environment, @app, @workspace, @calendar, 1, @name, @zone, @schedule, 1)
+            WITH inserted AS (
+                INSERT INTO tf_workspace_calendars(tenant_id, project_id, environment_id, app_id, workspace_id, calendar_id, format_version, name, time_zone, schedule, revision)
+                VALUES(@tenant, @project, @environment, @app, @workspace, @calendar, 1, @name, @zone, @schedule, 1) RETURNING revision)
+            INSERT INTO tf_workspace_calendar_revisions(tenant_id, project_id, environment_id, app_id, workspace_id, calendar_id, revision, format_version, name, time_zone, schedule, effective_at)
+            SELECT @tenant, @project, @environment, @app, @workspace, @calendar, inserted.revision, 1, @name, @zone, @schedule, now() FROM inserted
             """, connection, transaction))
         {
             BindCalendar(insert, scope, calendar);
@@ -73,13 +82,26 @@ public sealed partial class PostgresWorkspaceStore
         ArgumentNullException.ThrowIfNull(calendar);
         ArgumentOutOfRangeException.ThrowIfLessThan(expectedRevision, 1);
         await using var connection = await source.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        // One statement: the revision row is recorded (and old ones pruned) atomically with the update. effective_at never moves
+        // backwards, even if the database clock does.
         await using (var update = new NpgsqlCommand($"""
-            UPDATE tf_workspace_calendars SET name=@name, time_zone=@zone, schedule=@schedule, revision=revision+1
-            WHERE {CalendarKey} AND revision=@expected RETURNING revision
+            WITH updated AS (
+                UPDATE tf_workspace_calendars SET name=@name, time_zone=@zone, schedule=@schedule, revision=revision+1
+                WHERE {CalendarKey} AND revision=@expected RETURNING revision),
+            recorded AS (
+                INSERT INTO tf_workspace_calendar_revisions(tenant_id, project_id, environment_id, app_id, workspace_id, calendar_id, revision, format_version, name, time_zone, schedule, effective_at)
+                SELECT @tenant, @project, @environment, @app, @workspace, @calendar, updated.revision, 1, @name, @zone, @schedule,
+                       greatest(now(), coalesce((SELECT max(effective_at) FROM tf_workspace_calendar_revisions WHERE {CalendarKey}), now()))
+                FROM updated),
+            pruned AS (
+                DELETE FROM tf_workspace_calendar_revisions
+                WHERE {CalendarKey} AND revision <= (SELECT revision FROM updated) - @retained)
+            SELECT revision FROM updated
             """, connection))
         {
             BindCalendar(update, scope, calendar);
             AddLong(update, "expected", expectedRevision);
+            AddLong(update, "retained", WorkspaceLimits.MaximumCalendarRevisions);
             if (await update.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is long revision)
                 return new StoreApplied<StoredBusinessCalendar>(new(scope, calendar, revision));
         }
@@ -96,7 +118,11 @@ public sealed partial class PostgresWorkspaceStore
         RequireCalendar(id);
         ArgumentOutOfRangeException.ThrowIfLessThan(expectedRevision, 1);
         await using var connection = await source.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using (var delete = new NpgsqlCommand($"DELETE FROM tf_workspace_calendars WHERE {CalendarKey} AND revision=@expected RETURNING {CalendarColumns}", connection))
+        await using (var delete = new NpgsqlCommand($"""
+            WITH deleted AS (DELETE FROM tf_workspace_calendars WHERE {CalendarKey} AND revision=@expected RETURNING {CalendarColumns}),
+            history AS (DELETE FROM tf_workspace_calendar_revisions WHERE {CalendarKey} AND EXISTS (SELECT 1 FROM deleted))
+            SELECT {CalendarColumns} FROM deleted
+            """, connection))
         {
             BindCalendarKey(delete, scope, id);
             AddLong(delete, "expected", expectedRevision);
@@ -109,6 +135,27 @@ public sealed partial class PostgresWorkspaceStore
         return await current.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is long existing
             ? new StoreConflict(existing)
             : StoreNotFound.Instance;
+    }
+
+    public async Task<IReadOnlyList<BusinessCalendarRevision>> ListRevisionsAsync(TicketScope scope, BusinessCalendarId id, long fromRevision, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        RequireCalendar(id);
+        await using var command = source.CreateCommand($"""
+            SELECT calendar_id, format_version, name, time_zone, schedule, revision, effective_at FROM tf_workspace_calendar_revisions
+            WHERE {CalendarKey} AND revision >= @from ORDER BY revision LIMIT {WorkspaceLimits.MaximumCalendarRevisions}
+            """);
+        BindCalendarKey(command, scope, id);
+        AddLong(command, "from", fromRevision);
+        var revisions = new List<BusinessCalendarRevision>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            var stored = ReadCalendar(reader, scope);
+            var effectiveAt = await reader.GetFieldValueAsync<DateTimeOffset>(6, cancellationToken).ConfigureAwait(false);
+            revisions.Add(new BusinessCalendarRevision(stored.Calendar, stored.Revision, effectiveAt));
+        }
+        return revisions;
     }
 
     private static void RequireCalendar(BusinessCalendarId id)

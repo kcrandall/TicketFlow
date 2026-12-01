@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Extensions.DependencyInjection;
 using TicketFlow.Contacts;
+using TicketFlow.Conversations;
 using TicketFlow.Core;
 using TicketFlow.Realtime;
 using TicketFlow.Workspaces;
@@ -74,6 +75,68 @@ public sealed class SessionSecurityTests
         host.Host.Clock.Advance(TimeSpan.FromMinutes(3));
         Assert.AreEqual(LiveChatRefusal.Unauthenticated, Refusal(await host.Visitors.AuthenticateAsync(host.Partition, grant.Token, Origin)));
         Assert.IsNotNull(Value(await host.Visitors.AuthenticateAsync(host.Partition, rotated.Token!, Origin)));
+    }
+
+    [TestMethod]
+    public async Task ARotatedOutTokenConnectionStopsReceivingPrivateRepliesOnceItsGraceWindowEnds()
+    {
+        await using var host = await CreateAsync(options: options => { options.TokenRotationInterval = TimeSpan.FromHours(1); options.TokenRotationGrace = TimeSpan.FromMinutes(2); });
+        var grant = await host.StartAsync();
+        var accepted = Value(await host.Visitors.SendMessageAsync(grant.Context, new VisitorMessageDraft("c1", "Where is my order?")));
+        var conversation = accepted.Conversation;
+        var oldTab = await host.ConnectVisitorAsync(grant.Context, "old-tab");
+
+        host.Host.Clock.Advance(TimeSpan.FromHours(2));
+        var rotated = Value(await host.Visitors.RotateTokenAsync(Value(await host.Visitors.AuthenticateAsync(host.Partition, grant.Token, Origin))));
+        Assert.IsNotNull(rotated.Token);
+        var newTab = await host.ConnectVisitorAsync(rotated.Context, "new-tab");
+        oldTab.Clear();
+
+        // Inside the grace window the rotated-out token is still accepted, so both connections get the reply.
+        Assert.IsInstanceOfType<ConversationApplied>((await host.Host.Replies.ReplyAsync(host.Host.Agent, conversation, new OutgoingMessageDraft("Ships today"))).Value);
+        await host.Host.DispatchAsync();
+        Assert.AreEqual("Ships today", oldTab.Events<VisitorMessageEvent>().Single().Body);
+        Assert.AreEqual("Ships today", newTab.Events<VisitorMessageEvent>().Single().Body);
+        Assert.IsFalse(oldTab.ClosedByServer);
+        oldTab.Clear();
+        newTab.Clear();
+
+        // The session stays live under the new token, but the old connection's credential expired with the grace window.
+        host.Host.Clock.Advance(TimeSpan.FromMinutes(3));
+        Assert.IsInstanceOfType<ConversationApplied>((await host.Host.Replies.ReplyAsync(host.Host.Agent, conversation, new OutgoingMessageDraft("Tracking: secret-link"))).Value);
+        await host.Host.DispatchAsync();
+        Assert.IsEmpty(oldTab.Received, "A connection whose token was rotated out past its grace window receives no private replies.");
+        Assert.IsTrue(oldTab.ClosedByServer, "The expired connection is closed.");
+        Assert.IsEmpty(host.Registry.Topics("old-tab"), "The expired connection is unsubscribed.");
+        Assert.AreEqual("Tracking: secret-link", newTab.Events<VisitorMessageEvent>().Single().Body, "The current token's connection keeps receiving replies.");
+        Assert.IsFalse(newTab.ClosedByServer);
+        Assert.HasCount(1, host.Registry.Topics("new-tab"));
+
+        // Typing and other visitor-facing events follow the same rule for the surviving connection.
+        Assert.IsInstanceOfType<RealtimeActionApplied>((await host.Host.Services.GetRequiredService<IRealtimeAgentActions>().SetTypingAsync(host.Host.Agent, conversation, true)).Value);
+        Assert.HasCount(1, newTab.Events<TypingEvent>());
+        Assert.IsEmpty(oldTab.Received);
+    }
+
+    [TestMethod]
+    public async Task TheCredentialValidatorAcceptsOnlyALiveSessionsAcceptedTokenInItsExactScope()
+    {
+        await using var host = await CreateAsync();
+        var grant = await host.StartAsync();
+        var accepted = Value(await host.Visitors.SendMessageAsync(grant.Context, new VisitorMessageDraft("c1", "Hello")));
+        var tab = await host.ConnectVisitorAsync(grant.Context, "tab");
+        tab.Clear();
+        var store = (InMemoryLiveChatStore)host.Host.Services.GetRequiredService<ILiveChatSessionStore>();
+        var validator = new LiveChatVisitorCredentialValidator(store, host.Host.Clock);
+        Assert.IsTrue(await validator.IsAcceptedAsync(grant.Context.ToSubscriber()));
+        Assert.IsTrue(await validator.IsAcceptedAsync(new VisitorSubscriber(host.Scope, grant.Context.Session.Session.Id)), "Unbound subscribers are not checked.");
+        Assert.IsFalse(await validator.IsAcceptedAsync(new VisitorSubscriber(host.Scope, grant.Context.Session.Session.Id, credential: new byte[32])), "An unknown token is not accepted.");
+        var otherScope = TicketFlow.Testing.TestScopes.Create(workspaceId: "other-workspace");
+        Assert.IsFalse(await validator.IsAcceptedAsync(new VisitorSubscriber(otherScope, grant.Context.Session.Session.Id, credential: grant.Context.ToSubscriber().Credential)),
+            "A session is only accepted in its exact scope.");
+        Assert.IsInstanceOfType<ConversationApplied>((await host.Host.Replies.ReplyAsync(host.Host.Agent, accepted.Conversation, new OutgoingMessageDraft("Hi"))).Value);
+        await host.Host.DispatchAsync();
+        Assert.AreEqual("Hi", tab.Events<VisitorMessageEvent>().Single().Body);
     }
 
     [TestMethod]

@@ -118,6 +118,17 @@ public interface IVisitorSessionDirectory
 }
 
 /// <summary>
+/// Confirms, at delivery time, that the credential a <see cref="VisitorSubscriber"/> authenticated with is still accepted for its session
+/// (implemented by the live-chat package; trusted lookup against current session state and time). The registry consults it before every
+/// visitor-facing delivery except the session's end, drops the event and closes the connection when it returns false, and drops the
+/// event (keeping the connection) when it throws. Subscribers without a bound credential are not checked.
+/// </summary>
+public interface IVisitorCredentialValidator
+{
+    ValueTask<bool> IsAcceptedAsync(VisitorSubscriber subscriber, CancellationToken cancellationToken = default);
+}
+
+/// <summary>
 /// Optionally implemented by an <see cref="IRealtimeConnection"/> whose transport can be closed by the server (for example when the
 /// visitor session it belongs to ends).
 /// </summary>

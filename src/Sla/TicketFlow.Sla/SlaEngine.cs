@@ -228,6 +228,30 @@ public sealed class SlaEngine
             EvaluatedAt = target;
     }
 
+    /// <summary>
+    /// Settles the time running clocks measured up to <see cref="EvaluatedAt"/> into their elapsed time and restarts their measurement
+    /// there, when the applied business calendar was edited since the tracker last measured it (<see cref="SlaClockTime.IsVersioned"/>):
+    /// that span was measured under the revisions in force at the time, and from now on only the current revision is needed, which
+    /// <see cref="ToTracker"/> records as <see cref="SlaTracker.CalendarRevision"/>. Without an edit nothing changes.
+    /// </summary>
+    public void SettleCalendarEdits()
+    {
+        if (applied is null)
+            return;
+        var time = Time;
+        if (!time.IsVersioned)
+            return;
+        for (var i = 0; i < 3; i++)
+        {
+            var clock = clocks[i];
+            if (clock is not null && clock.State == SlaClockState.Running && clock.RunningSince is { } since && since < EvaluatedAt)
+            {
+                clock.Elapsed += time.Between(since, EvaluatedAt);
+                clock.RunningSince = EvaluatedAt;
+            }
+        }
+    }
+
     /// <summary>Removes flushed pending emissions.</summary>
     public void Acknowledge(IEnumerable<string> keys)
     {
@@ -287,7 +311,7 @@ public sealed class SlaEngine
             risk = null;
         var schedule = new SlaSchedule(next, due, risk, breached, Min(due, firstBreach));
         return new SlaTracker(conversation, inbox, applied, facts, snapshot, pauses, pending, EmissionCount, access, LastSequence, EvaluatedAt, schedule,
-            pending.Count == 0 ? null : FlushRetryAt);
+            pending.Count == 0 ? null : FlushRetryAt, applied?.Calendar is null ? null : time.Revision);
     }
 
     /// <summary>
@@ -421,7 +445,8 @@ public sealed class SlaEngine
     /// <summary>
     /// Starts the clocks the facts call for: first response while waiting before any reply and next response while waiting after one
     /// (both from the instant the contact started waiting, even when the rule applies later), resolution while unresolved (from the
-    /// rule's application).
+    /// rule's application). A first-response or resolution clock whose previous cycle was cancelled (its rule stopped matching, or the
+    /// new rule had no target for it) starts a new cycle when its start conditions hold again; a met or missed clock is never restarted.
     /// </summary>
     private void EnsureClocks(DateTimeOffset t)
     {
@@ -429,13 +454,16 @@ public sealed class SlaEngine
             return;
         var targets = applied.Rule.Targets;
         var unresolved = facts.Status is not (ConversationStatusKind.Resolved or ConversationStatusKind.Closed);
-        if (targets.FirstResponse is not null && facts.WaitingSince is { } waiting && !facts.Replied && clocks[0] is null)
-            Start(SlaMetric.FirstResponse, waiting, cycle: 1);
+        if (targets.FirstResponse is not null && facts.WaitingSince is { } waiting && !facts.Replied && Restartable(clocks[0]))
+            Start(SlaMetric.FirstResponse, waiting, (clocks[0]?.Cycle ?? 0) + 1);
         if (targets.NextResponse is not null && facts.WaitingSince is { } waitingAgain && facts.Replied && clocks[1] is not { State: not SlaClockState.Completed })
             Start(SlaMetric.NextResponse, waitingAgain, (clocks[1]?.Cycle ?? 0) + 1);
-        if (targets.Resolution is not null && unresolved && clocks[2] is null)
-            Start(SlaMetric.Resolution, t, cycle: 1);
+        if (targets.Resolution is not null && unresolved && Restartable(clocks[2]))
+            Start(SlaMetric.Resolution, t, (clocks[2]?.Cycle ?? 0) + 1);
     }
+
+    /// <summary>No clock yet, or the previous cycle was cancelled (never a met or missed one).</summary>
+    private static bool Restartable(Clock? clock) => clock is null || clock is { State: SlaClockState.Completed, Outcome: SlaClockOutcome.Cancelled };
 
     private void Start(SlaMetric metric, DateTimeOffset from, int cycle)
     {

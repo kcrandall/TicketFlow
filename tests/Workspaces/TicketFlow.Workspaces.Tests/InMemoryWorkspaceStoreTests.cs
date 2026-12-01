@@ -47,6 +47,7 @@ public sealed class InMemoryWorkspaceStoreTests
     {
         var store = new InMemoryBusinessCalendarStore();
         await WorkspaceStoreContract.VerifyCalendarsAsync(store, store);
+        await WorkspaceStoreContract.VerifyCalendarRevisionsAsync(store, store);
         await WorkspaceStoreContract.VerifyCalendarCapacityAsync(new InMemoryBusinessCalendarStore());
     }
 

@@ -38,6 +38,9 @@ public static class WorkspaceLimits
     public const int MaximumInboxesPerWorkspace = 1000;
     public const int MaximumTeamsPerWorkspace = 1000;
     public const int MaximumCalendarsPerWorkspace = 256;
+
+    /// <summary>Newest revisions of each calendar a store retains for <see cref="IBusinessCalendarStore.ListRevisionsAsync"/>.</summary>
+    public const int MaximumCalendarRevisions = 32;
     public const int MaximumPageSize = 200;
 
     /// <summary>Equal to <see cref="UserPrincipal.MaximumTeamMemberships"/>, so resolved team snapshots always fit a principal.</summary>

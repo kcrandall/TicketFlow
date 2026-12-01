@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Options;
+using TicketFlow.Access;
 using TicketFlow.Contacts;
 using TicketFlow.Conversations;
 using TicketFlow.Core;
@@ -88,4 +89,25 @@ public sealed class LiveChatSessionDirectory(ILiveChatSessionStore sessions, Tim
     internal static Task<IReadOnlyList<VisitorSessionId>> LiveSessionsAsync(ILiveChatSessionStore sessions, TicketFlow.Core.TicketScope scope,
         TicketFlow.Core.ConversationId conversation, DateTimeOffset now, CancellationToken cancellationToken) =>
         sessions.FindLiveSessionsAsync(scope, conversation, now, IVisitorSessionDirectory.MaximumSessions, cancellationToken);
+}
+
+/// <summary>
+/// <see cref="IVisitorCredentialValidator"/> over the live-chat session store: a bound visitor connection keeps receiving events only
+/// while its session exists in the subscriber's exact scope, is live (not revoked or expired) and its authenticating token is still
+/// accepted at the current instant — the current token, or a rotated-out token strictly inside its rotation grace window.
+/// </summary>
+public sealed class LiveChatVisitorCredentialValidator(ILiveChatSessionStore sessions, TimeProvider time) : IVisitorCredentialValidator
+{
+    private readonly ILiveChatSessionStore sessions = sessions ?? throw new ArgumentNullException(nameof(sessions));
+    private readonly TimeProvider time = time ?? throw new ArgumentNullException(nameof(time));
+
+    public async ValueTask<bool> IsAcceptedAsync(VisitorSubscriber subscriber, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(subscriber);
+        if (subscriber.Credential is not { } credential)
+            return true;
+        var stored = await sessions.GetAsync(AccessPartition.From(subscriber.Scope), subscriber.Session, cancellationToken).ConfigureAwait(false);
+        var now = time.GetUtcNow();
+        return stored is not null && stored.Scope == subscriber.Scope && stored.Session.IsLive(now) && VisitorSessionTokens.Verify(stored.Session, credential.Span, now);
+    }
 }

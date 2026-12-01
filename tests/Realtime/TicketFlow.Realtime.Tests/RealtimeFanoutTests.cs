@@ -172,6 +172,61 @@ public sealed class RealtimeFanoutTests
     }
 
     [TestMethod]
+    public async Task CredentialBoundVisitorConnectionsReceiveOnlyWhileTheirCredentialIsAccepted()
+    {
+        var validator = new SwitchableValidator();
+        await using var host = await HostAsync(services => services.AddSingleton<IVisitorCredentialValidator>(validator));
+        var conversation = await host.StartAsync();
+        var session = new VisitorSessionId("vs_a");
+        var topic = new VisitorSessionTopic(host.Scope, session);
+        var current = host.Connect("current", new VisitorSubscriber(host.Scope, session, 2, new byte[] { 2 }));
+        var stale = host.Connect("stale", new VisitorSubscriber(host.Scope, session, 1, new byte[] { 1 }));
+        var unbound = host.Connect("unbound", new VisitorSubscriber(host.Scope, session));
+        foreach (var connection in new[] { current, stale, unbound })
+            Assert.IsNull(await host.SubscribeAsync(connection, topic));
+        var now = host.Clock.GetUtcNow();
+        RealtimePublication Reply(string body) => new(topic, new VisitorMessageEvent(host.Scope, session, conversation, new MessageId("m-" + body), 2, MessageDirection.Outgoing,
+            body, MessageContentType.PlainText, [], now));
+
+        await host.Publisher().PublishAsync(Reply("both"));
+        Assert.HasCount(1, current.Events<VisitorMessageEvent>());
+        Assert.HasCount(1, stale.Events<VisitorMessageEvent>());
+
+        validator.Rejected.Add(1);
+        await host.Publisher().PublishAsync(Reply("private"));
+        Assert.HasCount(2, current.Events<VisitorMessageEvent>());
+        Assert.HasCount(1, stale.Events<VisitorMessageEvent>(), "A rejected credential receives nothing more.");
+        Assert.IsTrue(stale.ClosedByServer);
+        Assert.IsEmpty(host.Registry().Topics("stale"));
+        Assert.HasCount(2, unbound.Events<VisitorMessageEvent>(), "Unbound subscribers are not checked.");
+
+        validator.Throw = true;
+        await host.Publisher().PublishAsync(Reply("failing"));
+        Assert.HasCount(2, current.Events<VisitorMessageEvent>(), "A failing check delivers nothing (fail closed).");
+        Assert.IsFalse(current.ClosedByServer, "A failing check keeps the connection.");
+        Assert.HasCount(1, host.Registry().Topics("current"));
+
+        validator.Throw = false;
+        await host.Publisher().PublishAsync(new RealtimePublication(topic, new VisitorSessionEndedEvent(host.Scope, session, VisitorSessionEnd.Revoked, now)));
+        Assert.HasCount(1, current.Events<VisitorSessionEndedEvent>(), "The session's end is always delivered.");
+        Assert.IsTrue(current.ClosedByServer);
+    }
+
+    [TestMethod]
+    public async Task CredentialBoundVisitorConnectionsReceiveNothingWithoutAValidator()
+    {
+        await using var host = await HostAsync();
+        var conversation = await host.StartAsync();
+        var session = new VisitorSessionId("vs_a");
+        var topic = new VisitorSessionTopic(host.Scope, session);
+        var bound = host.Connect("bound", new VisitorSubscriber(host.Scope, session, 1, new byte[] { 1 }));
+        Assert.IsNull(await host.SubscribeAsync(bound, topic));
+        await host.Publisher().PublishAsync(new RealtimePublication(topic, new VisitorMessageEvent(host.Scope, session, conversation, new MessageId("m-1"), 2,
+            MessageDirection.Outgoing, "secret", MessageContentType.PlainText, [], host.Clock.GetUtcNow())));
+        Assert.IsEmpty(bound.Received, "A bound credential that cannot be verified is never trusted.");
+    }
+
+    [TestMethod]
     public async Task AgentActionsAuthorizeAndReachLinkedVisitorsAnonymously()
     {
         var directory = new FixedDirectory();
@@ -224,5 +279,18 @@ public sealed class RealtimeFanoutTests
 
         public Task<IReadOnlyList<VisitorSessionId>> ListSessionsAsync(TicketScope scope, ConversationId conversation, CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<VisitorSessionId>>([.. Sessions]);
+    }
+
+    private sealed class SwitchableValidator : IVisitorCredentialValidator
+    {
+        public HashSet<byte> Rejected { get; } = [];
+        public volatile bool Throw;
+
+        public ValueTask<bool> IsAcceptedAsync(VisitorSubscriber subscriber, CancellationToken cancellationToken = default)
+        {
+            if (Throw)
+                throw new InvalidOperationException("store unavailable");
+            return ValueTask.FromResult(!Rejected.Contains(subscriber.Credential!.Value.Span[0]));
+        }
     }
 }

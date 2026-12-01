@@ -83,6 +83,7 @@ public sealed class PostgresWorkspaceStoreTests
     {
         await using var database = await Database.CreateAsync();
         await WorkspaceStoreContract.VerifyCalendarsAsync(database.Store, database.Competing);
+        await WorkspaceStoreContract.VerifyCalendarRevisionsAsync(database.Store, database.Competing);
         await WorkspaceStoreContract.VerifyCalendarCapacityAsync(database.Store);
     }
 
@@ -161,6 +162,25 @@ public sealed class PostgresWorkspaceStoreTests
         Assert.AreEqual("Legacy", (await database.Store.GetAsync(scope, new InboxId("legacy")))!.Inbox.Name);
         var duplicate = new Inbox(new InboxId("new"), "New", new ChannelBinding(new ChannelKind("email"), "mailbox"));
         Assert.AreEqual(WorkspaceWriteRejection.ChannelBindingInUse, ((StoreRejected<WorkspaceWriteRejection>)(await database.Competing.CreateAsync(scope, duplicate)).Value!).Reason);
+    }
+
+    [TestMethod]
+    public async Task UpgradeBackfillsCalendarRevisionHistoryForExistingCalendars()
+    {
+        await using var database = await Database.CreateAsync(initialize: false);
+        await new PostgresMigrationRunner(database.Primary, PostgresWorkspaceMigrations.Catalog).ApplyAsync(3);
+        var scope = TestScopes.Create();
+        var schedule = BusinessCalendarCodec.EncodeSchedule(WorkspaceStoreContract.SampleCalendar("legacy")).Replace("'", "''", StringComparison.Ordinal);
+        await database.ExecuteAsync($"""
+            INSERT INTO tf_workspace_calendars(tenant_id, project_id, environment_id, app_id, workspace_id, calendar_id, format_version, name, time_zone, schedule, revision)
+            VALUES('tenant', 'project', 'test', 'app', 'workspace', 'legacy', 1, 'Legacy', 'America/New_York', '{schedule}', 7)
+            """);
+        await database.Store.InitializeAsync();
+        var stored = (await database.Store.GetAsync(scope, new BusinessCalendarId("legacy")))!;
+        var backfilled = (await database.Store.ListRevisionsAsync(scope, stored.Calendar.Id, 1)).Single();
+        Assert.AreEqual((7L, stored.Calendar), (backfilled.Revision, backfilled.Calendar));
+        Assert.IsInstanceOfType<StoreApplied<StoredBusinessCalendar>>((await database.Competing.UpdateAsync(scope, stored.Calendar, 7)).Value);
+        CollectionAssert.AreEqual(new[] { 7L, 8L }, (await database.Competing.ListRevisionsAsync(scope, stored.Calendar.Id, 7)).Select(revision => revision.Revision).ToArray());
     }
 
     [TestMethod]

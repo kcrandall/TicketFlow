@@ -410,6 +410,48 @@ public static class WorkspaceStoreContract
         Assert.AreEqual("applied:1", C(await primary.CreateAsync(scope, office)));
     }
 
+    /// <summary>
+    /// Every create/update records a revision with a non-decreasing effective instant; history is scoped, bounded to the newest
+    /// <see cref="WorkspaceLimits.MaximumCalendarRevisions"/> revisions, filtered by <c>fromRevision</c>, and dropped (then restarted) with
+    /// the calendar.
+    /// </summary>
+    public static async Task VerifyCalendarRevisionsAsync(IBusinessCalendarStore primary, IBusinessCalendarStore competing)
+    {
+        var scope = TestScopes.Create(workspaceId: "calendar-revisions");
+        var office = SampleCalendar("office");
+        Assert.AreEqual("applied:1", C(await primary.CreateAsync(scope, office)));
+        var first = (await competing.ListRevisionsAsync(scope, office.Id, 1)).Single();
+        Assert.AreEqual((1L, office), (first.Revision, first.Calendar));
+        var london = SampleCalendar("office", "Europe/London");
+        Assert.AreEqual("applied:2", C(await competing.UpdateAsync(scope, london, 1)));
+        Assert.AreEqual("conflict:2", C(await primary.UpdateAsync(scope, office, 1)), "a rejected write records nothing");
+        var both = await primary.ListRevisionsAsync(scope, office.Id, 1);
+        CollectionAssert.AreEqual(new[] { 1L, 2L }, both.Select(revision => revision.Revision).ToArray());
+        Assert.AreEqual(office, both[0].Calendar);
+        Assert.AreEqual(london, both[1].Calendar);
+        Assert.IsTrue(both[1].EffectiveAt >= both[0].EffectiveAt);
+        Assert.AreEqual(2L, (await primary.ListRevisionsAsync(scope, office.Id, 2)).Single().Revision);
+        Assert.IsEmpty(await primary.ListRevisionsAsync(scope, office.Id, 3));
+        foreach (var other in TestScopes.LevelVariants(scope).Skip(1))
+            Assert.IsEmpty(await primary.ListRevisionsAsync(other, office.Id, 1));
+
+        for (var revision = 2L; revision < WorkspaceLimits.MaximumCalendarRevisions + 5; revision++)
+            Assert.AreEqual($"applied:{revision + 1}", C(await primary.UpdateAsync(scope, revision % 2 == 0 ? office : london, revision)));
+        var retained = await competing.ListRevisionsAsync(scope, office.Id, 1);
+        Assert.HasCount(WorkspaceLimits.MaximumCalendarRevisions, retained);
+        Assert.AreEqual(WorkspaceLimits.MaximumCalendarRevisions + 5L, retained[^1].Revision);
+        CollectionAssert.AreEqual(Enumerable.Range(6, WorkspaceLimits.MaximumCalendarRevisions).Select(value => (long)value).ToArray(),
+            retained.Select(revision => revision.Revision).ToArray());
+        for (var i = 1; i < retained.Count; i++)
+            Assert.IsTrue(retained[i].EffectiveAt >= retained[i - 1].EffectiveAt);
+
+        Assert.AreEqual($"applied:{WorkspaceLimits.MaximumCalendarRevisions + 5}", C(await competing.DeleteAsync(scope, office.Id, WorkspaceLimits.MaximumCalendarRevisions + 5)));
+        Assert.IsEmpty(await primary.ListRevisionsAsync(scope, office.Id, 1));
+        Assert.AreEqual("applied:1", C(await primary.CreateAsync(scope, london)));
+        var restarted = (await competing.ListRevisionsAsync(scope, office.Id, 1)).Single();
+        Assert.AreEqual((1L, london), (restarted.Revision, restarted.Calendar));
+    }
+
     public static async Task VerifyCalendarCapacityAsync(IBusinessCalendarStore store)
     {
         var scope = TestScopes.Create(workspaceId: "calendar-capacity");

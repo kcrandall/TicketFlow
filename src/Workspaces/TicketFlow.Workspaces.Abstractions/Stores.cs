@@ -92,6 +92,16 @@ public interface IBusinessCalendarStore
     Task<StoreWriteResult<StoredBusinessCalendar, WorkspaceWriteRejection>> UpdateAsync(TicketScope scope, BusinessCalendar calendar, long expectedRevision, CancellationToken cancellationToken = default);
 
     Task<StoreWriteResult<StoredBusinessCalendar, WorkspaceWriteRejection>> DeleteAsync(TicketScope scope, BusinessCalendarId id, long expectedRevision, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Retained revisions of calendar <paramref name="id"/> in <paramref name="scope"/> at or after <paramref name="fromRevision"/>, ordered
+    /// by revision, each with the instant it took effect (non-decreasing). Stores that keep history record every revision written through
+    /// <see cref="CreateAsync"/> and <see cref="UpdateAsync"/> atomically with the write, retain at least the newest
+    /// <see cref="WorkspaceLimits.MaximumCalendarRevisions"/> of them, and drop the history with the calendar on <see cref="DeleteAsync"/>.
+    /// The default keeps no history and returns an empty list: consumers then fall back to the current revision for past time.
+    /// </summary>
+    Task<IReadOnlyList<BusinessCalendarRevision>> ListRevisionsAsync(TicketScope scope, BusinessCalendarId id, long fromRevision, CancellationToken cancellationToken = default) =>
+        Task.FromResult<IReadOnlyList<BusinessCalendarRevision>>([]);
 }
 
 /// <summary>One page of workspace scopes; <see cref="Next"/> is an opaque continuation token (<see langword="null"/> at the end).</summary>

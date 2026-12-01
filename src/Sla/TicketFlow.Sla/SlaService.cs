@@ -105,12 +105,13 @@ public sealed class SlaService : ISlaService
                 business = cached;
             else
             {
-                if (await calendars.GetAsync(scope, calendarId, cancellationToken).ConfigureAwait(false) is { } calendar
-                    && WorkspaceTimeZones.TryResolve(calendar.Calendar.TimeZoneId, out var zone))
-                    business = SlaClockTime.Business(new BusinessCalendarCalculator(calendar.Calendar, zone));
+                if (await calendars.GetAsync(scope, calendarId, cancellationToken).ConfigureAwait(false) is { } calendar)
+                    business = SlaCalendarTimes.From(calendar.Calendar, calendar.Revision);
                 if (calendarCache is not null)
                     calendarCache[calendarId] = business;
             }
+            // A calendar edited since the tracker last measured it changes only time after the edit took effect.
+            business = await SlaCalendarTimes.ForTrackerAsync(calendars, scope, calendarId, tracker.CalendarRevision, business, cancellationToken).ConfigureAwait(false);
         }
         return SlaEngine.View(tracker, id => id == tracker.Applied?.Calendar ? business : null, now);
     }

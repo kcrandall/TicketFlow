@@ -74,7 +74,7 @@ internal sealed class LiveChatHost : IAsyncDisposable
 
     public async Task<RecordingConnection> ConnectVisitorAsync(VisitorSessionContext context, string id)
     {
-        var connection = new RecordingConnection(id, new VisitorSubscriber(context.Scope, context.Session.Session.Id), Idle);
+        var connection = new RecordingConnection(id, context.ToSubscriber(), Idle);
         Assert.IsInstanceOfType<RealtimeConnected>(Registry.Connect(connection).Value);
         Assert.IsInstanceOfType<RealtimeSubscribed>((await Registry.SubscribeAsync(id, new VisitorSessionTopic(context.Scope, context.Session.Session.Id))).Value);
         return connection;

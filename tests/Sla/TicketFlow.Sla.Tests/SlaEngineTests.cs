@@ -269,6 +269,73 @@ public sealed class SlaEngineTests
         Assert.IsNull(removed.Schedule.UrgencyAt);
     }
 
+    private static SlaPolicy VipPolicy() => new(new SlaPolicyId("vip"), "VIP",
+        [new SlaRule("vip", new SlaCondition(labels: [new LabelId("vip")]), new SlaTargets(TimeSpan.FromHours(1), resolution: TimeSpan.FromHours(3)), SlaClockBasis.CalendarTime)]);
+
+    [TestMethod]
+    public void RestoringAMatchingRuleRestartsCancelledClocksOfAnUnansweredUnresolvedConversation()
+    {
+        var t0 = Utc(4, 1, 12);
+        var engine = Engine(VipPolicy(), null, t0);
+        engine.Apply(Event(1, t0, Incoming("m1")));
+        engine.Apply(Event(2, t0.AddMinutes(10), new LabelsChanged([new LabelId("vip")], [])));
+        engine.Apply(Event(3, t0.AddMinutes(20), new LabelsChanged([], [new LabelId("vip")])));
+        var removed = engine.ToTracker(NoAccess);
+        Assert.AreEqual(SlaClockOutcome.Cancelled, removed.Clock(SlaMetric.FirstResponse)!.Outcome);
+        Assert.AreEqual(SlaClockOutcome.Cancelled, removed.Clock(SlaMetric.Resolution)!.Outcome);
+
+        engine.Apply(Event(4, t0.AddMinutes(30), new LabelsChanged([new LabelId("vip")], [])));
+        var restored = engine.ToTracker(NoAccess);
+        Assert.IsNotNull(restored.Applied);
+        var firstResponse = restored.Clock(SlaMetric.FirstResponse)!;
+        Assert.AreEqual(SlaClockState.Running, firstResponse.State, "the unanswered conversation has a running first-response timer again");
+        Assert.AreEqual(2, firstResponse.Cycle);
+        Assert.AreEqual(t0, firstResponse.StartedAt, "first response measures from when the contact started waiting");
+        var resolution = restored.Clock(SlaMetric.Resolution)!;
+        Assert.AreEqual(SlaClockState.Running, resolution.State, "the unresolved conversation has a running resolution timer again");
+        Assert.AreEqual(2, resolution.Cycle);
+        Assert.AreEqual(t0.AddMinutes(30), resolution.StartedAt);
+        Assert.AreEqual(t0.AddHours(1), restored.Schedule.DueAt);
+
+        engine.AdvanceTo(t0.AddHours(4));
+        var breaches = engine.Pending.Select(item => item.Event.Value).OfType<SlaBreachedEvent>().ToList();
+        CollectionAssert.AreEqual(new[] { (SlaMetric.FirstResponse, 2, t0.AddHours(1)), (SlaMetric.Resolution, 2, t0.AddMinutes(210)) },
+            breaches.Select(breach => (breach.Metric, breach.Cycle, breach.At)).ToArray(), "the restarted clocks fire");
+    }
+
+    [TestMethod]
+    public void RestoringAMatchingRuleNeverRestartsMetOrMissedClocks()
+    {
+        var t0 = Utc(4, 1, 12);
+        var engine = Engine(VipPolicy(), null, t0);
+        engine.Apply(Event(1, t0, Incoming("m1")));
+        engine.Apply(Event(2, t0.AddMinutes(5), new LabelsChanged([new LabelId("vip")], [])));
+        engine.Apply(Event(3, t0.AddMinutes(10), Outgoing("m2")));
+        engine.Apply(Event(4, t0.AddMinutes(20), new LabelsChanged([], [new LabelId("vip")])));
+        engine.Apply(Event(5, t0.AddMinutes(30), new LabelsChanged([new LabelId("vip")], [])));
+        var replied = engine.ToTracker(NoAccess);
+        var firstResponse = replied.Clock(SlaMetric.FirstResponse)!;
+        Assert.AreEqual(SlaClockOutcome.Met, firstResponse.Outcome, "an answered first response stays met");
+        Assert.AreEqual(1, firstResponse.Cycle);
+        Assert.AreEqual(1, firstResponse.Completions);
+        Assert.IsNull(replied.Clock(SlaMetric.NextResponse), "nobody is waiting");
+        var resolution = replied.Clock(SlaMetric.Resolution)!;
+        Assert.AreEqual(SlaClockState.Running, resolution.State, "the cancelled resolution restarts while unresolved");
+        Assert.AreEqual(2, resolution.Cycle);
+        Assert.AreEqual(1, engine.Pending.Count(item => item.Event.Value is SlaMetEvent));
+
+        // A resolution already met by resolving is not restarted by a later re-match.
+        engine.Apply(Event(6, t0.AddMinutes(40), new StatusChanged(ConversationStatus.Open, ConversationStatus.Resolved)));
+        engine.Apply(Event(7, t0.AddMinutes(50), new LabelsChanged([], [new LabelId("vip")])));
+        engine.Apply(Event(8, t0.AddMinutes(60), new LabelsChanged([new LabelId("vip")], [])));
+        var resolved = engine.ToTracker(NoAccess);
+        Assert.AreEqual(SlaClockOutcome.Met, resolved.Clock(SlaMetric.Resolution)!.Outcome);
+        Assert.AreEqual(2, resolved.Clock(SlaMetric.Resolution)!.Cycle);
+        Assert.AreEqual(SlaClockOutcome.Met, resolved.Clock(SlaMetric.FirstResponse)!.Outcome);
+        Assert.IsNull(resolved.Schedule.UrgencyAt);
+        Assert.AreEqual(2, engine.Pending.Count(item => item.Event.Value is SlaMetEvent));
+    }
+
     [TestMethod]
     public void ThresholdsFireInInstantOrderExactlyOnce()
     {

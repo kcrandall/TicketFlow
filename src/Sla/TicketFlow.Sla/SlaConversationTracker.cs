@@ -153,24 +153,37 @@ public sealed class SlaConversationTracker : IConversationOutboxHandler
         var policy = policyTask is not null ? await policyTask.ConfigureAwait(false) : null;
         var inboxCalTime = inboxCalTask is not null ? await inboxCalTask.ConfigureAwait(false) : null;
         var appliedCalTime = needAppliedCal ? await appliedCalTask!.ConfigureAwait(false) : (appliedCalId == inboxCalId ? inboxCalTime : null);
+        // Edits of the applied calendar since the tracker last measured it apply only from when they took effect.
+        if (appliedCalId is { } editedId)
+            appliedCalTime = await SlaCalendarTimes.ForTrackerAsync(calendars, scope, editedId, tracker?.CalendarRevision, appliedCalTime, cancellationToken).ConfigureAwait(false);
 
         SlaClockTime? Resolve(BusinessCalendarId? id)
         {
             if (id is not { } key)
                 return null;
-            if (inboxCalId == key)
-                return inboxCalTime;
             if (appliedCalId == key)
                 return appliedCalTime;
+            if (inboxCalId == key)
+                return inboxCalTime;
             return null;
         }
 
         SlaEngine engine;
         var now = time.GetUtcNow();
-        // A resumed tracker keeps its own label set (as of LastSequence) and replays later label changes; only a new tracker starts
-        // from the snapshot labels (start requests set labels without timeline events).
+        var replay = tracker is null && conversation.LastSequence <= options.MaximumReplayEvents;
+        List<TimelineEvent>? history = null;
+        // A resumed tracker keeps its own facts and label set (as of LastSequence) and replays later changes. A new tracker that replays
+        // the whole timeline starts from the creation-time priority and labels (the snapshot's, with every recorded change undone), so a
+        // later escalation never applies retroactively from creation; start requests set labels without timeline events, so those stay.
         if (tracker is not null)
             engine = SlaEngine.From(tracker, Resolve);
+        else if (replay)
+        {
+            history = await ReadHistoryAsync(scope, conversation, cancellationToken).ConfigureAwait(false);
+            var (priority, labels) = CreationState(conversation, history);
+            engine = SlaEngine.Create(conversation.Id, conversation.Inbox,
+                new SlaConversationFacts(ConversationStatusKind.Open, null, priority, null, replied: false), labels, conversation.CreatedAt, 0, Resolve);
+        }
         else
             engine = SlaEngine.Create(conversation.Id, conversation.Inbox,
                 new SlaConversationFacts(ConversationStatusKind.Open, null, conversation.Priority, null, replied: false), conversation.Labels, conversation.CreatedAt, 0, Resolve);
@@ -179,11 +192,14 @@ public sealed class SlaConversationTracker : IConversationOutboxHandler
         engine.Head = conversation.LastSequence;
         if (tracker is null)
         {
-            if (conversation.LastSequence <= options.MaximumReplayEvents)
+            if (replay)
                 engine.Rematch(conversation.CreatedAt);
             else
                 engine.Adopt(conversation);
         }
+        if (history is not null)
+            for (var i = 0; i < history.Count; i++)
+                engine.Apply(history[i]);
         while (engine.LastSequence < conversation.LastSequence)
         {
             var events = await conversations.ReadTimelineAsync(scope, conversation.Id, engine.LastSequence, ReadPage, includeNotes: false, cancellationToken).ConfigureAwait(false);
@@ -198,7 +214,58 @@ public sealed class SlaConversationTracker : IConversationOutboxHandler
                 break;
         }
         engine.AdvanceTo(now);
+        engine.SettleCalendarEdits();
         return engine;
+    }
+
+    /// <summary>The timeline up to the snapshot head (bounded by <see cref="SlaOptions.MaximumReplayEvents"/>), in sequence order.</summary>
+    private async Task<List<TimelineEvent>> ReadHistoryAsync(TicketScope scope, Conversation conversation, CancellationToken cancellationToken)
+    {
+        var history = new List<TimelineEvent>((int)Math.Min(conversation.LastSequence, ReadPage));
+        var after = 0L;
+        while (after < conversation.LastSequence)
+        {
+            var events = await conversations.ReadTimelineAsync(scope, conversation.Id, after, ReadPage, includeNotes: false, cancellationToken).ConfigureAwait(false);
+            var before = after;
+            for (var i = 0; i < events.Count; i++)
+            {
+                var item = events[i];
+                if (item.Sequence <= after || item.Sequence > conversation.LastSequence)
+                    continue;
+                history.Add(item);
+                after = item.Sequence;
+            }
+            if (events.Count < ReadPage || after == before)
+                break;
+        }
+        return history;
+    }
+
+    /// <summary>
+    /// The priority and labels in force when the conversation was created: the first recorded priority change's previous value (the
+    /// snapshot priority when none was recorded), and the snapshot labels with every recorded label change undone newest first (an added
+    /// label removed, a removed label restored). Label events record only effective changes, so undoing them is exact.
+    /// </summary>
+    private static (ConversationPriority Priority, HashSet<LabelId> Labels) CreationState(Conversation conversation, List<TimelineEvent> history)
+    {
+        var priority = conversation.Priority;
+        var labels = new HashSet<LabelId>(conversation.Labels);
+        for (var i = history.Count - 1; i >= 0; i--)
+        {
+            switch (history[i].Event.Value)
+            {
+                case PriorityChanged changed:
+                    priority = changed.Previous;
+                    break;
+                case LabelsChanged changed:
+                    for (var j = 0; j < changed.Added.Count; j++)
+                        labels.Remove(changed.Added[j]);
+                    for (var j = 0; j < changed.Removed.Count; j++)
+                        labels.Add(changed.Removed[j]);
+                    break;
+            }
+        }
+        return (priority, labels);
     }
 
     private async Task<Inbox?> GetInboxAsync(TicketScope scope, InboxId id, SlaRunCache? cache, CancellationToken cancellationToken)
@@ -226,8 +293,7 @@ public sealed class SlaConversationTracker : IConversationOutboxHandler
         if (cache is not null && cache.Calendars.TryGetValue(scope, id, out var cached))
             return cached;
         var clock = await calendars.GetAsync(scope, id, cancellationToken).ConfigureAwait(false) is { } calendar
-            && WorkspaceTimeZones.TryResolve(calendar.Calendar.TimeZoneId, out var zone)
-            ? SlaClockTime.Business(new BusinessCalendarCalculator(calendar.Calendar, zone))
+            ? SlaCalendarTimes.From(calendar.Calendar, calendar.Revision)
             : null;
         if (cache is not null)
             cache.Calendars[scope, id] = clock;

@@ -11,7 +11,8 @@ public static class LiveChatTicketFlowBuilderExtensions
     /// <summary>
     /// Registers live chat: <see cref="LiveChatPermissions"/>, options, <see cref="LiveChatChannel"/> as an <see cref="ITicketChannel"/>,
     /// scoped <see cref="ILiveChatVisitorService"/>, <see cref="ILiveChatWidgetService"/> and <see cref="ILiveChatAgentService"/>, and
-    /// <see cref="LiveChatSessionDirectory"/> as an <see cref="IVisitorSessionDirectory"/>. Requires <c>AddChannels()</c> (with a worker
+    /// <see cref="LiveChatSessionDirectory"/> as an <see cref="IVisitorSessionDirectory"/> and <see cref="LiveChatVisitorCredentialValidator"/> as the
+    /// <see cref="IVisitorCredentialValidator"/> that ends realtime delivery to connections whose token is no longer accepted. Requires <c>AddChannels()</c> (with a worker
     /// principal), an <see cref="IRealtimePublisher"/> (for example <c>AddRealtime()</c>) and live-chat stores. Optional application
     /// services: <see cref="IAttachmentStore"/>, <see cref="ILiveChatIdentitySecretResolver"/>, <see cref="IVisitorTokenValidator"/> and
     /// the help center's <c>IHelpCenterSearch</c>. Uses TryAdd so application registrations win.
@@ -36,6 +37,7 @@ public static class LiveChatTicketFlowBuilderExtensions
         services.TryAddScoped<ILiveChatWidgetService, LiveChatWidgetService>();
         services.TryAddScoped<ILiveChatAgentService, LiveChatAgentService>();
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IVisitorSessionDirectory, LiveChatSessionDirectory>());
+        services.TryAddScoped<IVisitorCredentialValidator, LiveChatVisitorCredentialValidator>();
         return builder;
     }
 

@@ -315,7 +315,8 @@ public sealed record SlaTracker
         long lastSequence,
         DateTimeOffset evaluatedAt,
         SlaSchedule schedule,
-        DateTimeOffset? flushRetryAt = null)
+        DateTimeOffset? flushRetryAt = null,
+        long? calendarRevision = null)
     {
         if (conversation == default || inbox == default)
             throw new ArgumentException("Conversation and inbox identifiers are required.", conversation == default ? nameof(conversation) : nameof(inbox));
@@ -345,6 +346,10 @@ public sealed record SlaTracker
         FlushRetryAt = SlaText.Instant(flushRetryAt);
         if (FlushRetryAt is not null && Pending.Count == 0)
             throw new ArgumentException("Only trackers with pending emissions defer flushing.", nameof(flushRetryAt));
+        if (calendarRevision is not null && applied?.Calendar is null)
+            throw new ArgumentException("Only trackers applying a business calendar record its revision.", nameof(calendarRevision));
+        ArgumentOutOfRangeException.ThrowIfLessThan(calendarRevision ?? 1, 1, nameof(calendarRevision));
+        CalendarRevision = calendarRevision;
     }
 
     public ConversationId Conversation { get; }
@@ -376,6 +381,14 @@ public sealed record SlaTracker
     /// pending emissions do not keep the timer due. <see langword="null"/> when the last flush did not fail.
     /// </summary>
     public DateTimeOffset? FlushRetryAt { get; }
+
+    /// <summary>
+    /// The revision of <see cref="SlaAppliedRule.Calendar"/> running clocks were last measured against (their time up to
+    /// <see cref="SlaClock.RunningSince"/> is settled in <see cref="SlaClock.Elapsed"/>). When the calendar has been edited since, time
+    /// before each edit took effect is measured under the revision in force then, so an edit never changes business time already earned.
+    /// <see langword="null"/> for calendar-time trackers and trackers written before revisions were recorded (measured with the current revision).
+    /// </summary>
+    public long? CalendarRevision { get; }
 
     public SlaClock? Clock(SlaMetric metric) => Clocks.FirstOrDefault(clock => clock.Metric == metric);
 

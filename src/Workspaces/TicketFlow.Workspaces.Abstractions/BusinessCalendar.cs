@@ -234,3 +234,23 @@ public sealed record BusinessCalendar
 
 /// <summary>A calendar with its scope and revision (first revision is 1).</summary>
 public sealed record StoredBusinessCalendar(TicketScope Scope, BusinessCalendar Calendar, long Revision);
+
+/// <summary>
+/// One retained revision of a calendar and the instant it took effect (was created or written). It stays in force until the next
+/// revision's <see cref="EffectiveAt"/>, so consumers such as SLA clocks can settle time measured before an edit under the schedule that
+/// was in force then instead of re-measuring the past with the edited schedule.
+/// </summary>
+public sealed record BusinessCalendarRevision
+{
+    public BusinessCalendarRevision(BusinessCalendar calendar, long revision, DateTimeOffset effectiveAt)
+    {
+        Calendar = calendar ?? throw new ArgumentNullException(nameof(calendar));
+        ArgumentOutOfRangeException.ThrowIfLessThan(revision, 1);
+        Revision = revision;
+        EffectiveAt = effectiveAt;
+    }
+
+    public BusinessCalendar Calendar { get; }
+    public long Revision { get; }
+    public DateTimeOffset EffectiveAt { get; }
+}

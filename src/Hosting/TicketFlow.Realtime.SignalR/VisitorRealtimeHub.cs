@@ -8,8 +8,8 @@ namespace TicketFlow.Realtime.SignalR;
 /// <summary>
 /// The live-chat visitor hub. Connections are anonymous until <see cref="Connect"/> authenticates a session token (or starts a session)
 /// against the widget key and the request's Origin header; the token travels in the hub call, never in URLs. Afterwards the connection
-/// is registered as the session's <see cref="VisitorSubscriber"/> and receives only that session's visitor-facing events. Every call
-/// re-checks that the session is still live.
+/// is registered as the session's <see cref="VisitorSubscriber"/> (bound to the token that authenticated it) and receives only that
+/// session's visitor-facing events, and only while that token is still accepted. Every call re-checks that the session is still live.
 /// </summary>
 public sealed class VisitorRealtimeHub(IRealtimeSubscriptions subscriptions, ILiveChatVisitorService visitors, IVisitorPartitionResolver partitions, IHubContext<VisitorRealtimeHub> hub,
     RealtimeTypingThrottle throttle) : Hub
@@ -272,7 +272,8 @@ public sealed class VisitorRealtimeHub(IRealtimeSubscriptions subscriptions, ILi
     private async Task<bool> AttachSubscriptionAsync(VisitorSessionContext session)
     {
         subscriptions.Disconnect(Context.ConnectionId);
-        var subscriber = new VisitorSubscriber(session.Scope, session.Session.Session.Id, session.Session.Revision);
+        // Bound to the authenticating token: once it is rotated out and its grace window ends, fan-out stops and closes this connection.
+        var subscriber = session.ToSubscriber();
         if (subscriptions.Connect(new SignalRRealtimeConnection(Context.ConnectionId, subscriber, hub.Clients.Client(Context.ConnectionId), Context.Abort)).Value is not RealtimeConnected)
             return false;
         try

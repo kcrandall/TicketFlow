@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Globalization;
 using TicketFlow.Contacts;
 using TicketFlow.Conversations;
@@ -207,8 +208,8 @@ public sealed class AutomationContextBuilder(IConversationService conversations,
         if (result.Value is TicketValue<ContactView> applied)
         {
             var view = applied.Value;
-            Dictionary<string, AutomationAttributeFact> attributes;
-            HashSet<string> masked;
+            IReadOnlyDictionary<string, AutomationAttributeFact> attributes;
+            IReadOnlySet<string> masked;
             if (view.Attributes.Count == 0)
             {
                 attributes = EmptyAttributes;
@@ -216,16 +217,18 @@ public sealed class AutomationContextBuilder(IConversationService conversations,
             }
             else
             {
-                attributes = new Dictionary<string, AutomationAttributeFact>(view.Attributes.Count, StringComparer.Ordinal);
-                masked = new HashSet<string>(StringComparer.Ordinal);
+                var attributeMap = new Dictionary<string, AutomationAttributeFact>(view.Attributes.Count, StringComparer.Ordinal);
+                var maskedSet = new HashSet<string>(StringComparer.Ordinal);
                 for (var i = 0; i < view.Attributes.Count; i++)
                 {
                     var attribute = view.Attributes[i];
                     if (attribute.Masked || attribute.Value is not { } value)
-                        masked.Add(attribute.Key);
+                        maskedSet.Add(attribute.Key);
                     else
-                        attributes[attribute.Key] = Fact(value);
+                        attributeMap[attribute.Key] = Fact(value);
                 }
+                attributes = attributeMap;
+                masked = maskedSet;
             }
             facts = new AutomationContactFacts(view.Id, view.Profile.DisplayName, view.Profile.Company, view.Profile.Locale, view.Labels, attributes, masked);
         }
@@ -234,8 +237,8 @@ public sealed class AutomationContextBuilder(IConversationService conversations,
         return facts;
     }
 
-    private static readonly Dictionary<string, AutomationAttributeFact> EmptyAttributes = new(0, StringComparer.Ordinal);
-    private static readonly HashSet<string> EmptyMasked = new(0, StringComparer.Ordinal);
+    private static readonly IReadOnlyDictionary<string, AutomationAttributeFact> EmptyAttributes = FrozenDictionary<string, AutomationAttributeFact>.Empty;
+    private static readonly IReadOnlySet<string> EmptyMasked = FrozenSet<string>.Empty;
 
     internal static AutomationAttributeFact Fact(ContactAttributeValue value) => value switch
     {

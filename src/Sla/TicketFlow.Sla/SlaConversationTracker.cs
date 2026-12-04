@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using Microsoft.Extensions.Options;
 using TicketFlow.Access;
 using TicketFlow.Conversations;
@@ -380,7 +381,7 @@ public sealed class SlaConversationTracker : IConversationOutboxHandler
     /// The (kind, key) pairs of SLA events appended by <paramref name="worker"/> after <paramref name="after"/> up to <paramref name="head"/>,
     /// or <see langword="null"/> when the span exceeds the configured bound (undecidable).
     /// </summary>
-    private async Task<HashSet<(string Kind, string Key)>?> ScanAsync(TicketScope scope, ConversationId conversation, long after, long head, AccessActor worker,
+    private async Task<IReadOnlySet<(string Kind, string Key)>?> ScanAsync(TicketScope scope, ConversationId conversation, long after, long head, AccessActor worker,
         CancellationToken cancellationToken)
     {
         if (head - after > options.MaximumDuplicateScanEvents)
@@ -404,7 +405,7 @@ public sealed class SlaConversationTracker : IConversationOutboxHandler
         return present;
     }
 
-    private static readonly HashSet<(string Kind, string Key)> EmptyPresent = [];
+    private static readonly IReadOnlySet<(string Kind, string Key)> EmptyPresent = FrozenSet<(string Kind, string Key)>.Empty;
 }
 
 internal sealed class SlaRunCache

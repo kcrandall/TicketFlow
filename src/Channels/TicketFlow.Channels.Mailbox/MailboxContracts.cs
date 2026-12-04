@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using TicketFlow.Conversations;
 using TicketFlow.Core;
 using TicketFlow.Workspaces;
@@ -262,7 +263,7 @@ public sealed class InMemoryMailboxCheckpointStore : IMailboxCheckpointStore
         return Task.CompletedTask;
     }
 
-    private static readonly HashSet<string> EmptySeen = new(StringComparer.Ordinal);
+    private static readonly IReadOnlySet<string> EmptySeen = FrozenSet<string>.Empty;
 
     public Task<int> PruneSeenMessageIdsAsync(DateTimeOffset olderThan, int limit, CancellationToken cancellationToken = default)
     {

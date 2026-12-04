@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Data;
 using Npgsql;
 using NpgsqlTypes;
@@ -14,7 +15,7 @@ public sealed class PostgresMailboxCheckpointStore(NpgsqlDataSource dataSource) 
 {
     private const string ScopeWhere = "tenant_id=@tenant AND project_id=@project AND environment_id=@environment AND app_id=@app AND workspace_id=@workspace";
     private const string ScopeArgs = "@tenant,@project,@environment,@app,@workspace";
-    private static readonly HashSet<string> EmptySeen = new(StringComparer.Ordinal);
+    private static readonly IReadOnlySet<string> EmptySeen = FrozenSet<string>.Empty;
 
     private readonly NpgsqlDataSource source = dataSource ?? throw new ArgumentNullException(nameof(dataSource));
 

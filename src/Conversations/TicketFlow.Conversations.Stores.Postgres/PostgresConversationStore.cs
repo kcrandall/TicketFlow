@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Data;
 using System.Text;
 using Npgsql;
@@ -50,7 +51,7 @@ public sealed partial class PostgresConversationStore : IConversationStore, ICon
     private const string MessageColumns = "conversation_id, inbox_id, message_id, sequence, direction, external_id, delivery_state, delivery_failure, delivery_updated_at, delivery_revision, format_version";
     private const string MessageColumnsM = "m.conversation_id, m.inbox_id, m.message_id, m.sequence, m.direction, m.external_id, m.delivery_state, m.delivery_failure, m.delivery_updated_at, m.delivery_revision, m.format_version";
 
-    private static readonly Dictionary<ConversationId, StoredConversation> EmptyConversations = [];
+    private static readonly IReadOnlyDictionary<ConversationId, StoredConversation> EmptyConversations = FrozenDictionary<ConversationId, StoredConversation>.Empty;
 
     private static readonly PostgresAccessFilterColumns FilterColumns = new()
     {

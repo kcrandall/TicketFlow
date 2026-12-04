@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using TicketFlow.Access;
 using TicketFlow.Core;
 
@@ -594,7 +595,7 @@ public sealed class InMemoryConversationStore : IConversationStore, IConversatio
             throw new ArgumentException("A conversation identifier is required.", nameof(id));
     }
 
-    private static readonly Dictionary<ConversationId, StoredConversation> EmptyConversations = [];
+    private static readonly IReadOnlyDictionary<ConversationId, StoredConversation> EmptyConversations = FrozenDictionary<ConversationId, StoredConversation>.Empty;
 
     private enum DeliveryState
     {

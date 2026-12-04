@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using TicketFlow.Access;
 using TicketFlow.Core;
 using TicketFlow.Workspaces;
@@ -54,5 +55,5 @@ public sealed class StoreRoutingTeamMembershipResolver(ITeamStore teams, ITeamMe
         return output;
     }
 
-    private static readonly Dictionary<UserId, IReadOnlyList<TeamId>> EmptyMemberships = [];
+    private static readonly IReadOnlyDictionary<UserId, IReadOnlyList<TeamId>> EmptyMemberships = FrozenDictionary<UserId, IReadOnlyList<TeamId>>.Empty;
 }

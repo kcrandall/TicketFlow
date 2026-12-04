@@ -962,8 +962,7 @@ public sealed class ServiceAccountService : IServiceAccountService
 
     private static (string KeyPrefix, string PlaintextKey, string KeyHashHex) GenerateApiKey()
     {
-        var prefixBytes = RandomNumberGenerator.GetBytes(4);
-        var keyPrefix = $"{KeyPrefixMarker}{Convert.ToHexStringLower(prefixBytes)}";
+        var keyPrefix = $"{KeyPrefixMarker}{RandomNumberGenerator.GetHexString(8, lowercase: true)}";
         var secretBytes = RandomNumberGenerator.GetBytes(32);
         var secret = Base64Url.EncodeToString(secretBytes);
         var plaintextKey = $"{keyPrefix}.{secret}";

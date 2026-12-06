@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Net;
 using System.Security.Claims;
 using System.Security.Cryptography;
@@ -183,10 +184,34 @@ public sealed class ExternalIdentityAuthenticationHandler(
         Span<byte> expectedHash = stackalloc byte[SHA256.HashSizeInBytes];
         Span<byte> providedHash = stackalloc byte[SHA256.HashSizeInBytes];
 
-        SHA256.HashData(Encoding.UTF8.GetBytes(expected), expectedHash);
-        SHA256.HashData(Encoding.UTF8.GetBytes(provided), providedHash);
+        HashUtf8Secret(expected, expectedHash);
+        HashUtf8Secret(provided, providedHash);
 
         return CryptographicOperations.FixedTimeEquals(expectedHash, providedHash);
+    }
+
+    private static void HashUtf8Secret(string value, Span<byte> destination)
+    {
+        int maxBytes = Encoding.UTF8.GetMaxByteCount(value.Length);
+        if (maxBytes <= 512)
+        {
+            Span<byte> buffer = stackalloc byte[maxBytes];
+            int written = Encoding.UTF8.GetBytes(value, buffer);
+            SHA256.HashData(buffer[..written], destination);
+            CryptographicOperations.ZeroMemory(buffer[..written]);
+            return;
+        }
+
+        byte[] rented = ArrayPool<byte>.Shared.Rent(maxBytes);
+        try
+        {
+            int written = Encoding.UTF8.GetBytes(value, rented);
+            SHA256.HashData(rented.AsSpan(0, written), destination);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented, clearArray: true);
+        }
     }
 
     private static bool TryReadSingleHeader(

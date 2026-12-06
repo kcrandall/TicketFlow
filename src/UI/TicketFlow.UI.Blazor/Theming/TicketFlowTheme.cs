@@ -82,21 +82,16 @@ public sealed class TicketFlowTheme
                 throw new InvalidOperationException($"Theme '{Id}' has an invalid token '{key}'.");
     }
 
-    private string? cachedCss;
-    private int cachedLightCount = -1;
-    private int cachedDarkCount = -1;
-
-    /// <summary>The CSS rules for <see cref="Light"/>/<see cref="Dark"/> overrides (validated: no braces, semicolons or markup).</summary>
+    /// <summary>The CSS rules for <see cref="Light"/>/<see cref="Dark"/> overrides (validated: no braces, semicolons, comments, external URLs or markup).</summary>
     internal string ToCss()
     {
-        if (cachedCss is not null && cachedLightCount == Light.Count && cachedDarkCount == Dark.Count)
-            return cachedCss;
+        Validate();
+        if (!HasOverrides)
+            return string.Empty;
         var css = new StringBuilder();
         Append(css, $":is(html, .tf-scope):not(.dark)[data-tf-theme=\"{Id}\"]", Light);
         Append(css, $".dark:is(html, .tf-scope)[data-tf-theme=\"{Id}\"]", Dark);
-        cachedLightCount = Light.Count;
-        cachedDarkCount = Dark.Count;
-        return cachedCss = css.ToString();
+        return css.ToString();
     }
 
     private static void Append(StringBuilder css, string selector, IDictionary<string, string> tokens)
@@ -113,7 +108,29 @@ public sealed class TicketFlowTheme
         value is { Length: > 0 and <= 40 } && value.All(character => char.IsAsciiLetterLower(character) || char.IsAsciiDigit(character) || character == '-');
 
     private static bool IsValue(string value) =>
-        value is { Length: > 0 and <= 200 } && value.All(character => !char.IsControl(character) && character is not ('{' or '}' or ';' or '<' or '>' or '"' or '\\'));
+        !string.IsNullOrWhiteSpace(value)
+        && value.Length <= 200
+        && value.All(character => !char.IsControl(character) && character is not ('{' or '}' or '[' or ']' or ';' or '<' or '>' or '"' or '\'' or '\\'))
+        && HasBalancedParentheses(value)
+        && !value.Contains("/*", StringComparison.Ordinal)
+        && !value.Contains("*/", StringComparison.Ordinal)
+        && !value.Contains("url(", StringComparison.OrdinalIgnoreCase)
+        && !value.Contains("image-set(", StringComparison.OrdinalIgnoreCase)
+        && !value.Contains("expression(", StringComparison.OrdinalIgnoreCase)
+        && !value.Contains("@import", StringComparison.OrdinalIgnoreCase);
+
+    private static bool HasBalancedParentheses(string value)
+    {
+        var depth = 0;
+        foreach (var character in value)
+        {
+            if (character == '(')
+                depth++;
+            else if (character == ')' && --depth < 0)
+                return false;
+        }
+        return depth == 0;
+    }
 }
 
 /// <summary>Built-in themes. Zinc dark is the default.</summary>

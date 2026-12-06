@@ -81,11 +81,42 @@ public sealed class ThemeTests
     [TestMethod]
     public void ThemeTokensRejectCssInjection()
     {
-        var theme = new TicketFlowTheme("evil", "Evil", "red");
-        theme.Dark["primary"] = "red;}</style><script>";
-        var options = new TicketFlowBlazorUIOptions();
-        options.Themes.Add(theme);
-        Assert.ThrowsExactly<InvalidOperationException>(options.Validate);
+        foreach (var malicious in new[]
+        {
+            "red;}</style><script>",
+            "url(https://evil.example/leak)",
+            "image-set(url(x) 1x)",
+            "expression(alert(1))",
+            "@import 'https://evil.example/a.css'",
+            "red /* comment */",
+            "'quoted'",
+            "oklch(0.62 0.24 293",
+            "red)",
+            "red [block]",
+            "   ",
+        })
+        {
+            var theme = new TicketFlowTheme("evil", "Evil", "red");
+            theme.Dark["primary"] = malicious;
+            var options = new TicketFlowBlazorUIOptions();
+            options.Themes.Add(theme);
+            Assert.ThrowsExactly<InvalidOperationException>(options.Validate, malicious);
+            Assert.ThrowsExactly<InvalidOperationException>(theme.ToCss, malicious);
+        }
+    }
+
+    [TestMethod]
+    public void ToCssReflectsInPlaceTokenMutationsAndValidates()
+    {
+        var theme = new TicketFlowTheme("acme", "Acme", "#7c3aed");
+        theme.Dark["primary"] = "#111111";
+        StringAssert.Contains(theme.ToCss(), "--primary:#111111;", StringComparison.Ordinal);
+
+        theme.Dark["primary"] = "#222222";
+        StringAssert.Contains(theme.ToCss(), "--primary:#222222;", StringComparison.Ordinal);
+
+        theme.Dark["primary"] = "url(https://evil.example/x)";
+        Assert.ThrowsExactly<InvalidOperationException>(theme.ToCss);
     }
 
     [TestMethod]

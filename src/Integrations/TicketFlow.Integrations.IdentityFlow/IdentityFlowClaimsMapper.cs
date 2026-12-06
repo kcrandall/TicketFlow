@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Security.Claims;
 using IdentityFlow.Hosting.AspNetCore.Sessions;
 
@@ -272,11 +273,25 @@ public static class IdentityFlowClaimsMapper
         return false;
     }
 
+    private static readonly SearchValues<char> ControlChars = CreateControlChars();
+
+    private static SearchValues<char> CreateControlChars()
+    {
+        Span<char> controls = stackalloc char[65];
+        var index = 0;
+        for (char c = '\u0000'; c <= '\u001F'; c++)
+            controls[index++] = c;
+        for (char c = '\u007F'; c <= '\u009F'; c++)
+            controls[index++] = c;
+        return SearchValues.Create(controls);
+    }
+
     private static IdentityFlowIdentity? Identity(IdentityFlowPrincipalKind kind, string prefix, string value, IdentityFlowPrincipalOptions options)
     {
         var normalized = Guid.TryParse(value, out var guid) ? guid.ToString("D") : value;
         var id = prefix.Length == 0 ? normalized : prefix + normalized;
-        if (id.Length is 0 or > Core.TicketScope.MaximumIdentifierLength || id.Any(char.IsControl) || !System.Text.Unicode.Utf16.IsValid(id))
+        var span = id.AsSpan();
+        if (span.Length is 0 or > Core.TicketScope.MaximumIdentifierLength || span.ContainsAny(ControlChars) || !System.Text.Unicode.Utf16.IsValid(span))
             return null;
         if (kind == IdentityFlowPrincipalKind.ApiClient && options.ReservedApiClientIds.Contains(id))
             return null;

@@ -42,7 +42,7 @@ public sealed record TicketScope
             throw new ArgumentException("Identifiers must contain at most 256 characters and no control characters.", parameterName);
 
         // Serializers replace isolated surrogates, which would collapse distinct identifiers into the same stored/hash identity.
-        if (span.ContainsAnyInRange('\uD800', '\uDFFF') && !Utf16.IsValid(span))
+        if (!Utf16.IsValid(span))
             throw new ArgumentException("Identifiers must contain well-formed Unicode.", parameterName);
 
         return value;

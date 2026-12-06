@@ -29,7 +29,7 @@ internal static class WorkspaceText
         if (string.IsNullOrWhiteSpace(value))
             throw new ArgumentException("A non-blank value is required.", parameterName);
         var span = value.AsSpan();
-        if (span.Length > maximumLength || span.ContainsAny(ControlChars) || (span.ContainsAnyInRange('\uD800', '\uDFFF') && !Utf16.IsValid(span)))
+        if (span.Length > maximumLength || span.ContainsAny(ControlChars) || !Utf16.IsValid(span))
             throw new ArgumentException($"Values must contain at most {maximumLength} characters, no control characters and well-formed Unicode.", parameterName);
         return value;
     }
@@ -41,7 +41,7 @@ internal static class WorkspaceText
         if (string.IsNullOrWhiteSpace(value))
             throw new ArgumentException("A non-blank value is required.", parameterName);
         var span = value.AsSpan();
-        if (span.Length > maximumLength || span.ContainsAny(MessageDisallowedControlChars) || (span.ContainsAnyInRange('\uD800', '\uDFFF') && !Utf16.IsValid(span)))
+        if (span.Length > maximumLength || span.ContainsAny(MessageDisallowedControlChars) || !Utf16.IsValid(span))
             throw new ArgumentException($"Messages must contain at most {maximumLength} characters, no control characters other than line breaks and tabs, and well-formed Unicode.", parameterName);
         return value;
     }

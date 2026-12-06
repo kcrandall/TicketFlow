@@ -33,7 +33,7 @@ internal static class AccessText
         if (!allowEmpty && string.IsNullOrWhiteSpace(value))
             return false;
         var span = value.AsSpan();
-        return span.Length <= maximumLength && !span.ContainsAny(ControlChars) && (!span.ContainsAnyInRange('\uD800', '\uDFFF') || Utf16.IsValid(span));
+        return span.Length <= maximumLength && !span.ContainsAny(ControlChars) && Utf16.IsValid(span);
     }
 
     /// <summary>Validates bounded free text without control characters and with well-formed UTF-16.</summary>
@@ -43,7 +43,7 @@ internal static class AccessText
         if (!allowEmpty && string.IsNullOrWhiteSpace(value))
             throw new ArgumentException("A non-blank value is required.", parameterName);
         var span = value.AsSpan();
-        if (span.Length > maximumLength || span.ContainsAny(ControlChars) || (span.ContainsAnyInRange('\uD800', '\uDFFF') && !Utf16.IsValid(span)))
+        if (span.Length > maximumLength || span.ContainsAny(ControlChars) || !Utf16.IsValid(span))
             throw new ArgumentException($"Values must contain at most {maximumLength} characters, no control characters and well-formed Unicode.", parameterName);
         return value;
     }

@@ -267,7 +267,7 @@ internal static class StaffText
         "\u0090\u0091\u0092\u0093\u0094\u0095\u0096\u0097\u0098\u0099\u009A\u009B\u009C\u009D\u009E\u009F");
 
     public static bool IsClean(ReadOnlySpan<char> value) =>
-        !value.ContainsAny(ControlChars) && (!value.ContainsAnyInRange('\uD800', '\uDFFF') || Utf16.IsValid(value));
+        !value.ContainsAny(ControlChars) && Utf16.IsValid(value);
 
     public static bool ContainsWhiteSpace(ReadOnlySpan<char> value)
     {

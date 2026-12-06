@@ -50,7 +50,7 @@ internal static class ConversationText
 
     /// <summary>True when the text has no C0/C1 control characters and is well-formed UTF-16.</summary>
     public static bool IsClean(ReadOnlySpan<char> value) =>
-        !value.ContainsAny(ControlChars) && (!value.ContainsAnyInRange('\uD800', '\uDFFF') || Utf16.IsValid(value));
+        !value.ContainsAny(ControlChars) && Utf16.IsValid(value);
 
     /// <summary>Validates bounded free text without control characters and with well-formed UTF-16.</summary>
     public static string RequireText(string value, int maximumLength, string parameterName, bool allowEmpty = false)
@@ -76,7 +76,7 @@ internal static class ConversationText
         if (!allowEmpty && string.IsNullOrWhiteSpace(value))
             throw new ArgumentException("A non-blank body is required.", parameterName);
         var span = value.AsSpan();
-        if (span.Length > maximumUtf8Bytes || (span.ContainsAnyInRange('\uD800', '\uDFFF') && !Utf16.IsValid(span)))
+        if (span.Length > maximumUtf8Bytes || !Utf16.IsValid(span))
             throw new ArgumentException($"Bodies must be well-formed Unicode of at most {maximumUtf8Bytes} UTF-8 bytes.", parameterName);
         if (span.ContainsAny(BodyInvalidControls))
             throw new ArgumentException("Bodies cannot contain control characters other than tab and line breaks.", parameterName);

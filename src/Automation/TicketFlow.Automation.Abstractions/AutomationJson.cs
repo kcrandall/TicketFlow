@@ -56,7 +56,7 @@ internal static class AutomationJson
     {
         ArgumentNullException.ThrowIfNull(json);
         var span = json.AsSpan();
-        if (span.Length > MaximumEncodedLength || (span.ContainsAnyInRange('\uD800', '\uDFFF') && !System.Text.Unicode.Utf16.IsValid(span)))
+        if (span.Length > MaximumEncodedLength || !System.Text.Unicode.Utf16.IsValid(span))
             throw new FormatException("The automation payload is oversized or malformed.");
         try
         {

@@ -405,7 +405,7 @@ public static class ConversationJsonCodec
     internal static string NormalizeExtensionPayload(string payload, int maximumBytes, string parameterName)
     {
         ArgumentNullException.ThrowIfNull(payload, parameterName);
-        if (payload.Length > maximumBytes * 2 || (payload.AsSpan().ContainsAnyInRange('\uD800', '\uDFFF') && !System.Text.Unicode.Utf16.IsValid(payload)))
+        if (payload.Length > maximumBytes * 2 || !System.Text.Unicode.Utf16.IsValid(payload))
             throw new ArgumentException("The extension payload is too large or malformed.", parameterName);
         try
         {

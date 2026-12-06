@@ -55,7 +55,7 @@ internal static class SlaJson
     {
         ArgumentNullException.ThrowIfNull(json);
         var span = json.AsSpan();
-        if (span.Length > MaximumEncodedBytes || (span.ContainsAnyInRange('\uD800', '\uDFFF') && !System.Text.Unicode.Utf16.IsValid(span)))
+        if (span.Length > MaximumEncodedBytes || !System.Text.Unicode.Utf16.IsValid(span))
             throw new FormatException("The SLA payload is oversized or malformed.");
         try
         {

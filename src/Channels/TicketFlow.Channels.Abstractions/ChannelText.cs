@@ -26,7 +26,7 @@ public static class ChannelText
 
     /// <summary>True when the text has no C0/C1 control characters and is well-formed UTF-16.</summary>
     public static bool IsClean(ReadOnlySpan<char> value) =>
-        !value.ContainsAny(ControlChars) && (!value.ContainsAnyInRange('\uD800', '\uDFFF') || Utf16.IsValid(value));
+        !value.ContainsAny(ControlChars) && Utf16.IsValid(value);
 
     /// <summary>Validates non-blank bounded text without control characters.</summary>
     public static string RequireText(string value, int maximumLength, string parameterName)
@@ -160,7 +160,7 @@ public static class ChannelText
             return string.Empty;
         var span = value.AsSpan();
         if (!span.ContainsAny(BodyInvalidControls)
-            && (!span.ContainsAnyInRange('\uD800', '\uDFFF') || Utf16.IsValid(span))
+            && Utf16.IsValid(span)
             && (span.Length <= maximumUtf8Bytes / 3 || Encoding.UTF8.GetByteCount(span) <= maximumUtf8Bytes))
             return value;
 

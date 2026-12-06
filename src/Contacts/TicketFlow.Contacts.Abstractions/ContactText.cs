@@ -27,7 +27,7 @@ internal static class ContactText
 
     /// <summary>True when the text has no C0/C1 control characters and is well-formed UTF-16.</summary>
     public static bool IsClean(ReadOnlySpan<char> value) =>
-        !value.ContainsAny(ControlChars) && (!value.ContainsAnyInRange('\uD800', '\uDFFF') || Utf16.IsValid(value));
+        !value.ContainsAny(ControlChars) && Utf16.IsValid(value);
 
     /// <summary>Validates bounded free text without control characters and with well-formed UTF-16.</summary>
     public static string RequireText(string value, int maximumLength, string parameterName, bool allowEmpty = false)

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Text;
 using System.Security.Cryptography;
 using System.Text;
@@ -502,33 +503,8 @@ public sealed class ServiceAccountService : IServiceAccountService
         if (!TryExtractPrefix(plaintextKey, out var prefix))
             return ApiKeyAuthenticationResult.Failed("API key format is invalid.");
 
-        var providedHashBytes = SHA256.HashData(Encoding.UTF8.GetBytes(plaintextKey));
         var candidates = await apiKeyStore.FindByPrefixAsync(prefix, cancellationToken).ConfigureAwait(false);
-        if (candidates.Count == 0)
-            return ApiKeyAuthenticationResult.Failed("Invalid API key.");
-
-        StoredApiKeySecret? matched = null;
-        for (var i = 0; i < candidates.Count; i++)
-        {
-            var candidate = candidates[i];
-            byte[] storedHashBytes;
-            try
-            {
-                storedHashBytes = Convert.FromHexString(candidate.KeyHashHex);
-            }
-            catch (FormatException)
-            {
-                continue;
-            }
-
-            if (storedHashBytes.Length == providedHashBytes.Length
-                && CryptographicOperations.FixedTimeEquals(providedHashBytes, storedHashBytes))
-            {
-                matched = candidate;
-                break;
-            }
-        }
-
+        var matched = FindMatchingCandidate(candidates, plaintextKey);
         if (matched is null)
             return ApiKeyAuthenticationResult.Failed("Invalid API key.");
 
@@ -960,13 +936,65 @@ public sealed class ServiceAccountService : IServiceAccountService
             throw new ArgumentException("An actor is required.", nameof(actor));
     }
 
+    private static StoredApiKeySecret? FindMatchingCandidate(IReadOnlyList<StoredApiKeySecret> candidates, string plaintextKey)
+    {
+        Span<byte> providedHashBytes = stackalloc byte[SHA256.HashSizeInBytes];
+        HashApiKey(plaintextKey, providedHashBytes);
+
+        Span<byte> storedHashBytes = stackalloc byte[SHA256.HashSizeInBytes];
+        for (var i = 0; i < candidates.Count; i++)
+        {
+            var candidate = candidates[i];
+            if (candidate.KeyHashHex is { Length: SHA256.HashSizeInBytes * 2 } hex
+                && Convert.FromHexString(hex, storedHashBytes, out _, out var written) == OperationStatus.Done
+                && written == SHA256.HashSizeInBytes
+                && CryptographicOperations.FixedTimeEquals(providedHashBytes, storedHashBytes))
+                return candidate;
+        }
+
+        return null;
+    }
+
+    private static void HashApiKey(string plaintextKey, Span<byte> destination)
+    {
+        var maxByteCount = Encoding.UTF8.GetMaxByteCount(plaintextKey.Length);
+        byte[]? rented = null;
+        Span<byte> utf8Buffer = maxByteCount <= 512
+            ? stackalloc byte[512]
+            : (rented = ArrayPool<byte>.Shared.Rent(maxByteCount));
+        try
+        {
+            var written = Encoding.UTF8.GetBytes(plaintextKey, utf8Buffer);
+            SHA256.HashData(utf8Buffer[..written], destination);
+        }
+        finally
+        {
+            if (rented is not null)
+                ArrayPool<byte>.Shared.Return(rented, clearArray: true);
+            else
+                CryptographicOperations.ZeroMemory(utf8Buffer);
+        }
+    }
+
     private static (string KeyPrefix, string PlaintextKey, string KeyHashHex) GenerateApiKey()
     {
         var keyPrefix = $"{KeyPrefixMarker}{RandomNumberGenerator.GetHexString(8, lowercase: true)}";
-        var secretBytes = RandomNumberGenerator.GetBytes(32);
-        var secret = Base64Url.EncodeToString(secretBytes);
+        Span<byte> secretBytes = stackalloc byte[32];
+        RandomNumberGenerator.Fill(secretBytes);
+        string secret;
+        try
+        {
+            secret = Base64Url.EncodeToString(secretBytes);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(secretBytes);
+        }
+
         var plaintextKey = $"{keyPrefix}.{secret}";
-        var keyHashHex = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(plaintextKey)));
+        Span<byte> hashBytes = stackalloc byte[SHA256.HashSizeInBytes];
+        HashApiKey(plaintextKey, hashBytes);
+        var keyHashHex = Convert.ToHexStringLower(hashBytes);
         return (keyPrefix, plaintextKey, keyHashHex);
     }
 

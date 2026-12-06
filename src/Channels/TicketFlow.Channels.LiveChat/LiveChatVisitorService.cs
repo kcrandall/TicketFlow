@@ -553,7 +553,7 @@ public sealed partial class LiveChatVisitorService : ILiveChatVisitorService
             return Refused<AttachmentRef>(LiveChatRefusal.IdentityRequired);
         if (widget.Attachments is not { } policy || attachments is null)
             return Refused<AttachmentRef>(LiveChatRefusal.Unavailable, "Attachments are disabled.");
-        var type = mediaType?.Split(';', 2)[0].Trim().ToLowerInvariant();
+        var type = NormalizeMediaType(mediaType);
         if (type is null || !LiveChatAttachmentPolicy.IsMediaType(type) || !policy.Allows(type))
             return Refused<AttachmentRef>(LiveChatRefusal.UnsupportedMediaType);
         if (SafeFileName(fileName) is not { } name)
@@ -754,6 +754,27 @@ public sealed partial class LiveChatVisitorService : ILiveChatVisitorService
             return null;
         var name = fileName[(fileName.LastIndexOfAny(PathSeparators) + 1)..].Trim();
         return name.Length is 0 or > AttachmentRef.MaximumFileNameLength || name is "." or ".." || !LiveChatText.IsClean(name, allowNewLines: false) ? null : name;
+    }
+
+    private static string? NormalizeMediaType(string? mediaType)
+    {
+        if (mediaType is null)
+            return null;
+        var span = mediaType.AsSpan();
+        var semicolon = span.IndexOf(';');
+        if (semicolon >= 0)
+            span = span[..semicolon];
+        span = span.Trim();
+        if (span.Length == 0)
+            return string.Empty;
+        if (span.Length <= 128)
+        {
+            Span<char> lower = stackalloc char[span.Length];
+            var written = span.ToLowerInvariant(lower);
+            if (written >= 0)
+                return new string(lower[..written]);
+        }
+        return span.ToString().ToLowerInvariant();
     }
 
     private static TicketResult<T, LiveChatRefused> Value<T>(T value) => new TicketValue<T>(value);

@@ -257,6 +257,23 @@ public static class IdentityFlowClaimsMapper
     {
         var span = value.AsSpan();
         var start = 0;
+        if (required is HashSet<string> hashSet && hashSet.TryGetAlternateLookup<ReadOnlySpan<char>>(out var lookup))
+        {
+            while (start < span.Length)
+            {
+                while (start < span.Length && span[start] == ' ')
+                    start++;
+                if (start >= span.Length)
+                    break;
+                var end = start;
+                while (end < span.Length && span[end] != ' ')
+                    end++;
+                if (lookup.Contains(span[start..end]))
+                    return true;
+                start = end;
+            }
+            return false;
+        }
         while (start < span.Length)
         {
             while (start < span.Length && span[start] == ' ')

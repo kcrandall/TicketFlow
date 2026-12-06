@@ -174,6 +174,7 @@ public sealed record ContactIdentityAddress
     }
 
     private static readonly IdnMapping Idn = new() { AllowUnassigned = false, UseStd3AsciiRules = true };
+    private static readonly SearchValues<char> AsciiDigits = SearchValues.Create("0123456789");
 
     private static ContactAddressNormalization NormalizeEmail(string value)
     {
@@ -254,7 +255,7 @@ public sealed record ContactIdentityAddress
         // Zero-alloc fast path for already-canonical E.164 phone numbers.
         if (value.Length is >= MinimumPhoneDigits + 1 and <= MaximumPhoneDigits + 1
             && value[0] == '+' && value[1] is >= '1' and <= '9'
-            && !value.AsSpan(2).ContainsAnyExceptInRange('0', '9'))
+            && !value.AsSpan(2).ContainsAnyExcept(AsciiDigits))
             return new ContactIdentityAddress(kind, string.Empty, value);
 
         Span<char> digits = stackalloc char[MaximumRawPhoneLength];

@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Net;
 using System.Text;
+using System.Text.Unicode;
 
 namespace TicketFlow.Automation;
 
@@ -204,7 +205,7 @@ public sealed record AutomationTemplate
     private static string Sanitize(string value)
     {
         var span = value.AsSpan();
-        if (!span.ContainsAny(ControlCharsToStrip) && !span.ContainsAnyInRange('\uD800', '\uDFFF'))
+        if (!span.ContainsAny(ControlCharsToStrip) && Utf16.IsValid(span))
             return value;
         var builder = new StringBuilder(value.Length);
         for (var index = 0; index < value.Length; index++)

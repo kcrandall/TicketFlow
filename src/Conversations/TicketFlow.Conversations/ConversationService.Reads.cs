@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Text;
 using System.Globalization;
 using System.Security.Cryptography;
@@ -146,14 +147,20 @@ public sealed partial class ConversationService
             query.Team?.Value ?? "", query.Label?.Value ?? "", query.Contact?.Value ?? "", query.Limit.ToString(CultureInfo.InvariantCulture));
         Span<byte> hash = stackalloc byte[32];
         var maxBytes = Encoding.UTF8.GetMaxByteCount(text.Length);
-        if (maxBytes <= 1024)
+        byte[]? rented = null;
+        Span<byte> utf8 = maxBytes <= 1024
+            ? stackalloc byte[1024]
+            : (rented = ArrayPool<byte>.Shared.Rent(maxBytes));
+        try
         {
-            Span<byte> utf8 = stackalloc byte[maxBytes];
             var len = Encoding.UTF8.GetBytes(text, utf8);
             SHA256.HashData(utf8[..len], hash);
         }
-        else
-            SHA256.HashData(Encoding.UTF8.GetBytes(text), hash);
+        finally
+        {
+            if (rented is not null)
+                ArrayPool<byte>.Shared.Return(rented);
+        }
         return Convert.ToHexStringLower(hash[..8]);
     }
 

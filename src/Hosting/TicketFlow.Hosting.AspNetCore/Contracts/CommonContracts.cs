@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace TicketFlow.Hosting.AspNetCore.Contracts;
 
@@ -6,7 +7,7 @@ namespace TicketFlow.Hosting.AspNetCore.Contracts;
 // identifiers as strings. Complex nested definitions travel as the owning feature's versioned codec JSON (JsonElement).
 
 /// <summary>One page; <see cref="Next"/> is an opaque continuation token (<see langword="null"/> at the end).</summary>
-public sealed record PageResponse<T>(IReadOnlyList<T> Items, string? Next);
+public sealed record PageResponse<T>(IReadOnlyList<T> Items, [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Next);
 
 /// <summary>A field removed by masking; <see cref="Revealable"/> when the caller may reveal it explicitly.</summary>
 public sealed record MaskedFieldResponse(string Field, bool Revealable);

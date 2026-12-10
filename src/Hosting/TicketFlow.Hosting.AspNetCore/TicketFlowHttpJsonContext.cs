@@ -6,7 +6,7 @@ using TicketFlow.Hosting.AspNetCore.Contracts;
 namespace TicketFlow.Hosting.AspNetCore;
 
 /// <summary>Source-generated JSON serialization metadata for TicketFlow HTTP contracts.</summary>
-[JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]
+[JsonSourceGenerationOptions(JsonSerializerDefaults.Web, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(string[]))]
 [JsonSerializable(typeof(ProblemDetails))]
 [JsonSerializable(typeof(MeResponse))]

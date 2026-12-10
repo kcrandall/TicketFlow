@@ -304,4 +304,31 @@ public sealed class FoundationTests
             Assert.AreEqual(HttpStatusCode.Unauthorized, (await host.Server.CreateClient().SendAsync(otherWsReq)).StatusCode);
         }
     }
+
+    [TestMethod]
+    public async Task ConditionalGetReturnsNotModifiedWhenIfNoneMatchMatchesETag()
+    {
+        await using var host = await CreateAsync();
+        var client = host.Client();
+        var initial = await client.GetAsync($"{Api}/inboxes/support");
+        Assert.AreEqual(HttpStatusCode.OK, initial.StatusCode);
+        Assert.AreEqual("\"1\"", initial.Headers.ETag?.Tag);
+        var initialBody = await initial.Content.ReadAsStringAsync();
+        Assert.IsTrue(initialBody.Length > 0);
+        Assert.IsFalse(initialBody.Contains(":null", StringComparison.Ordinal), "Null properties should be omitted on the wire.");
+
+        foreach (var header in new[] { "\"1\"", "W/\"1\"", "\"0\", \"1\"", "*" })
+        {
+            var conditional = new HttpRequestMessage(HttpMethod.Get, $"{Api}/inboxes/support");
+            conditional.Headers.TryAddWithoutValidation("If-None-Match", header);
+            var response = await client.SendAsync(conditional);
+            Assert.AreEqual(HttpStatusCode.NotModified, response.StatusCode, $"Expected 304 for If-None-Match: {header}");
+            Assert.AreEqual("\"1\"", response.Headers.ETag?.Tag);
+            Assert.AreEqual(0, (await response.Content.ReadAsByteArrayAsync()).Length);
+        }
+
+        var stale = new HttpRequestMessage(HttpMethod.Get, $"{Api}/inboxes/support");
+        stale.Headers.TryAddWithoutValidation("If-None-Match", "\"2\"");
+        Assert.AreEqual(HttpStatusCode.OK, (await client.SendAsync(stale)).StatusCode);
+    }
 }

@@ -126,15 +126,60 @@ public static class TicketFlowHttp
     internal static IResult Ok<T>(HttpContext httpContext, T body, long? revision = null)
     {
         if (revision is { } value)
-            httpContext.Response.Headers.ETag = ETag(value);
-        return TypedResults.Ok(body);
+        {
+            var etag = ETag(value);
+            httpContext.Response.Headers.ETag = etag;
+            if ((HttpMethods.IsGet(httpContext.Request.Method) || HttpMethods.IsHead(httpContext.Request.Method))
+                && IfNoneMatchMatches(httpContext, etag))
+                return TypedResults.StatusCode(StatusCodes.Status304NotModified);
+        }
+        return Results.Json(body, TicketFlowHttpJsonContext.Default.Options, statusCode: StatusCodes.Status200OK);
+    }
+
+    /// <summary>RFC 9110 §13.1.2 weak entity-tag comparison for GET/HEAD <c>If-None-Match</c>.</summary>
+    internal static bool IfNoneMatchMatches(HttpContext httpContext, string strongETag)
+    {
+        var values = httpContext.Request.Headers.IfNoneMatch;
+        if (values.Count == 0)
+            return false;
+        var target = strongETag.AsSpan();
+        for (var i = 0; i < values.Count; i++)
+        {
+            var raw = values[i];
+            if (string.IsNullOrEmpty(raw))
+                continue;
+            var remaining = raw.AsSpan();
+            while (remaining.Length > 0)
+            {
+                var comma = remaining.IndexOf(',');
+                ReadOnlySpan<char> token;
+                if (comma < 0)
+                {
+                    token = remaining.Trim();
+                    remaining = ReadOnlySpan<char>.Empty;
+                }
+                else
+                {
+                    token = remaining[..comma].Trim();
+                    remaining = remaining[(comma + 1)..];
+                }
+                if (token is "*")
+                    return true;
+                if (token.StartsWith("W/", StringComparison.Ordinal))
+                    token = token[2..];
+                if (token.SequenceEqual(target))
+                    return true;
+            }
+        }
+        return false;
     }
 
     internal static IResult Created<T>(HttpContext httpContext, string location, T body, long? revision = null)
     {
         if (revision is { } value)
             httpContext.Response.Headers.ETag = ETag(value);
-        return TypedResults.Created(location, body);
+        httpContext.Response.Headers.Location = location;
+        return Results.Json(body, TicketFlowHttpJsonContext.Default.Options, statusCode: StatusCodes.Status201Created);
     }
 
     /// <summary>A revision conflict: 412 when the request was fenced with <c>If-Match</c>, otherwise 409 (for example create of an existing record).</summary>

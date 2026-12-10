@@ -20,6 +20,8 @@ npm run build     # esbuild → dist/ticketflow-chat.js (IIFE, global TicketFlow
 `npm test` also builds the bundle in memory and enforces an 80 KB size budget and a source map without embedded sources
 (`--sources-content=false`, so publishing the map does not publish the source text).
 
+> **Future bundle-size optimization note:** `@microsoft/signalr` currently accounts for ~62 KB (~80% of the ~77 KB minified / ~20 KB Brotli bundle). Keeping the official client avoids maintaining a custom transport implementation; if sub-10 KB Brotli becomes a hard requirement later, replacing it with a minimal SignalR v1 JSON Hub client (or lazy-loading the transport on widget open) can cut the bundle by ~60–70%.
+
 Dependencies are pinned to exact versions that were at least two weeks old when added (esbuild 0.28.2, typescript 6.0.3,
 vitest 5.1.0, happy-dom 21.0.4).
 

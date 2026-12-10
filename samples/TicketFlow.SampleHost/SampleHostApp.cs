@@ -186,6 +186,7 @@ public static class SampleHostApp
             services.AddTicketFlowApiKeyAuthentication(
                 configure: apiKey => apiKey.DefaultScope = settings.Scope,
                 setAsDefault: true);
+        services.AddResponseCompression();
         services.AddAuthorization();
         // Anonymous endpoints (public portal, survey responses, visitor hub, uploads) are limited per client IP. Behind a proxy, configure
         // forwarded headers first so RemoteIpAddress is the client's address.
@@ -199,6 +200,7 @@ public static class SampleHostApp
         services.AddSingleton(settings);
 
         var app = builder.Build();
+        app.UseResponseCompression();
         // Static web assets (support UI CSS/JS, BlazorBlueprint, _framework/blazor.web.js). Test hosts run without the manifest.
         var assets = Path.Combine(AppContext.BaseDirectory, "TicketFlow.SampleHost.staticwebassets.endpoints.json");
         if (File.Exists(assets))

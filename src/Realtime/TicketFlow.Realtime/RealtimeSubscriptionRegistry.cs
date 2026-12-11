@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Threading.Channels;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -41,7 +42,8 @@ public sealed partial class RealtimeSubscriptionRegistry : IRealtimeSubscription
     private readonly Dictionary<object, PrincipalAuthorization> principals = [];
     private readonly Dictionary<(TicketScope Scope, ConversationId Conversation), (StoredConversation? Value, long Revision, long Sequence)> conversationCache = [];
     private long cacheSequence;
-    private DateTimeOffset lastPrunedAt;
+    private bool hasLastPruned;
+    private long lastPrunedAtTimestamp;
 
     private long pending;
     private long dropped;
@@ -178,10 +180,11 @@ public sealed partial class RealtimeSubscriptionRegistry : IRealtimeSubscription
     /// <summary>Completes when every queued publication has been fanned out and every queued connection event sent or dropped (tests, diagnostics).</summary>
     public async Task IdleAsync(TimeSpan? timeout = null)
     {
-        var deadline = DateTime.UtcNow + (timeout ?? TimeSpan.FromSeconds(10));
+        var limit = timeout ?? TimeSpan.FromSeconds(10);
+        var startedAt = Stopwatch.GetTimestamp();
         while (Interlocked.Read(ref pending) > 0)
         {
-            if (DateTime.UtcNow > deadline)
+            if (Stopwatch.GetElapsedTime(startedAt) > limit)
                 throw new TimeoutException("Realtime fan-out did not become idle.");
             await Task.Delay(1).ConfigureAwait(false);
         }
@@ -449,7 +452,7 @@ public sealed partial class RealtimeSubscriptionRegistry : IRealtimeSubscription
         IAccessQueryPlanner planner)
     {
         var grant = target.Grant;
-        if (grant.Filter is null || time.GetUtcNow() - grant.PlannedAt >= options.QueueFilterLifetime)
+        if (grant.Filter is null || time.GetElapsedTime(grant.PlannedAtTimestamp) >= options.QueueFilterLifetime)
         {
             if (!await RealtimeDeliveryPolicy.InboxReadableAsync(principal, queue, evaluator, CancellationToken.None).ConfigureAwait(false))
             {
@@ -460,7 +463,7 @@ public sealed partial class RealtimeSubscriptionRegistry : IRealtimeSubscription
                 return false;
             }
             grant.Filter = await planner.PlanAsync(new AccessQuery(principal, ConversationPermissions.Read, queue.Scope), CancellationToken.None).ConfigureAwait(false);
-            grant.PlannedAt = time.GetUtcNow();
+            grant.PlannedAtTimestamp = time.GetTimestamp();
         }
         return AccessFilterEvaluator.Matches(grant.Filter, resource);
     }
@@ -501,14 +504,14 @@ public sealed partial class RealtimeSubscriptionRegistry : IRealtimeSubscription
     {
         if (principals.Count < 1024)
             return;
-        var now = time.GetUtcNow();
-        if (now - lastPrunedAt < options.DecisionContextLifetime)
+        var now = time.GetTimestamp();
+        if (hasLastPruned && time.GetElapsedTime(lastPrunedAtTimestamp, now) < options.DecisionContextLifetime)
             return;
-        lastPrunedAt = now;
-        var cutoff = now - options.DecisionContextLifetime;
+        hasLastPruned = true;
+        lastPrunedAtTimestamp = now;
         List<object>? stale = null;
         foreach (var pair in principals)
-            if (pair.Value.LoadedAt < cutoff)
+            if (pair.Value.IsStale(time, now, options.DecisionContextLifetime))
                 (stale ??= []).Add(pair.Key);
         if (stale is not null)
             for (var i = 0; i < stale.Count; i++)

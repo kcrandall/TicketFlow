@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Protocols;
@@ -72,7 +73,7 @@ public sealed class IdentityFlowVisitorTokenValidator : IVisitorTokenValidator, 
     private readonly SecurityKey[]? signingKeys;
     private readonly string[] defaultAudiences;
     private readonly TokenValidationParameters? frozenParameters;
-    private long lastForcedRefreshTicks;
+    private long lastForcedRefreshTimestamp;
 
     public IdentityFlowVisitorTokenValidator(IOptions<IdentityFlowVisitorTokenOptions> options)
     {
@@ -209,14 +210,15 @@ public sealed class IdentityFlowVisitorTokenValidator : IVisitorTokenValidator, 
 
     private bool TryBeginForcedRefresh()
     {
-        var now = DateTime.UtcNow.Ticks;
-        var minInterval = options.RefreshInterval.Ticks;
+        var now = Stopwatch.GetTimestamp();
+        if (now == 0)
+            now = 1;
         while (true)
         {
-            var previous = Volatile.Read(ref lastForcedRefreshTicks);
-            if (previous != 0 && now - previous < minInterval)
+            var previous = Volatile.Read(ref lastForcedRefreshTimestamp);
+            if (previous != 0 && Stopwatch.GetElapsedTime(previous, now) < options.RefreshInterval)
                 return false;
-            if (Interlocked.CompareExchange(ref lastForcedRefreshTicks, now, previous) == previous)
+            if (Interlocked.CompareExchange(ref lastForcedRefreshTimestamp, now, previous) == previous)
                 return true;
         }
     }

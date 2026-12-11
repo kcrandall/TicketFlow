@@ -44,7 +44,7 @@ public sealed class RoutingEngine : IRoutingEngine
     private readonly RoutingEventPublisher events;
     private readonly RoutingOptions options;
     private readonly TimeProvider time;
-    private readonly ConcurrentDictionary<(TicketScope Scope, UserId Agent), (AccessFilter Filter, DateTimeOffset Until)> eligibility = new();
+    private readonly ConcurrentDictionary<(TicketScope Scope, UserId Agent), (AccessFilter Filter, long CachedAtTimestamp)> eligibility = new();
 
     public RoutingEngine(IConversationStore conversations, IConversationService service, IInboxStore inboxes, ITeamStore teams, IRoutingTeamMembershipResolver memberships,
         IAccessQueryPlanner planner, IRoutingPolicyStore policies, IAgentAvailabilityStore agents, IRoutingAssignmentStore assignments, IRoutingQueueStore queue,
@@ -356,13 +356,16 @@ public sealed class RoutingEngine : IRoutingEngine
     /// <summary>One Access plan per agent, reused within this engine instance (one run); missing plans are resolved in one batch.</summary>
     private async Task<IReadOnlyDictionary<UserId, AccessFilter>> EligibilityAsync(TicketScope scope, UserId[] agentIds, CancellationToken cancellationToken)
     {
-        var now = time.GetUtcNow();
+        var now = time.GetTimestamp();
+        var lifetime = options.RunEligibilityPlanLifetime;
         var filters = new Dictionary<UserId, AccessFilter>(agentIds.Length);
         List<UserId>? missing = null;
         for (var i = 0; i < agentIds.Length; i++)
         {
             var agent = agentIds[i];
-            if (eligibility.TryGetValue((scope, agent), out var cached) && cached.Until > now)
+            if (lifetime > TimeSpan.Zero
+                && eligibility.TryGetValue((scope, agent), out var cached)
+                && time.GetElapsedTime(cached.CachedAtTimestamp, now) < lifetime)
                 filters[agent] = cached.Filter;
             else
             {
@@ -373,15 +376,15 @@ public sealed class RoutingEngine : IRoutingEngine
         if (missing is null)
             return filters;
         var teamsByAgent = await memberships.GetTeamsAsync(scope, missing, cancellationToken).ConfigureAwait(false);
-        var planUntil = options.RunEligibilityPlanLifetime > TimeSpan.Zero ? now + options.RunEligibilityPlanLifetime : (DateTimeOffset?)null;
+        var cachePlans = lifetime > TimeSpan.Zero;
         if (missing.Count == 1)
         {
             var agent = missing[0];
             var principal = new UserPrincipal(scope, agent, teamsByAgent.GetValueOrDefault(agent) ?? []);
             var filter = await planner.PlanAsync(new AccessQuery(principal, ConversationPermissions.Reply, scope), cancellationToken).ConfigureAwait(false);
             filters[agent] = filter;
-            if (planUntil is { } until)
-                eligibility[(scope, agent)] = (filter, until);
+            if (cachePlans)
+                eligibility[(scope, agent)] = (filter, now);
             return filters;
         }
         const int maxConcurrency = 8;
@@ -426,8 +429,8 @@ public sealed class RoutingEngine : IRoutingEngine
             var agent = missing[i];
             var filter = results[i];
             filters[agent] = filter;
-            if (planUntil is { } until)
-                eligibility[(scope, agent)] = (filter, until);
+            if (cachePlans)
+                eligibility[(scope, agent)] = (filter, now);
         }
         return filters;
     }

@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Microsoft.Extensions.Options;
 
@@ -9,11 +11,24 @@ namespace TicketFlow.Realtime.SignalR;
 /// <see cref="TicketFlowSignalROptions.TypingThrottleInterval"/>, except that a stop after a start is always forwarded once. Throttled
 /// calls succeed without publishing.
 /// </summary>
-public sealed class RealtimeTypingThrottle(IOptions<TicketFlowSignalROptions> options, TimeProvider time)
+public sealed class RealtimeTypingThrottle
 {
-    private readonly ConcurrentDictionary<string, Dictionary<string, (bool Typing, DateTimeOffset At)>> connections = new(StringComparer.Ordinal);
-    private readonly TimeSpan interval = (options ?? throw new ArgumentNullException(nameof(options))).Value.TypingThrottleInterval;
-    private readonly TimeProvider time = time ?? throw new ArgumentNullException(nameof(time));
+    private readonly ConcurrentDictionary<string, Dictionary<string, (bool Typing, long AtTimestamp)>> connections = new(StringComparer.Ordinal);
+    private readonly TimeSpan interval;
+    private readonly TimeProvider time;
+    private readonly bool useSystemClock;
+    private readonly long exactIntervalTimestampDelta;
+
+    public RealtimeTypingThrottle(IOptions<TicketFlowSignalROptions> options, TimeProvider time)
+    {
+        interval = (options ?? throw new ArgumentNullException(nameof(options))).Value.TypingThrottleInterval;
+        this.time = time ?? throw new ArgumentNullException(nameof(time));
+        useSystemClock = ReferenceEquals(this.time, TimeProvider.System);
+        var frequency = useSystemClock ? Stopwatch.Frequency : this.time.TimestampFrequency;
+        exactIntervalTimestampDelta = interval > TimeSpan.Zero && interval <= TimeSpan.FromMinutes(1)
+            ? ComputeExactTimestampDelta(frequency, interval)
+            : 0;
+    }
 
     private TimeSpan Interval => interval >= TimeSpan.Zero && interval <= TimeSpan.FromMinutes(1)
         ? interval
@@ -24,15 +39,15 @@ public sealed class RealtimeTypingThrottle(IOptions<TicketFlowSignalROptions> op
     {
         ArgumentNullException.ThrowIfNull(connectionId);
         ArgumentNullException.ThrowIfNull(conversation);
-        var perConnection = connections.GetOrAdd(connectionId, static _ => new Dictionary<string, (bool, DateTimeOffset)>(StringComparer.Ordinal));
-        var now = time.GetUtcNow();
+        var perConnection = connections.GetOrAdd(connectionId, static _ => new Dictionary<string, (bool, long)>(StringComparer.Ordinal));
+        var now = GetTimestamp();
         var minInterval = Interval;
         lock (perConnection)
         {
             if (perConnection.Count >= 256 && !perConnection.ContainsKey(conversation))
                 return false;
             ref var entry = ref CollectionsMarshal.GetValueRefOrAddDefault(perConnection, conversation, out var exists);
-            if (exists && now - entry.At < minInterval && !(entry.Typing && !typing))
+            if (exists && IsWithinThrottleWindow(entry.AtTimestamp, now, minInterval) && !(entry.Typing && !typing))
                 return false;
             entry = (typing, now);
             return true;
@@ -43,5 +58,47 @@ public sealed class RealtimeTypingThrottle(IOptions<TicketFlowSignalROptions> op
     {
         ArgumentNullException.ThrowIfNull(connectionId);
         connections.TryRemove(connectionId, out _);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private long GetTimestamp() =>
+        useSystemClock ? Stopwatch.GetTimestamp() : time.GetTimestamp();
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool IsWithinThrottleWindow(long recordedAtTimestamp, long nowTimestamp, TimeSpan minInterval)
+    {
+        if (minInterval <= TimeSpan.Zero)
+            return false;
+
+        if (exactIntervalTimestampDelta > 0)
+            return unchecked(nowTimestamp - recordedAtTimestamp) < exactIntervalTimestampDelta;
+
+        return (useSystemClock
+            ? Stopwatch.GetElapsedTime(recordedAtTimestamp, nowTimestamp)
+            : time.GetElapsedTime(recordedAtTimestamp, nowTimestamp)) < minInterval;
+    }
+
+    private static long ComputeExactTimestampDelta(long timestampFrequency, TimeSpan window)
+    {
+        if (timestampFrequency <= 0 || window.Ticks <= 0)
+            return 0;
+
+        if (timestampFrequency == TimeSpan.TicksPerSecond)
+            return window.Ticks;
+
+        if (timestampFrequency % TimeSpan.TicksPerSecond == 0)
+        {
+            var scale = timestampFrequency / TimeSpan.TicksPerSecond;
+            if (window.Ticks <= long.MaxValue / scale)
+                return window.Ticks * scale;
+        }
+        else if (TimeSpan.TicksPerSecond % timestampFrequency == 0)
+        {
+            var divisor = TimeSpan.TicksPerSecond / timestampFrequency;
+            if (window.Ticks % divisor == 0)
+                return window.Ticks / divisor;
+        }
+
+        return 0;
     }
 }

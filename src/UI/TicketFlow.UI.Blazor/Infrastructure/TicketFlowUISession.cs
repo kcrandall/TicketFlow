@@ -559,7 +559,7 @@ public sealed class UiSensitivePermissionCache(TimeProvider time)
 {
     private const int MaximumEntries = 10_000;
     private static readonly IReadOnlySet<Permission> Empty = new HashSet<Permission>();
-    private readonly ConcurrentDictionary<string, (DateTimeOffset Expires, IReadOnlySet<Permission> Permissions)> entries = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (long CreatedAtTimestamp, TimeSpan Duration, IReadOnlySet<Permission> Permissions)> entries = new(StringComparer.Ordinal);
 
     public static string Key(PrincipalRef principal)
     {
@@ -630,7 +630,7 @@ public sealed class UiSensitivePermissionCache(TimeProvider time)
 
     public bool TryGet(string key, out IReadOnlySet<Permission> permissions)
     {
-        if (entries.TryGetValue(key, out var entry) && entry.Expires > time.GetUtcNow())
+        if (entries.TryGetValue(key, out var entry) && time.GetElapsedTime(entry.CreatedAtTimestamp) < entry.Duration)
         {
             permissions = entry.Permissions;
             return true;
@@ -643,12 +643,12 @@ public sealed class UiSensitivePermissionCache(TimeProvider time)
     {
         if (duration <= TimeSpan.Zero)
             return;
-        var now = time.GetUtcNow();
+        var now = time.GetTimestamp();
         if (entries.Count >= MaximumEntries)
             foreach (var pair in entries)
-                if (pair.Value.Expires <= now)
+                if (time.GetElapsedTime(pair.Value.CreatedAtTimestamp, now) >= pair.Value.Duration)
                     entries.TryRemove(pair.Key, out _);
         if (entries.Count < MaximumEntries)
-            entries[key] = (now + duration, permissions);
+            entries[key] = (now, duration, permissions);
     }
 }

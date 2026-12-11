@@ -171,7 +171,7 @@ internal static partial class TicketFlowBuiltInLoops
                 catch (Exception error) when (error is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
                 {
                     failures++;
-                    state.Failed(scope, time.GetUtcNow(), options);
+                    state.Failed(scope, time.GetTimestamp(), options);
                     logger ??= services.GetRequiredService<ILoggerFactory>().CreateLogger("TicketFlow.Hosting.Worker");
                     LogWorkspaceFailed(logger, loop, error.GetType().Name);
                 }
@@ -208,7 +208,7 @@ internal sealed class WorkspaceLoopState
 {
     private const int MaximumTracked = 100_000;
     private readonly Lock gate = new();
-    private readonly Dictionary<TicketScope, (int Failures, DateTimeOffset RetryAt)> backoff = [];
+    private readonly Dictionary<TicketScope, (int Failures, long FailedAtTimestamp, TimeSpan Delay)> backoff = [];
     private int backoffCount;
     private (string? After, int Skip) position;
 
@@ -222,9 +222,9 @@ internal sealed class WorkspaceLoopState
     {
         if (Volatile.Read(ref backoffCount) == 0)
             return true;
-        var now = time.GetUtcNow();
+        var now = time.GetTimestamp();
         lock (gate)
-            return !backoff.TryGetValue(scope, out var entry) || entry.RetryAt <= now;
+            return !backoff.TryGetValue(scope, out var entry) || time.GetElapsedTime(entry.FailedAtTimestamp, now) >= entry.Delay;
     }
 
     public void Succeeded(TicketScope scope)
@@ -236,7 +236,7 @@ internal sealed class WorkspaceLoopState
                 Volatile.Write(ref backoffCount, backoff.Count);
     }
 
-    public void Failed(TicketScope scope, DateTimeOffset now, TicketFlowLoopOptions options)
+    public void Failed(TicketScope scope, long failedAtTimestamp, TicketFlowLoopOptions options)
     {
         lock (gate)
         {
@@ -244,7 +244,7 @@ internal sealed class WorkspaceLoopState
             if (failures == 1 && backoff.Count >= MaximumTracked)
                 return;
             var delay = TimeSpan.FromMilliseconds(Math.Min(options.InitialBackoff.TotalMilliseconds * Math.Pow(2, Math.Min(failures - 1, 30)), options.MaximumBackoff.TotalMilliseconds));
-            backoff[scope] = (failures, now + delay);
+            backoff[scope] = (failures, failedAtTimestamp, delay);
             Volatile.Write(ref backoffCount, backoff.Count);
         }
     }

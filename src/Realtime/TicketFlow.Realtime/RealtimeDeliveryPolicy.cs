@@ -6,10 +6,10 @@ using TicketFlow.Workspaces;
 namespace TicketFlow.Realtime;
 
 /// <summary>What a granted subscription keeps: the planned <c>conversation:read</c> filter for queue topics. Mutated only by the fan-out worker.</summary>
-internal sealed class SubscriptionGrant(AccessFilter? filter, DateTimeOffset plannedAt)
+internal sealed class SubscriptionGrant(AccessFilter? filter, long plannedAtTimestamp)
 {
     public AccessFilter? Filter { get; set; } = filter;
-    public DateTimeOffset PlannedAt { get; set; } = plannedAt;
+    public long PlannedAtTimestamp { get; set; } = plannedAtTimestamp;
 }
 
 /// <summary>
@@ -21,11 +21,13 @@ internal sealed class PrincipalAuthorization(PrincipalRef principal)
     private static readonly Permission[] Loaded = [ConversationPermissions.Read, ConversationPermissions.NoteRead];
 
     private IAccessDecisionContext? context;
-    private DateTimeOffset loadedAt;
+    private bool hasLoadedAt;
+    private long loadedAtTimestamp;
 
     public PrincipalRef Principal { get; } = principal;
 
-    public DateTimeOffset LoadedAt => loadedAt;
+    public bool IsStale(TimeProvider time, long nowTimestamp, TimeSpan lifetime) =>
+        !hasLoadedAt || time.GetElapsedTime(loadedAtTimestamp, nowTimestamp) > lifetime;
 
     public ValueTask<bool> PermittedAsync(Permission permission, StoredConversation conversation, IAccessEvaluator evaluator, TimeProvider time, TimeSpan lifetime,
         CancellationToken cancellationToken) =>
@@ -34,7 +36,7 @@ internal sealed class PrincipalAuthorization(PrincipalRef principal)
     public async ValueTask<bool> PermittedAsync(Permission permission, TicketScope scope, AccessResource resource, IAccessEvaluator evaluator, TimeProvider time, TimeSpan lifetime,
         CancellationToken cancellationToken)
     {
-        if (context is null || context.Scope != scope || time.GetUtcNow() - loadedAt >= lifetime)
+        if (context is null || context.Scope != scope || !hasLoadedAt || time.GetElapsedTime(loadedAtTimestamp) >= lifetime)
             await LoadAsync(scope, evaluator, time, cancellationToken).ConfigureAwait(false);
         try
         {
@@ -52,7 +54,8 @@ internal sealed class PrincipalAuthorization(PrincipalRef principal)
     {
         context = null;
         context = await evaluator.LoadDecisionContextAsync(Principal, scope, Loaded, cancellationToken).ConfigureAwait(false);
-        loadedAt = time.GetUtcNow();
+        loadedAtTimestamp = time.GetTimestamp();
+        hasLoadedAt = true;
     }
 }
 
@@ -71,7 +74,7 @@ internal static class RealtimeDeliveryPolicy
         {
             case VisitorSubscriber visitor:
                 return topic is VisitorSessionTopic own && own.Session == visitor.Session
-                    ? (new SubscriptionGrant(null, time.GetUtcNow()), default)
+                    ? (new SubscriptionGrant(null, 0), default)
                     : (null, RealtimeRefusal.Forbidden);
             case AgentSubscriber agent:
                 switch (topic)
@@ -82,16 +85,16 @@ internal static class RealtimeDeliveryPolicy
                             return (null, RealtimeRefusal.NotFound);
                         return (await evaluator.AuthorizeAsync(new AccessRequest(agent.Principal, ConversationPermissions.Read, ConversationAccess.Resource(conversation)), cancellationToken)
                             .ConfigureAwait(false)).IsPermitted
-                            ? (new SubscriptionGrant(null, time.GetUtcNow()), default)
+                            ? (new SubscriptionGrant(null, 0), default)
                             : (null, RealtimeRefusal.Forbidden);
                     case InboxQueueTopic queue:
                         if (!await InboxReadableAsync(agent.Principal, queue, evaluator, cancellationToken).ConfigureAwait(false))
                             return (null, RealtimeRefusal.Forbidden);
                         var filter = await planner.PlanAsync(new AccessQuery(agent.Principal, ConversationPermissions.Read, queue.Scope), cancellationToken).ConfigureAwait(false);
-                        return (new SubscriptionGrant(filter, time.GetUtcNow()), default);
+                        return (new SubscriptionGrant(filter, time.GetTimestamp()), default);
                     case AgentTopic agentTopic:
                         return agent.Principal is UserPrincipal user && user.UserId == agentTopic.Agent
-                            ? (new SubscriptionGrant(null, time.GetUtcNow()), default)
+                            ? (new SubscriptionGrant(null, 0), default)
                             : (null, RealtimeRefusal.Forbidden);
                     case VisitorSessionTopic:
                         return (null, RealtimeRefusal.Forbidden);

@@ -3,6 +3,7 @@ using TicketFlow.Testing;
 namespace TicketFlow.Tests;
 
 [TestClass]
+[DoNotParallelize]
 public sealed class TestingHelperTests
 {
     [TestMethod]

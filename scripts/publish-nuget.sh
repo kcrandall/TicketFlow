@@ -23,7 +23,16 @@ if [[ "${INPUT_PRERELEASE:-}" == stable && ( "${CONFIRM_STABLE_PUBLISH:-}" != "$
 fi
 # Do not use --skip-duplicate: a previously published version is immutable and
 # a partial release must be investigated rather than silently accepted.
+NUGET_PUSH_PARALLELISM="${NUGET_PUSH_PARALLELISM:-8}"
+if ! [[ "${NUGET_PUSH_PARALLELISM}" =~ ^[1-9][0-9]*$ ]]; then
+  NUGET_PUSH_PARALLELISM=8
+fi
+packages=()
 while IFS=$'\t' read -r package_id project; do
   [[ -z "${package_id}" || "${package_id}" == \#* ]] && continue
-  dotnet nuget push "${PACKAGE_DIR}/${package_id}.${VERSION}.nupkg" --api-key "${NUGET_API_KEY}" --source https://api.nuget.org/v3/index.json
+  packages+=("${PACKAGE_DIR}/${package_id}.${VERSION}.nupkg")
 done < "${SCRIPT_DIR}/nuget-projects.tsv"
+if ((${#packages[@]} > 0)); then
+  printf '%s\0' "${packages[@]}" | xargs -0 -n 1 -P "${NUGET_PUSH_PARALLELISM}" -I {} \
+    dotnet nuget push "{}" --api-key "${NUGET_API_KEY}" --source https://api.nuget.org/v3/index.json
+fi

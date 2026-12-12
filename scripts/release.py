@@ -2,6 +2,7 @@
 """Small, dependency-free lockstep release validation tools."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -83,12 +84,18 @@ def validate_projects():
     packable = set()
     solution = ET.parse(ROOT / "TicketFlow.slnx")
     solution_projects = {item.attrib["Path"].replace("\\", "/") for item in solution.iter("Project")}
-    for path in source_projects:
+    def inspect_source_project(path):
         relative = path.relative_to(ROOT).as_posix()
         require(relative in solution_projects, f"Source project missing from solution: {relative}")
-        result = run(["dotnet", "msbuild", str(path), "-nologo", "-getProperty:IsPackable,PackageId", "-getItem:ProjectReference"],
+        result = run(["dotnet", "msbuild", str(path), "-nologo", "-nr:false", "-getProperty:IsPackable,PackageId", "-getItem:ProjectReference"],
                      capture_output=True, text=True, cwd=ROOT)
-        evaluation = json.loads(result.stdout)
+        return path, relative, json.loads(result.stdout)
+
+    max_workers = min(8, max(2, (os.cpu_count() or 4) * 2))
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        evaluations = list(executor.map(inspect_source_project, source_projects))
+
+    for path, relative, evaluation in evaluations:
         if evaluation["Properties"]["IsPackable"].lower() == "true":
             packable.add(relative)
             require(relative in listed, f"Packable project missing from manifest: {relative}")

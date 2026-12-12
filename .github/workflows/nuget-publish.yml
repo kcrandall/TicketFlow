@@ -43,7 +43,7 @@ env:
 jobs:
   build-release:
     runs-on: ubuntu-latest
-    # pack.sh runs the full solution tests, including PostgreSQL contracts.
+    # Runs PostgreSQL contract suites alongside lockstep build and pack.
     services:
       postgres:
         image: postgres:18
@@ -53,7 +53,8 @@ jobs:
           POSTGRES_DB: ticketflow_tests
         ports: ["5432:5432"]
         options: >-
-          --health-cmd pg_isready
+          --tmpfs /var/lib/postgresql:rw,size=2g
+          --health-cmd "pg_isready -U ticketflow -d ticketflow_tests"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
@@ -88,6 +89,13 @@ jobs:
         uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           global-json-file: global.json
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('Directory.Packages.props', 'global.json') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
       - name: Release script regression tests
         run: bash scripts/test-release-scripts.sh
       - name: Resolve lockstep version
@@ -102,10 +110,18 @@ jobs:
             exit 1
           fi
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
-      - name: Build, test, and pack release
+      - name: Build and pack release
         env:
           RESOLVED_VERSION: ${{ steps.version.outputs.version }}
-        run: bash scripts/pack.sh --version "${RESOLVED_VERSION}" --prerelease "${INPUT_PRERELEASE}"
+        run: bash scripts/pack.sh --version "${RESOLVED_VERSION}" --prerelease "${INPUT_PRERELEASE}" --skip-tests
+      - name: Test PostgreSQL suites
+        env:
+          RESOLVED_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          grep -oE 'tests/[^"]*\.Tests\.csproj' TicketFlow.slnx | \
+            grep -E '(\.Postgres\.Tests\.csproj|/TicketFlow\.SampleHost\.Tests\.csproj|/TicketFlow\.Integrations\.WalFlow\.Tests\.csproj|/TicketFlow\.Tests\.csproj)$' | \
+            sort -u | \
+            xargs -P 4 -I {} dotnet test "{}" --configuration Release --no-build --no-restore -p:Version="${RESOLVED_VERSION}" --verbosity minimal
       - name: Verify package contents and checksums
         run: bash scripts/verify-package-contents.sh --package-dir artifacts/nuget
       - name: Local NuGet consumer smoke
@@ -117,8 +133,43 @@ jobs:
           path: artifacts/nuget/
           if-no-files-found: error
 
+  test-unit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate release branch
+        run: |
+          if [[ "${GITHUB_REF}" != refs/heads/main ]]; then
+            echo "::error::Release workflows must be dispatched from main."
+            exit 1
+          fi
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Setup .NET
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          global-json-file: global.json
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('Directory.Packages.props', 'global.json') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+      - name: Restore
+        run: dotnet restore TicketFlow.slnx
+      - name: Build
+        run: dotnet build TicketFlow.slnx --configuration Release --no-restore -p:RunAnalyzers=false
+      - name: Test non-PostgreSQL suites
+        run: |
+          grep -oE 'tests/[^"]*\.Tests\.csproj' TicketFlow.slnx | \
+            grep -vE '(\.Postgres\.Tests\.csproj|/TicketFlow\.SampleHost\.Tests\.csproj|/TicketFlow\.Integrations\.WalFlow\.Tests\.csproj|/TicketFlow\.Tests\.csproj)$' | \
+            sort -u | \
+            xargs -P 4 -I {} dotnet test "{}" --configuration Release --no-build --no-restore --verbosity minimal
+
   publish:
-    needs: build-release
+    needs: [build-release, test-unit]
     if: ${{ inputs.target == 'public' }}
     runs-on: ubuntu-latest
     environment: ${{ inputs.prerelease == 'stable' && 'nuget-stable' || 'nuget-prerelease' }}

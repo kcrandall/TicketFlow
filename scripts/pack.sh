@@ -46,8 +46,17 @@ dotnet build "${REPO_DIR}/TicketFlow.slnx" --configuration "${CONFIGURATION}" --
 if [[ "${RUN_TESTS}" == true ]]; then
   dotnet test "${REPO_DIR}/TicketFlow.slnx" --configuration "${CONFIGURATION}" --no-build --no-restore -p:Version="${VERSION}" --verbosity minimal
 fi
+PACK_PARALLELISM="${PACK_PARALLELISM:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
+if ! [[ "${PACK_PARALLELISM}" =~ ^[1-9][0-9]*$ ]]; then
+  PACK_PARALLELISM=4
+fi
+projects=()
 while IFS=$'\t' read -r package_id project; do
   [[ -z "${package_id}" || "${package_id}" == \#* ]] && continue
-  dotnet pack "${REPO_DIR}/${project}" --configuration "${CONFIGURATION}" --no-build --no-restore --output "${OUTPUT}" -p:Version="${VERSION}" -p:ContinuousIntegrationBuild=true
+  projects+=("${REPO_DIR}/${project}")
 done < "${SCRIPT_DIR}/nuget-projects.tsv"
+if ((${#projects[@]} > 0)); then
+  printf '%s\0' "${projects[@]}" | xargs -0 -n 1 -P "${PACK_PARALLELISM}" -I {} \
+    dotnet pack "{}" --configuration "${CONFIGURATION}" --no-build --no-restore --output "${OUTPUT}" -p:Version="${VERSION}" -p:ContinuousIntegrationBuild=true
+fi
 python3 "${SCRIPT_DIR}/release.py" write-manifest --package-dir "${OUTPUT}" --version "${VERSION}"

@@ -26,6 +26,7 @@ jobs:
           POSTGRES_USER: ticketflow
           POSTGRES_PASSWORD: ticketflow-ci-only
           POSTGRES_DB: ticketflow_tests
+          POSTGRES_INITDB_ARGS: "-c wal_level=logical"
         ports: ["5432:5432"]
         options: >-
           --tmpfs /var/lib/postgresql:rw,size=2g

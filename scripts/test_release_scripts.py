@@ -211,6 +211,7 @@ class WorkflowTests(unittest.TestCase):
         for name in ("ci.yml", "nuget-publish.yml"):
             text = "\n".join(self.workflow(name))
             self.assertIn('TICKETFLOW_REQUIRE_POSTGRES: "1"', text, name)
+            self.assertIn('POSTGRES_INITDB_ARGS: "-c wal_level=logical"', text, name)
         self.assertIn("TICKETFLOW_REQUIRE_POSTGRES=1", (release.ROOT / "scripts" / "test-postgres.sh").read_text())
 
 

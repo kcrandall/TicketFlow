@@ -3,6 +3,9 @@
     <Description>Optional Blazor (static SSR) management UI for TicketFlow: a shadcn-style, themeable dashboard (dark by default) for conversations, contacts, inboxes, teams, calendars, channels, routing, SLAs, automation, help center, surveys, reports, access and settings. Inherits the host's authentication, maps users through ITicketFlowPrincipalResolver and gates every section with TicketFlow Access.</Description>
     <AddRazorSupportForMvc>false</AddRazorSupportForMvc>
     <StaticWebAssetBasePath>_content/TicketFlow.UI.Blazor</StaticWebAssetBasePath>
+    <!-- Preserve the validation dependency in the package for consumers that do not use the ASP.NET Core SDK.
+         Otherwise BlazorBlueprint resolves Microsoft.Extensions.Validation 10.0.14 (GHSA-rqwp-67g9-2w53). -->
+    <RestoreEnablePackagePruning>false</RestoreEnablePackagePruning>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../Shared/TupleDictionaryExtensions.cs" Link="Internal/TupleDictionaryExtensions.cs" />
@@ -11,6 +14,7 @@
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <PackageReference Include="BlazorBlueprint.Components" />
     <PackageReference Include="BlazorBlueprint.Icons.Lucide" />
+    <PackageReference Include="Microsoft.Extensions.Validation" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../Access/TicketFlow.Access/TicketFlow.Access.csproj" />

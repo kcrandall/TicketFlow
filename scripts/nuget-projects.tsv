@@ -56,6 +56,7 @@ TicketFlow.Channels.LiveChat	src/Channels/TicketFlow.Channels.LiveChat/TicketFlo
 TicketFlow.Channels.LiveChat.Stores.Postgres	src/Channels/TicketFlow.Channels.LiveChat.Stores.Postgres/TicketFlow.Channels.LiveChat.Stores.Postgres.csproj
 TicketFlow.Realtime.SignalR	src/Hosting/TicketFlow.Realtime.SignalR/TicketFlow.Realtime.SignalR.csproj
 TicketFlow.Hosting.AspNetCore	src/Hosting/TicketFlow.Hosting.AspNetCore/TicketFlow.Hosting.AspNetCore.csproj
+TicketFlow.Access.AspNetCore	src/Access/TicketFlow.Access.AspNetCore/TicketFlow.Access.AspNetCore.csproj
 TicketFlow.Integrations.IdentityFlow	src/Integrations/TicketFlow.Integrations.IdentityFlow/TicketFlow.Integrations.IdentityFlow.csproj
 TicketFlow.Integrations.IdentityFlow.SignalR	src/Integrations/TicketFlow.Integrations.IdentityFlow.SignalR/TicketFlow.Integrations.IdentityFlow.SignalR.csproj
 TicketFlow.UI.Blazor	src/UI/TicketFlow.UI.Blazor/TicketFlow.UI.Blazor.csproj

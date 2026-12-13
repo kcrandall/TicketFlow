@@ -12,7 +12,7 @@ TicketFlow `0.1.0-alpha.2.1` (67 packages + symbols) is published on [nuget.org]
 dotnet add package TicketFlow --prerelease
 ```
 
-All packages share one lockstep version (`scripts/nuget-projects.tsv`; 72 packable packages on `main` including the post-`alpha.2.1` follow-up packages below).
+All packages share one lockstep version (`scripts/nuget-projects.tsv`; 73 packable packages on `main`, including `TicketFlow.Access.AspNetCore` for service accounts and external identity).
 
 ## Implementation status
 

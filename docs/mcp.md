@@ -95,7 +95,9 @@ Verdicts come from `IAccessQueryPlanner.HeldAnywhereAsync`: a permission counts 
 
 - Results are typed records serialized with the source-generated `TicketFlowMcpJsonContext`: a JSON object in `structuredContent` plus the
   same JSON as one text block. Every tool publishes an `outputSchema` (generated from its output type, `OutputSchemaType`) that also
-  documents the `error` envelope. Identifiers are strings, enums camelCase tokens, closed sets use `kind` with one named payload
+  documents the `error` envelope. The writer omits null members. Their schema properties are optional even inside
+  list entries, status objects and timeline deliveries. Non-nullable nested members remain required.
+  Identifiers are strings, enums camelCase tokens, closed sets use `kind` with one named payload
   (timeline events: `kind` plus `message`, `note`, `assignment`, ...).
 - **Untrusted content**: customer-authored or otherwise uncontrolled text — message and note bodies, attachment names, article titles,
   bodies and snippets, contact names/companies/identity values, text attribute values, survey comments, rendered templates and model

@@ -15,6 +15,7 @@
     <PackageVersion Include="Microsoft.SourceLink.GitHub" Version="11.0.101" />
     <PackageVersion Include="MSTest.TestAdapter" Version="4.5.3" />
     <PackageVersion Include="MSTest.TestFramework" Version="4.5.3" />
+    <PackageVersion Include="JsonSchema.Net" Version="9.2.2" />
     <PackageVersion Include="Markdig" Version="1.6.0" />
     <PackageVersion Include="MailKit" Version="5.1.0" />
     <PackageVersion Include="HtmlSanitizer" Version="11.0.88" />

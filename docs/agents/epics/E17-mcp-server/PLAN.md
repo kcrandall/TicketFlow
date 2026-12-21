@@ -2,6 +2,9 @@
 
 Status: **Completed**
 
+T01 follow-up (2026-12-21), completed. Tool output schemas allow omitted nulls in nested results.
+All 40 MCP tests pass, including full catalog schema validation.
+
 Role-oriented Model Context Protocol (MCP) tools over the TicketFlow feature services that applications plug into **their own** MCP
 server, behind **their own** MCP authentication.
 

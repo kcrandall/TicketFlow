@@ -4,6 +4,10 @@ Epic: [E17 — MCP server toolsets](../PLAN.md)
 
 Status: **Completed**
 
+December 2026 follow-up completed. Output schemas honor null omission in nested records.
+The catalog test validates structured results against the advertised schemas and checks that required nested
+fields such as status kind and delivery state still reject malformed results.
+
 ## Goal
 
 `TicketFlow.Mcp`: `[Flags] TicketFlowToolsets`, `[TicketFlowToolset]` / `[TicketFlowTool(permissions...)]` attributes on SDK

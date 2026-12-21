@@ -1,4 +1,6 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using Json.Schema;
 using Microsoft.Extensions.DependencyInjection;
 using TicketFlow.Access;
 using TicketFlow.Automation;
@@ -14,6 +16,29 @@ namespace TicketFlow.Mcp.Tests;
 public sealed class AllToolsTests
 {
     [TestMethod]
+    public async Task NestedNonNullableMembersRemainRequiredWhenMissingNullsAreAllowed()
+    {
+        await using var host = await McpTestHost.CreateAsync();
+        var schemas = (await host.Client.ListToolsAsync()).ToDictionary(tool => tool.Name, tool => tool.ProtocolTool.OutputSchema);
+        var list = (await host.CallAsync("conversations_list", [])).Content;
+        var listSchema = JsonSchema.Build(schemas["conversations_list"]!.Value);
+        var item = JsonNode.Parse(list.GetRawText())!;
+        Assert.IsTrue(listSchema.Evaluate(JsonSerializer.SerializeToElement(item)).IsValid);
+        Assert.IsTrue(item["items"]![0]!["status"]!.AsObject().Remove("kind"));
+        Assert.IsFalse(listSchema.Evaluate(JsonSerializer.SerializeToElement(item)).IsValid);
+
+        var (failed, _) = await host.CallAsync("conversations_reply", new() { ["conversationId"] = host.Conversation.Value, ["body"] = "Checking the reply" });
+        Assert.IsFalse(failed);
+        var timeline = (await host.CallAsync("conversations_timeline", new() { ["conversationId"] = host.Conversation.Value })).Content;
+        var timelineSchema = JsonSchema.Build(schemas["conversations_timeline"]!.Value);
+        var page = JsonNode.Parse(timeline.GetRawText())!;
+        Assert.IsTrue(timelineSchema.Evaluate(JsonSerializer.SerializeToElement(page)).IsValid);
+        var delivery = page["events"]!.AsArray().First(entry => entry!["message"] is not null)!["message"]!["delivery"]!.AsObject();
+        Assert.IsTrue(delivery.Remove("state"));
+        Assert.IsFalse(timelineSchema.Evaluate(JsonSerializer.SerializeToElement(page)).IsValid);
+    }
+
+    [TestMethod]
     public async Task EveryToolIsCalledByNameAndReturnsItsDeclaredOutputShape()
     {
         await using var host = await McpTestHost.CreateAsync();
@@ -26,8 +51,10 @@ public sealed class AllToolsTests
             called.Add(tool);
             var (failed, content) = await host.CallAsync(tool, arguments, user);
             Assert.AreEqual(expected, failed ? McpTestHost.Code(content) : "ok", $"{tool}: {content.GetRawText()}");
-            if (!failed && schemas.TryGetValue(tool, out var schema) && schema is { } declared)
+            if (schemas.TryGetValue(tool, out var schema) && schema is { } declared)
             {
+                var validation = JsonSchema.Build(declared).Evaluate(content, new EvaluationOptions { OutputFormat = OutputFormat.List });
+                Assert.IsTrue(validation.IsValid, $"{tool}: {string.Join(", ", validation.Details?.Where(d => !d.IsValid).Select(d => d.InstanceLocation) ?? [])}");
                 var properties = declared.GetProperty("properties");
                 foreach (var property in content.EnumerateObject())
                     Assert.IsTrue(properties.TryGetProperty(property.Name, out _), $"{tool} returned '{property.Name}', which its outputSchema does not declare.");
@@ -47,6 +74,7 @@ public sealed class AllToolsTests
         await Call("conversations_timeline", new() { ["conversationId"] = conversation });
         var started = await Call("conversations_start", new() { ["inboxId"] = "support", ["contactId"] = host.Contact.Value, ["priority"] = "low", ["labels"] = new[] { "new" } });
         await Call("conversations_reply", new() { ["conversationId"] = conversation, ["body"] = "Hello" });
+        await Call("conversations_timeline", new() { ["conversationId"] = conversation });
         await Call("conversations_add_note", new() { ["conversationId"] = conversation, ["body"] = "Internal" });
         await Call("conversations_assign", new() { ["conversationId"] = conversation, ["assigneeId"] = "agent" });
         await Call("conversations_set_team", new() { ["conversationId"] = conversation, ["teamId"] = "tier1" });

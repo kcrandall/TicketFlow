@@ -71,6 +71,27 @@ public sealed record TicketFlowToolError(string Code, string Message, IReadOnlyL
 /// <summary>JSON conventions of TicketFlow tool results: source-generated web casing, omitted nulls, camelCase tokens, opaque cursors.</summary>
 public static class TicketFlowToolJson
 {
+    // Constructor parameters are required by the schema exporter even when the output writer
+    // omits nulls. Apply this to every object in the graph, including items, references and errors.
+    private static readonly AIJsonSchemaCreateOptions OutputOptions = new()
+    {
+        TransformSchemaNode = static (context, node) =>
+        {
+            if (node is JsonObject obj && obj["required"] is JsonArray required)
+            {
+                for (var i = required.Count - 1; i >= 0; --i)
+                {
+                    var name = required[i]!.GetValue<string>();
+                    if (context.TypeInfo.Properties.Any(p => p.IsGetNullable && !p.IsRequired && string.Equals(p.Name, name, StringComparison.Ordinal)))
+                        required.RemoveAt(i);
+                }
+                if (required.Count == 0)
+                    obj.Remove("required");
+            }
+            return node;
+        },
+    };
+
     /// <summary>Serializer options over <see cref="TicketFlowMcpJsonContext"/> (no reflection): every output type must be registered there.</summary>
     public static JsonSerializerOptions Options { get; } = TicketFlowMcpJsonContext.Default.Options;
 
@@ -172,13 +193,16 @@ public static class TicketFlowToolJson
     public static JsonElement OutputSchema(Type outputType)
     {
         ArgumentNullException.ThrowIfNull(outputType);
-        var schema = JsonNode.Parse(AIJsonUtilities.CreateJsonSchema(outputType, serializerOptions: Options).GetRawText())!.AsObject();
+        var schema = Schema(outputType);
         schema["type"] = "object";
         schema.Remove("required");
         var properties = schema["properties"] as JsonObject ?? [];
-        properties["error"] = JsonNode.Parse(AIJsonUtilities.CreateJsonSchema(typeof(TicketFlowToolError), serializerOptions: Options).GetRawText());
+        properties["error"] = Schema(typeof(TicketFlowToolError));
         schema["properties"] = properties;
         return Parse(schema.ToJsonString());
+
+        static JsonObject Schema(Type type) =>
+            JsonNode.Parse(AIJsonUtilities.CreateJsonSchema(type, serializerOptions: Options, inferenceOptions: OutputOptions).GetRawText())!.AsObject();
     }
 }
 

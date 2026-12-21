@@ -2,6 +2,9 @@
 
 Status: **Completed**
 
+T08 test follow-up (2026-12-21), completed. The isolated replication test now waits for its own WAL flush
+and passes under the full PostgreSQL 18 suite.
+
 Website live chat and live agent updates.
 
 ## Completion gate

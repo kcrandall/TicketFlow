@@ -4,6 +4,9 @@ Epic: [E7 — Live chat and realtime](../PLAN.md)
 
 Status: **Completed**
 
+December 2026 test follow-up completed. The logical slot test requests synchronous commit on its isolated
+database connections so immediate decoding can see the committed outbox change.
+
 ## Goal
 
 `TicketFlow.Integrations.WalFlow`: drive realtime fan-out from PostgreSQL change capture instead of (or in addition to) polling the

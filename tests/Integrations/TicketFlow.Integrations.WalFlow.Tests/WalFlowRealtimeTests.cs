@@ -276,7 +276,11 @@ public sealed partial class WalFlowRealtimeTests
             await create.ExecuteNonQueryAsync();
         try
         {
-            await using var source = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(server) { Database = databaseName, MaxPoolSize = 8 }.ConnectionString);
+            // The isolated test server disables synchronous commits. This assertion reads the logical slot
+            // immediately after the write, so wait for WAL flush on this test's connections only.
+            var settings = new NpgsqlConnectionStringBuilder(server) { Database = databaseName, MaxPoolSize = 8 };
+            settings.Options = $"{settings.Options} -c synchronous_commit=on".TrimStart();
+            await using var source = NpgsqlDataSource.Create(settings.ConnectionString);
             await VerifyLogicalReplicationSlotAsync(source, "public");
         }
         finally

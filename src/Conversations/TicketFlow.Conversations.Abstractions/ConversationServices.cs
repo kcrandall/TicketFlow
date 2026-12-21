@@ -72,6 +72,10 @@ public sealed record DeliveryStatusUpdate
     public string? FailureCode { get; }
     public string? ProviderMessageId { get; }
 
+    /// <summary>Apply this update only to a pending message, including on write conflicts. Use for local submission
+    /// failures so they cannot overwrite provider confirmations. Provider delivery reports keep the default.</summary>
+    public bool OnlyIfPending { get; init; }
+
     public static DeliveryStatusUpdate ByMessage(ConversationId conversation, MessageId message, MessageDeliveryState state, string? failureCode = null, string? providerMessageId = null)
     {
         if (conversation == default || message == default)

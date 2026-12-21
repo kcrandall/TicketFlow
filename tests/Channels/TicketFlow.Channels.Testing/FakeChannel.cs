@@ -4,9 +4,9 @@ using TicketFlow.Workspaces;
 namespace TicketFlow.Channels.Testing;
 
 /// <summary>A scripted <see cref="ITicketChannel"/>: returns queued results (default Accepted with a generated id) and records requests.</summary>
-public sealed class FakeChannel(ChannelKind kind, ChannelCapabilities capabilities, params ContactIdentityKind[] recipientKinds) : ITicketChannel
+public sealed class FakeChannel(ChannelKind kind, ChannelCapabilities capabilities, params ContactIdentityKind[] recipientKinds) : IRecoverableTicketChannel
 {
-    private readonly Queue<Func<OutboundChannelMessage, ChannelSendResult>> results = new();
+    private readonly Queue<Func<OutboundChannelMessage, Task<ChannelSendResult>>> results = new();
     private readonly List<OutboundChannelMessage> requests = [];
     private int sent;
 
@@ -14,12 +14,17 @@ public sealed class FakeChannel(ChannelKind kind, ChannelCapabilities capabiliti
     public ChannelCapabilities Capabilities { get; } = capabilities;
     public IReadOnlyList<ContactIdentityKind> RecipientKinds { get; } = recipientKinds;
     public IReadOnlyList<OutboundChannelMessage> Requests => requests;
+    public string? RecoveryScope { get; set; }
 
-    public FakeChannel Then(ChannelSendResult result)
+    public FakeChannel ThenAsync(Func<OutboundChannelMessage, Task<ChannelSendResult>> submit)
     {
-        results.Enqueue(_ => result);
+        results.Enqueue(submit);
         return this;
     }
+
+    public FakeChannel Then(Func<OutboundChannelMessage, ChannelSendResult> submit) => ThenAsync(message => Task.FromResult(submit(message)));
+
+    public FakeChannel Then(ChannelSendResult result) => ThenAsync(_ => Task.FromResult(result));
 
     public FakeChannel ThenThrow()
     {
@@ -30,7 +35,6 @@ public sealed class FakeChannel(ChannelKind kind, ChannelCapabilities capabiliti
     public Task<ChannelSendResult> SendAsync(OutboundChannelMessage message, CancellationToken cancellationToken = default)
     {
         requests.Add(message);
-        var next = results.Count > 0 ? results.Dequeue() : _ => new ChannelSendAccepted($"ext-{Kind}-{Interlocked.Increment(ref sent)}");
-        return Task.FromResult(next(message));
+        return results.Count > 0 ? results.Dequeue()(message) : Task.FromResult<ChannelSendResult>(new ChannelSendAccepted($"ext-{Kind}-{Interlocked.Increment(ref sent)}"));
     }
 }

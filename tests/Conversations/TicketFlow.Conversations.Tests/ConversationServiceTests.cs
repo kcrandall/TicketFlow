@@ -160,6 +160,21 @@ public sealed class ConversationServiceTests
     }
 
     [TestMethod]
+    public async Task LocalSubmissionFailureCannotOverrideSentButAProviderBounceCan()
+    {
+        using var fixture = await ConversationFixture.CreateAsync();
+        await fixture.StartAsync("c1");
+        var reply = ConversationFixture.Applied(await fixture.Conversations.ReplyAsync(fixture.Agent, C1, new OutgoingMessageDraft("Hello")));
+        var messageId = ((MessageEvent)reply.Events.Single().Event.Value!).Id;
+        var sent = DeliveryStatusUpdate.ByMessage(C1, messageId, MessageDeliveryState.Sent, providerMessageId: "prov-9");
+        ConversationFixture.Applied(await fixture.Conversations.UpdateDeliveryStatusAsync(fixture.Channel, sent));
+        var failure = DeliveryStatusUpdate.ByMessage(C1, messageId, MessageDeliveryState.Failed, "outcome-unknown") with { OnlyIfPending = true };
+        Assert.IsTrue(ConversationFixture.Applied(await fixture.Conversations.UpdateDeliveryStatusAsync(fixture.Channel, failure)).Replayed);
+        var bounce = DeliveryStatusUpdate.ByExternalId(new InboxId("email"), "prov-9", MessageDeliveryState.Failed, "bounced");
+        Assert.IsFalse(ConversationFixture.Applied(await fixture.Conversations.UpdateDeliveryStatusAsync(fixture.Channel, bounce)).Replayed);
+    }
+
+    [TestMethod]
     public async Task DeliveryStatusIsIdempotentAndMonotonic()
     {
         using var fixture = await ConversationFixture.CreateAsync();

@@ -10,7 +10,7 @@ Status: **Completed**
 Contacts resolve-or-create, thread correlation by reference chain then channel thread, same-contact rule, start or
 `AppendIncomingAsync` idempotently, channel state update), `ChannelOutboundDispatcher` as an E5 `IConversationOutboxHandler`
 (reply outbox entries → channel send → `UpdateDeliveryStatusAsync`, dispatch records, retries with backoff, dead-letter, unknown
-outcomes never retried), `ChannelDeliveryIngestor`, `ChannelReplyService` (refuses replies outside the reply window with
+outcomes terminal by default), `ChannelDeliveryIngestor`, `ChannelReplyService` (refuses replies outside the reply window with
 `ReplyWindowClosed`), `ChannelEndpointService` (`channel:manage` / `channel:read`), DI.
 
 ## Dependencies
@@ -21,7 +21,9 @@ E6 T01, T02; E3, E4, E5.
 
 - Full inbound → conversation → reply → dispatch → delivery status round trip with in-memory stores; duplicates are replayed.
 - Workers act as grant-holding API client principals (`ChannelsOptions.WorkerPrincipal`).
-- Retryable rejections back off and dead-letter as Failed after `MaximumSendAttempts`; unknown outcomes are Failed without retry.
+- Retryable rejections back off and fail after `MaximumSendAttempts`. Unknown outcomes fail without retry by default.
+- The December 2026 recovery update permits a second possible submission for an opted-in, unchanged route with
+  provider deduplication. A confirmed send survives cancellation and replays only the local delivery and threading updates.
 
 ## Verification
 

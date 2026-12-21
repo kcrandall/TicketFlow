@@ -2,6 +2,9 @@
 
 Status: **Completed**
 
+T03 follow-up (2026-12-21), completed. A submission failure can now be conditional on pending delivery.
+The 51 conversation service and model tests include legitimate provider bounces after acceptance.
+
 Access-checked, revision-fenced conversations with filtered list queries.
 
 ## Completion gate

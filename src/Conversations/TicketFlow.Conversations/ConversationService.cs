@@ -453,6 +453,8 @@ public sealed partial class ConversationService : IConversationService
             }
             if (message.Direction != MessageDirection.Outgoing)
                 return ConversationRefused.Invalid("Delivery reports apply to outgoing messages.");
+            if (update.OnlyIfPending && message.Delivery.State != MessageDeliveryState.Pending)
+                return new ConversationApplied(message.Conversation, stored.Revision, [], Replayed: true);
             if (update.ProviderMessageId is { } provider && message.ExternalId is { } recorded && !string.Equals(provider, recorded, StringComparison.Ordinal))
                 return ConversationRefused.Invalid("The message already has a different provider message identifier.");
             var externalId = message.ExternalId is null ? update.ProviderMessageId : null;

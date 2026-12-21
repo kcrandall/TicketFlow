@@ -111,14 +111,31 @@ capability are refused as `Invalid`. Conversations whose inbox kind has no regis
   the channel's recipient kinds, verified first), re-checks the window and attachments (refused messages fail with
   `reply-window-closed`, `no-recipient` or `attachments-unsupported`) and builds the thread context (In-Reply-To = last inbound
   Message-Id; References = root plus the newest `MaximumReplyReferences`; subject).
-- Dispatch records (`ChannelDispatch`): `Sending` is written before the channel call. If a redelivered entry still finds `Sending`
-  the earlier attempt's outcome is unknown and the message fails with `outcome-unknown` (never resent).
-- `Accepted` → message `Sent` with the provider id; the email thread reference is stored so customer replies thread.
+- A `ChannelDispatch` records `Sending` before the channel call. An interruption or `ChannelSendUnknown` normally
+  fails the message. The dispatcher never reopens terminal rows or replays legacy `Sending` rows.
+- An `IRecoverableTicketChannel` can supply a stable, non-secret `RecoveryScope` and use the message's
+  `IdempotencyKey` for provider deduplication on **every** submission. The dispatcher can then recover an
+  interrupted attempt after the outbox lease expires, or schedule a retry of an explicit unknown outcome.
+  Recovery requires the same provider scope, inbox binding, recipient, contact and message content. Each
+  in-flight attempt counts against a limit of **two possible submissions in total**. A definite rejection
+  releases only that attempt's reservation. A duplicate is possible if a provider has forgotten the key.
+  Report an ambiguous transport failure as `ChannelSendUnknown`. Throw only when no submission occurred.
+- An `Accepted` receipt and thread reference are saved together before the message is updated to `Sent`.
+  A redelivery repairs the reference and delivery state without invoking the channel. A host with independent
+  evidence can record a confirmation with `DeliveryStatusUpdate.ByMessage` before recovery. The provider-ID
+  ingestor needs an already correlated provider ID. Acceptance means the provider queued the message. Inbox
+  delivery is a separate event.
+- With PostgreSQL, run `PostgresChannelStore.InitializeAsync` (channels migration 5) before starting new workers.
+  Upgrade all workers before enabling recovery. Custom stores must persist `RecoveryFingerprint`,
+  `UnconfirmedAttempts`, `ThreadReference` and the distinct `RecoveryScheduled` state, with the same revision checks.
+  The in-memory store cannot survive process restarts.
+- The normal rejection policy still applies.
   Retryable `Rejected` (and channel exceptions) → `RetryScheduled` with `NextAttemptAt = now + Retry-After`, then the handler throws
   `ChannelDispatchRetryException` (a `ConversationOutboxRetryException`), and the outbox dispatcher releases the entry at the later of
   its exponential backoff and the provider's `Retry-After`; a redelivered entry whose attempt is not due yet is released again for
   the remaining time without sending; after `MaximumSendAttempts` (default 5, must stay below the outbox `MaximumAttempts`) the
-  message fails (dead-letter). Permanent rejections fail immediately; `Unknown` fails with its code and is never retried.
+  message fails (dead-letter). Permanent rejections fail immediately. An unresolved earlier attempt remains
+  `Unknown` even if a later attempt is refused. A terminal `Unknown` is never retried.
 - Delivery updates are idempotent; terminal dispatch records are re-applied on redelivery, so a failed update converges.
 
 Delivery receipts go through `IChannelDeliveryIngestor.ReportAsync` → `UpdateDeliveryStatusAsync` by inbox and provider id

@@ -26,6 +26,9 @@ Outcome: Channel contract, EnvelopeFlow inbound/outbound adapter (email, SMS, Wh
 
 ## Verification record
 
+T03 follow-up (2026-12-21), completed. Recovery is opt-in and bounded to two possible submissions per reply.
+The 67 channel tests and 12 PostgreSQL channel tests include interrupted, concurrent and confirmed delivery.
+
 T01–T06 (2026-11-22): `dotnet build TicketFlow.slnx -c Release` (0 warnings, 0 errors, including concurrent E8/E9 and fix-up work in
 the tree); `dotnet test tests/Channels/TicketFlow.Channels.Tests -c Release` (35 passed); `tests/Channels/TicketFlow.Channels.Api.Tests`
 (10 passed); `tests/Integrations/TicketFlow.Integrations.EnvelopeFlow.Tests` (9 passed); `tests/Integrations/TicketFlow.Integrations.Surveys.Tests`

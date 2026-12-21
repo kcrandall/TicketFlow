@@ -75,4 +75,32 @@ internal static class ChannelAuthorization
         Convert.TryToHexStringLower(hash, chars[4..], out _);
         return new string(chars);
     }
+
+    // Protect a replay against changed providers, rerouting and redaction. Thread references can
+    // advance independently of the outgoing message, so do not include the live reference chain.
+    public static string? RecoveryFingerprint(ITicketChannel channel, OutboundChannelMessage message)
+    {
+        if (channel is not IRecoverableTicketChannel { RecoveryScope: { } provider } || string.IsNullOrWhiteSpace(provider))
+            return null;
+
+        var buffer = new ArrayBufferWriter<byte>();
+        using var writer = new Utf8JsonWriter(buffer);
+        writer.WriteStartArray();
+        writer.WriteStringValue(provider);
+        writer.WriteStringValue(message.IdempotencyKey);
+        writer.WriteStringValue(message.Inbox.Value);
+        writer.WriteStringValue(message.Binding.ConfigurationId);
+        writer.WriteStringValue(message.Contact.Value);
+        writer.WriteNumberValue((int)message.Recipient.Kind);
+        writer.WriteStringValue(message.Recipient.Namespace);
+        writer.WriteStringValue(message.Recipient.Value);
+        writer.WriteStringValue(message.Thread.ExternalThreadId);
+        writer.WriteNumberValue((int)message.ContentType);
+        writer.WriteStringValue(message.Body);
+        foreach (var attachment in message.Attachments)
+            writer.WriteStringValue(attachment.StorageRef);
+        writer.WriteEndArray();
+        writer.Flush();
+        return Convert.ToHexStringLower(SHA256.HashData(buffer.WrittenSpan));
+    }
 }

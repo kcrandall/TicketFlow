@@ -189,7 +189,7 @@ public sealed record ChannelSendRejected
     public TimeSpan? RetryAfter { get; }
 }
 
-/// <summary>The outcome is uncertain (for example a timeout after the request was written): the message may have been sent. Never retried automatically.</summary>
+/// <summary>The message may have been sent. Only an <see cref="IRecoverableTicketChannel"/> can opt into a bounded replay.</summary>
 public sealed record ChannelSendUnknown
 {
     public ChannelSendUnknown(string code = "outcome-unknown") => Code = ChannelText.RequireToken(code, MessageDelivery.MaximumFailureCodeLength, nameof(code));
@@ -215,6 +215,21 @@ public interface ITicketChannel
     IReadOnlyList<ContactIdentityKind> RecipientKinds { get; }
 
     Task<ChannelSendResult> SendAsync(OutboundChannelMessage message, CancellationToken cancellationToken = default);
+}
+
+/// <summary>
+/// Opts outgoing replies into one additional possible submission after a lost outcome. Every send must use
+/// <see cref="OutboundChannelMessage.IdempotencyKey"/> for provider deduplication. The channel must return
+/// <see cref="ChannelSendUnknown"/> for ambiguous failures and reserve rejections for definite non-submissions.
+/// Provider deduplication can expire, so a duplicate is still possible.
+/// </summary>
+public interface IRecoverableTicketChannel : ITicketChannel
+{
+    /// <summary>
+    /// Stable, non-secret identity of the provider and sending configuration. Change it when switching providers,
+    /// accounts or key schemes. A null or blank scope disables recovery. Only a digest is persisted.
+    /// </summary>
+    string? RecoveryScope { get; }
 }
 
 /// <summary>Registered channels keyed by <see cref="ChannelKind"/> (one implementation per kind).</summary>

@@ -73,5 +73,15 @@ public static class PostgresChannelMigrations
             ADD COLUMN app_id text NULL, ADD COLUMN workspace_id text NULL;
         CREATE INDEX tf_channel_receipt_times_first_seen ON tf_channel_receipt_times (first_seen);
         CREATE INDEX tf_channel_receipt_times_scope ON tf_channel_receipt_times (tenant_id, project_id, environment_id, app_id, workspace_id, first_seen);
+        """),
+        new(5, "bounded-submission-recovery", """
+        ALTER TABLE tf_channel_dispatches
+            DROP CONSTRAINT tf_channel_dispatches_state_check,
+            DROP CONSTRAINT tf_channel_dispatches_check,
+            ADD CONSTRAINT tf_channel_dispatches_state_check CHECK (state BETWEEN 1 AND 7),
+            ADD CONSTRAINT tf_channel_dispatches_schedule_check CHECK ((state IN (2, 7)) = (next_attempt_at IS NOT NULL)),
+            ADD COLUMN recovery_fingerprint text NULL,
+            ADD COLUMN unconfirmed_attempts smallint NOT NULL DEFAULT 0 CHECK (unconfirmed_attempts BETWEEN 0 AND 2),
+            ADD COLUMN thread_reference text NULL;
         """)]);
 }

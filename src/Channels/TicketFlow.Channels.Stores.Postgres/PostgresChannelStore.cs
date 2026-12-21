@@ -25,7 +25,7 @@ public sealed class PostgresChannelStore : IChannelEndpointStore, IChannelConver
     private const string ScopeArgs = "@tenant,@project,@environment,@app,@workspace";
     private const string EndpointColumns = "channel_kind, configuration_id, inbox_id, address, revision, format_version, tenant_id, project_id, environment_id, app_id, workspace_id";
     private const string StateColumns = "conversation_id, inbox_id, channel_kind, recipient_kind, recipient_namespace, recipient_value, external_thread_id, subject, last_incoming_at, last_incoming_external_id, revision, format_version, contact_id";
-    private const string DispatchColumns = "conversation_id, message_id, inbox_id, channel_kind, state, attempts, updated_at, next_attempt_at, external_message_id, code, revision, format_version";
+    private const string DispatchColumns = "conversation_id, message_id, inbox_id, channel_kind, state, attempts, updated_at, next_attempt_at, external_message_id, code, revision, format_version, recovery_fingerprint, unconfirmed_attempts, thread_reference";
 
     private const string CreateEndpointSql = $"""
         WITH existing AS (
@@ -581,14 +581,14 @@ public sealed class PostgresChannelStore : IChannelEndpointStore, IChannelConver
         var sql = expectedRevision is null
             ? """
               INSERT INTO tf_channel_dispatches (tenant_id, project_id, environment_id, app_id, workspace_id, conversation_id, message_id, format_version, inbox_id, channel_kind,
-                  state, attempts, updated_at, next_attempt_at, external_message_id, code, revision)
-              VALUES (@tenant,@project,@environment,@app,@workspace,@conversation,@message,1,@inbox,@kind,@state,@attempts,@updated,@next,@external,@code,1)
+                  state, attempts, updated_at, next_attempt_at, external_message_id, code, revision, recovery_fingerprint, unconfirmed_attempts, thread_reference)
+              VALUES (@tenant,@project,@environment,@app,@workspace,@conversation,@message,1,@inbox,@kind,@state,@attempts,@updated,@next,@external,@code,1,@fingerprint,@unconfirmed,@reference)
               ON CONFLICT (dispatch_key) DO NOTHING
               RETURNING revision
               """
             : $"""
               UPDATE tf_channel_dispatches SET state=@state, attempts=@attempts, updated_at=@updated, next_attempt_at=@next, external_message_id=@external, code=@code,
-                  revision=revision+1
+                  recovery_fingerprint=@fingerprint, unconfirmed_attempts=@unconfirmed, thread_reference=@reference, revision=revision+1
               WHERE dispatch_key=tf_key_v1({ScopeArgs},@conversation,@message) AND conversation_id=@conversation AND message_id=@message AND {ScopeWhere}
                 AND revision=@revision AND inbox_id=@inbox AND channel_kind=@kind
               RETURNING revision
@@ -605,6 +605,9 @@ public sealed class PostgresChannelStore : IChannelEndpointStore, IChannelConver
         AddInstant(command, "next", dispatch.NextAttemptAt);
         AddText(command, "external", dispatch.ExternalMessageId);
         AddText(command, "code", dispatch.Code);
+        AddText(command, "fingerprint", dispatch.RecoveryFingerprint);
+        AddInt16(command, "unconfirmed", (short)dispatch.UnconfirmedAttempts);
+        AddText(command, "reference", dispatch.ThreadReference);
         if (expectedRevision is { } expected)
             AddInt64(command, "revision", expected);
         if (await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is long revision)
@@ -636,7 +639,12 @@ public sealed class PostgresChannelStore : IChannelEndpointStore, IChannelConver
                 throw new FormatException("Unsupported dispatch format version.");
             return new StoredChannelDispatch(scope, new ChannelDispatch(new ConversationId(reader.GetString(0)), new MessageId(reader.GetString(1)), new InboxId(reader.GetString(2)),
                 new ChannelKind(reader.GetString(3)), Defined((ChannelDispatchState)reader.GetInt16(4)), reader.GetInt32(5), reader.GetFieldValue<DateTimeOffset>(6),
-                reader.NullableInstant(7), reader.NullableText(8), reader.NullableText(9)), reader.GetInt64(10));
+                reader.NullableInstant(7), reader.NullableText(8), reader.NullableText(9))
+            {
+                RecoveryFingerprint = reader.NullableText(12),
+                UnconfirmedAttempts = reader.GetInt16(13),
+                ThreadReference = reader.NullableText(14),
+            }, reader.GetInt64(10));
         }
         catch (Exception error) when (error is ArgumentException or FormatException or InvalidCastException or InvalidOperationException)
         {

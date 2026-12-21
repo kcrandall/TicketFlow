@@ -21,12 +21,11 @@ public sealed class ChannelDispatchRetryException(string code, TimeSpan? retryAf
 /// <summary>
 /// Dispatches outgoing replies from the conversation outbox (consumer <see cref="ChannelsOptions.DispatchConsumer"/>). For every
 /// outgoing message of a change it keeps a <see cref="ChannelDispatch"/> record: <c>Sending</c> is written before the channel is
-/// called, so a redelivered entry that still finds <c>Sending</c> treats the earlier attempt as an unknown outcome (failed with
-/// <c>outcome-unknown</c>, never resent). Accepted submissions move the message to Sent with the provider id and record the email
-/// thread reference; retryable rejections throw <see cref="ChannelDispatchRetryException"/> so the outbox dispatcher retries at the later of its backoff and the provider's Retry-After
-/// (its exponential schedule is the retry schedule) until <see cref="ChannelsOptions.MaximumSendAttempts"/>, then the message
-/// fails (dead-letter); permanent rejections, unknown outcomes and channel-rule refusals (reply window closed, no recipient) fail
-/// it immediately. Delivery updates run as <see cref="ChannelsOptions.WorkerPrincipal"/>. Bodies are read through trusted store
+/// called. An interrupted or uncertain submission fails closed unless the original and current channel opt into
+/// <see cref="IRecoverableTicketChannel"/> with the same submission fingerprint. Only one additional possible submission is allowed.
+/// Acceptance is persisted before threading and delivery updates. Definite retryable rejections use the outbox backoff and any
+/// provider Retry-After up to <see cref="ChannelsOptions.MaximumSendAttempts"/>.
+/// Delivery updates run as <see cref="ChannelsOptions.WorkerPrincipal"/>. Bodies are read through trusted store
 /// access and never logged. Messages of inboxes whose kind has no registered channel are left to other dispatchers.
 /// </summary>
 public sealed partial class ChannelOutboundDispatcher : IConversationOutboxHandler
@@ -99,33 +98,30 @@ public sealed partial class ChannelOutboundDispatcher : IConversationOutboxHandl
         var stored = storedTask.Result;
         if (row is null || row.Direction != MessageDirection.Outgoing || stored is null)
             return;
-        var inbox = await inboxes.GetAsync(scope, stored.Conversation.Inbox, cancellationToken).ConfigureAwait(false);
-        if (inbox is null)
-            return;
-        var binding = inbox.Inbox.Channel;
-        var channel = registry.Find(binding.Kind);
-        if (channel is null)
+        var existing = await dispatches.GetAsync(scope, conversationId, messageId, cancellationToken).ConfigureAwait(false);
+        if (await CompleteFromEvidenceAsync(scope, row, existing, cancellationToken).ConfigureAwait(false))
             return;
 
-        var existing = await dispatches.GetAsync(scope, conversationId, messageId, cancellationToken).ConfigureAwait(false);
-        if (existing is { Dispatch.IsTerminal: true })
+        var attempts = existing?.Dispatch.Attempts ?? 0;
+        var unconfirmed = existing?.Dispatch.UnconfirmedAttempts ?? 0;
+        var recovering = existing?.Dispatch.State is ChannelDispatchState.Sending or ChannelDispatchState.RecoveryScheduled || unconfirmed > 0;
+        if (recovering && (existing!.Dispatch.RecoveryFingerprint is null || unconfirmed != 1 || attempts >= options.MaximumSendAttempts))
         {
-            await ApplyAsync(scope, existing.Dispatch, cancellationToken).ConfigureAwait(false);
+            await AbandonRecoveryAsync(scope, existing, cancellationToken).ConfigureAwait(false);
             return;
         }
-        if (existing is { Dispatch.State: ChannelDispatchState.Sending })
+
+        var inbox = await inboxes.GetAsync(scope, stored.Conversation.Inbox, cancellationToken).ConfigureAwait(false);
+        if (inbox?.Inbox.Channel is not { } binding || registry.Find(binding.Kind) is not { } channel)
         {
-            LogPreviousAttemptUnknown(logger, messageId, conversationId);
-            await FinishAsync(scope, existing, existing.Dispatch.Attempts, ChannelDispatchState.Unknown, null, "outcome-unknown", cancellationToken).ConfigureAwait(false);
+            if (existing is not null)
+                await RefuseRetryAsync(scope, existing, recovering, "channel-unavailable", cancellationToken).ConfigureAwait(false);
             return;
         }
-        if (row.Delivery.State != MessageDeliveryState.Pending)
-            return;
 
         var now = time.GetUtcNow();
-        if (existing is { Dispatch: { State: ChannelDispatchState.RetryScheduled, NextAttemptAt: { } due } scheduled } && due > now)
+        if (existing is { Dispatch: { NextAttemptAt: { } due } scheduled } && due > now)
             throw new ChannelDispatchRetryException(scheduled.Code ?? "retry-scheduled", due - now);
-        var attempts = existing?.Dispatch.Attempts ?? 0;
         var supportsThreading = channel.Capabilities.Has(ChannelFeatures.Threading);
         var eventsTask = conversationStore.ReadTimelineAsync(scope, conversationId, row.Sequence - 1, 1, includeNotes: false, cancellationToken);
         var stateTask = states.GetAsync(scope, conversationId, cancellationToken);
@@ -136,10 +132,14 @@ public sealed partial class ChannelOutboundDispatcher : IConversationOutboxHandl
             await Task.WhenAll(eventsTask, stateTask).ConfigureAwait(false);
         var events = await eventsTask.ConfigureAwait(false);
         if (events.Count != 1 || events[0].Event.Value is not MessageEvent { Direction: MessageDirection.Outgoing } outgoing || outgoing.Id != messageId)
+        {
+            if (existing is not null)
+                await RefuseRetryAsync(scope, existing, recovering, "message-unavailable", cancellationToken).ConfigureAwait(false);
             return;
+        }
 
         var state = await stateTask.ConfigureAwait(false);
-        var recipient = await RecipientAsync(scope, stored.Conversation, state?.State, channel, cancellationToken).ConfigureAwait(false);
+        var recipient = await RecipientAsync(scope, stored.Conversation, state?.State, channel, existing is not null, cancellationToken).ConfigureAwait(false);
         string? refusal = null;
         if (recipient is null)
             refusal = "no-recipient";
@@ -149,6 +149,11 @@ public sealed partial class ChannelOutboundDispatcher : IConversationOutboxHandl
             refusal = "attachments-unsupported";
         if (refusal is not null)
         {
+            if (existing is not null)
+            {
+                await RefuseRetryAsync(scope, existing, recovering, refusal, cancellationToken).ConfigureAwait(false);
+                return;
+            }
             var refused = new ChannelDispatch(conversationId, messageId, stored.Conversation.Inbox, binding.Kind, ChannelDispatchState.Refused, attempts, now, code: refusal);
             await WriteAndApplyAsync(scope, refused, existing?.Revision, cancellationToken).ConfigureAwait(false);
             return;
@@ -186,12 +191,41 @@ public sealed partial class ChannelOutboundDispatcher : IConversationOutboxHandl
             outgoing.Attachments, new ChannelThreadContext(state?.State.ExternalThreadId ?? stored.Conversation.ChannelThread?.ExternalThreadId, inReplyTo, chain, state?.State.Subject),
             state?.State.LastIncomingAt ?? stored.Conversation.LastIncomingAt);
 
+        var fingerprint = ChannelAuthorization.RecoveryFingerprint(channel, request);
+        if (recovering && !string.Equals(existing!.Dispatch.RecoveryFingerprint, fingerprint, StringComparison.Ordinal))
+        {
+            await AbandonRecoveryAsync(scope, existing, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        // Reserve the possible delivery before doing I/O. A process crash must consume that slot too.
         attempts++;
         var sending = new ChannelDispatch(conversationId, messageId, stored.Conversation.Inbox, binding.Kind, ChannelDispatchState.Sending, attempts, now,
-            code: existing?.Dispatch.Code);
+            code: existing?.Dispatch.Code) { RecoveryFingerprint = fingerprint, UnconfirmedAttempts = unconfirmed + 1 };
         var claimed = await dispatches.WriteAsync(scope, sending, existing?.Revision, cancellationToken).ConfigureAwait(false);
         if (claimed.Value is not StoreApplied<StoredChannelDispatch> { Value: var current })
             throw new InvalidOperationException("The dispatch record changed concurrently; the entry will be retried.");
+
+        if (existing is not null)
+        {
+            // Confirmations keyed by message need not touch the dispatch revision. Recheck both
+            // sources after reserving a retry, as late receipts can also supersede this claim.
+            var latestRow = conversationStore.GetMessageAsync(scope, conversationId, messageId, cancellationToken);
+            var latestDispatch = dispatches.GetAsync(scope, conversationId, messageId, cancellationToken);
+            var latestRecipient = RecipientAsync(scope, stored.Conversation, state?.State, channel, true, cancellationToken);
+            await Task.WhenAll(latestRow, latestDispatch, latestRecipient).ConfigureAwait(false);
+            if (latestRow.Result is null || await CompleteFromEvidenceAsync(scope, latestRow.Result, latestDispatch.Result, cancellationToken).ConfigureAwait(false))
+                return;
+            if (latestDispatch.Result?.Revision != current.Revision)
+                throw new InvalidOperationException("The retry reservation changed concurrently.");
+            if (latestRecipient.Result != request.Recipient)
+            {
+                await RefuseRetryAsync(scope, current, recovering, "no-recipient", cancellationToken).ConfigureAwait(false);
+                return;
+            }
+        }
+        if (recovering)
+            LogResumingAttempt(logger, messageId, conversationId, attempts);
 
         ChannelSendResult result;
         try
@@ -204,59 +238,163 @@ public sealed partial class ChannelOutboundDispatcher : IConversationOutboxHandl
             result = new ChannelSendRejected("channel-error", retryable: true);
         }
 
+        // The provider may have answered just as the worker stopped. Persist its decision independently
+        // of shutdown. The outbox can finish threading and delivery updates after the lease expires.
+        using var commit = new CancellationTokenSource(TimeSpan.FromSeconds(5), time);
+        ChannelDispatch? outcome = null;
         switch (result)
         {
             case ChannelSendAccepted accepted:
-                if ((supportsThreading || accepted.ThreadReference is not null)
-                    && ChannelText.NormalizeReference(accepted.ThreadReference ?? accepted.ExternalMessageId) is { } reference)
-                    await threads.AddAsync(scope, stored.Conversation.Inbox, conversationId, [new ChannelMessageReference(reference, MessageDirection.Outgoing, messageId)],
-                        time.GetUtcNow(), cancellationToken).ConfigureAwait(false);
-                await FinishAsync(scope, current, attempts, ChannelDispatchState.Accepted, accepted.ExternalMessageId, null, cancellationToken).ConfigureAwait(false);
+                var receipt = new ChannelDispatch(conversationId, messageId, sending.Inbox, binding.Kind, ChannelDispatchState.Accepted, attempts,
+                    time.GetUtcNow(), externalMessageId: accepted.ExternalMessageId)
+                {
+                    ThreadReference = ChannelText.NormalizeReference(accepted.ThreadReference ?? (supportsThreading ? accepted.ExternalMessageId : null)),
+                };
+                outcome = await RecordAcceptanceAsync(scope, current, receipt, commit.Token).ConfigureAwait(false);
                 break;
             case ChannelSendRejected { Retryable: true } rejected when attempts < options.MaximumSendAttempts:
-                var retry = new ChannelDispatch(conversationId, messageId, stored.Conversation.Inbox, binding.Kind, ChannelDispatchState.RetryScheduled, attempts,
-                    time.GetUtcNow(), time.GetUtcNow() + (rejected.RetryAfter ?? TimeSpan.Zero), code: rejected.Code);
-                if (await dispatches.WriteAsync(scope, retry, current.Revision, cancellationToken).ConfigureAwait(false) is { Value: not StoreApplied<StoredChannelDispatch> })
-                    throw new InvalidOperationException("The dispatch record changed concurrently; the entry will be retried.");
+                await ScheduleAsync(scope, current, unconfirmed, rejected.Code, rejected.RetryAfter, commit.Token).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
                 throw new ChannelDispatchRetryException(rejected.Code, rejected.RetryAfter);
             case ChannelSendRejected rejected:
                 LogChannelRejected(logger, binding.Kind, messageId, rejected.Code, attempts);
-                await FinishAsync(scope, current, attempts, ChannelDispatchState.Rejected, null, rejected.Code, cancellationToken).ConfigureAwait(false);
+                outcome = await RecordFailureAsync(scope, current, recovering ? ChannelDispatchState.Unknown : ChannelDispatchState.Rejected,
+                    recovering ? "outcome-unknown" : rejected.Code, commit.Token).ConfigureAwait(false);
                 break;
+            case ChannelSendUnknown unknown when fingerprint is not null && unconfirmed == 0 && attempts < options.MaximumSendAttempts:
+                await ScheduleAsync(scope, current, sending.UnconfirmedAttempts, unknown.Code, null, commit.Token).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                throw new ChannelDispatchRetryException(unknown.Code);
             case ChannelSendUnknown unknown:
                 LogChannelUnknown(logger, binding.Kind, messageId);
-                await FinishAsync(scope, current, attempts, ChannelDispatchState.Unknown, null, unknown.Code, cancellationToken).ConfigureAwait(false);
+                outcome = await RecordFailureAsync(scope, current, ChannelDispatchState.Unknown, unknown.Code, commit.Token).ConfigureAwait(false);
                 break;
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        await ApplyAsync(scope, outcome ?? throw new InvalidOperationException("The channel returned no submission outcome."), cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<bool> CompleteFromEvidenceAsync(TicketScope scope, StoredMessage row, StoredChannelDispatch? existing, CancellationToken cancellationToken)
+    {
+        if (existing is null)
+            return row.Delivery.State != MessageDeliveryState.Pending;
+        var prior = existing.Dispatch;
+        if (prior.State == ChannelDispatchState.Accepted)
+            await ApplyAsync(scope, prior, cancellationToken).ConfigureAwait(false);
+        else if (row.Delivery.State is MessageDeliveryState.Sent or MessageDeliveryState.Delivered or MessageDeliveryState.Read)
+        {
+            var confirmed = new ChannelDispatch(row.Conversation, row.Message, prior.Inbox, prior.Channel, ChannelDispatchState.Accepted,
+                prior.Attempts, time.GetUtcNow(), externalMessageId: row.ExternalId);
+            await RecordAcceptanceAsync(scope, existing, confirmed, cancellationToken).ConfigureAwait(false);
+        }
+        else if (row.Delivery.State == MessageDeliveryState.Failed)
+        {
+            if (!prior.IsTerminal)
+                await RecordFailureAsync(scope, existing, ChannelDispatchState.Unknown, row.Delivery.FailureCode ?? "failed", cancellationToken).ConfigureAwait(false);
+        }
+        else if (prior.IsTerminal)
+            await ApplyAsync(scope, prior, cancellationToken).ConfigureAwait(false);
+        else
+            return false;
+        return true;
+    }
+
+    private async Task<ChannelDispatch> RecordAcceptanceAsync(TicketScope scope, StoredChannelDispatch current, ChannelDispatch receipt, CancellationToken cancellationToken)
+    {
+        // An older worker may receive its acknowledgment after another worker reclaimed the lease.
+        // Its receipt supersedes a pending retry only for the same provider, recipient and content.
+        var fingerprint = current.Dispatch.RecoveryFingerprint;
+        while (true)
+        {
+            var write = await dispatches.WriteAsync(scope, receipt, current.Revision, cancellationToken).ConfigureAwait(false);
+            if (write.Value is StoreApplied<StoredChannelDispatch>)
+                return receipt;
+            if (write.Value is not StoreConflict || fingerprint is null)
+                throw new InvalidOperationException("The dispatch receipt could not be recorded.");
+            var latest = await dispatches.GetAsync(scope, receipt.Conversation, receipt.Message, cancellationToken).ConfigureAwait(false);
+            if (latest is { Dispatch.State: ChannelDispatchState.Accepted })
+                return latest.Dispatch;
+            if (latest is null || latest.Revision <= current.Revision || latest.Dispatch.IsTerminal
+                || !string.Equals(fingerprint, latest.Dispatch.RecoveryFingerprint, StringComparison.Ordinal))
+                throw new InvalidOperationException("The dispatch changed before the receipt could be recorded.");
+            current = latest;
+            receipt = new ChannelDispatch(receipt.Conversation, receipt.Message, receipt.Inbox, receipt.Channel, ChannelDispatchState.Accepted,
+                latest.Dispatch.Attempts, time.GetUtcNow(), externalMessageId: receipt.ExternalMessageId) { ThreadReference = receipt.ThreadReference };
         }
     }
 
-    private async Task FinishAsync(TicketScope scope, StoredChannelDispatch current, int attempts, ChannelDispatchState state, string? externalId, string? code, CancellationToken cancellationToken)
+    private Task ScheduleAsync(TicketScope scope, StoredChannelDispatch current, int unconfirmed, string code, TimeSpan? delay, CancellationToken cancellationToken)
     {
-        var dispatch = new ChannelDispatch(current.Dispatch.Conversation, current.Dispatch.Message, current.Dispatch.Inbox, current.Dispatch.Channel, state, attempts,
-            time.GetUtcNow(), externalMessageId: externalId, code: code);
-        await WriteAndApplyAsync(scope, dispatch, current.Revision, cancellationToken).ConfigureAwait(false);
+        var send = current.Dispatch;
+        var now = time.GetUtcNow();
+        var state = unconfirmed > 0 ? ChannelDispatchState.RecoveryScheduled : ChannelDispatchState.RetryScheduled;
+        var retry = new ChannelDispatch(send.Conversation, send.Message, send.Inbox, send.Channel, state, send.Attempts,
+            now, now + (delay ?? TimeSpan.Zero), code: code)
+        {
+            RecoveryFingerprint = unconfirmed > 0 ? send.RecoveryFingerprint : null,
+            UnconfirmedAttempts = unconfirmed,
+        };
+        return WriteAsync(scope, retry, current.Revision, cancellationToken);
+    }
+
+    private async Task AbandonRecoveryAsync(TicketScope scope, StoredChannelDispatch current, CancellationToken cancellationToken)
+    {
+        LogPreviousAttemptUnknown(logger, current.Dispatch.Message, current.Dispatch.Conversation);
+        await RefuseRetryAsync(scope, current, true, "outcome-unknown", cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task RefuseRetryAsync(TicketScope scope, StoredChannelDispatch current, bool uncertain, string code, CancellationToken cancellationToken)
+    {
+        var outcome = await RecordFailureAsync(scope, current, uncertain ? ChannelDispatchState.Unknown : ChannelDispatchState.Refused,
+            uncertain ? "outcome-unknown" : code, cancellationToken).ConfigureAwait(false);
+        await ApplyAsync(scope, outcome, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<ChannelDispatch> RecordFailureAsync(TicketScope scope, StoredChannelDispatch current, ChannelDispatchState state, string code, CancellationToken cancellationToken)
+    {
+        var send = current.Dispatch;
+        var dispatch = new ChannelDispatch(send.Conversation, send.Message, send.Inbox, send.Channel, state, send.Attempts, time.GetUtcNow(), code: code);
+        await WriteAsync(scope, dispatch, current.Revision, cancellationToken).ConfigureAwait(false);
+        return dispatch;
     }
 
     private async Task WriteAndApplyAsync(TicketScope scope, ChannelDispatch dispatch, long? expectedRevision, CancellationToken cancellationToken)
     {
+        await WriteAsync(scope, dispatch, expectedRevision, cancellationToken).ConfigureAwait(false);
+        await ApplyAsync(scope, dispatch, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task WriteAsync(TicketScope scope, ChannelDispatch dispatch, long? expectedRevision, CancellationToken cancellationToken)
+    {
         if (await dispatches.WriteAsync(scope, dispatch, expectedRevision, cancellationToken).ConfigureAwait(false) is { Value: not StoreApplied<StoredChannelDispatch> })
             throw new InvalidOperationException("The dispatch record changed concurrently; the entry will be retried.");
-        await ApplyAsync(scope, dispatch, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Mirrors a terminal dispatch into the message delivery state (idempotent: E5 replays repeated or stale updates).</summary>
     private async Task ApplyAsync(TicketScope scope, ChannelDispatch dispatch, CancellationToken cancellationToken)
     {
+        if (dispatch is { State: ChannelDispatchState.Accepted, ThreadReference: { } reference })
+            await threads.AddAsync(scope, dispatch.Inbox, dispatch.Conversation, [new ChannelMessageReference(reference, MessageDirection.Outgoing, dispatch.Message)],
+                dispatch.UpdatedAt, cancellationToken).ConfigureAwait(false);
         var worker = workers.Resolve(scope);
         var update = dispatch.State == ChannelDispatchState.Accepted
             ? DeliveryStatusUpdate.ByMessage(dispatch.Conversation, dispatch.Message, MessageDeliveryState.Sent, providerMessageId: dispatch.ExternalMessageId)
-            : DeliveryStatusUpdate.ByMessage(dispatch.Conversation, dispatch.Message, MessageDeliveryState.Failed, dispatch.Code ?? "failed");
+            : DeliveryStatusUpdate.ByMessage(dispatch.Conversation, dispatch.Message, MessageDeliveryState.Failed, dispatch.Code ?? "failed") with { OnlyIfPending = true };
         var result = await conversations.UpdateDeliveryStatusAsync(worker, update, cancellationToken).ConfigureAwait(false);
         if (result.Value is ConversationRefused { Reason: ConversationRefusal.Invalid } && update.ProviderMessageId is not null)
             result = await conversations.UpdateDeliveryStatusAsync(worker, DeliveryStatusUpdate.ByMessage(dispatch.Conversation, dispatch.Message, MessageDeliveryState.Sent),
                 cancellationToken).ConfigureAwait(false);
         switch (result)
         {
+            case ConversationApplied { Replayed: true } when update.OnlyIfPending:
+                // A provider confirmation can win the delivery revision while a submission is in flight.
+                var row = await conversationStore.GetMessageAsync(scope, dispatch.Conversation, dispatch.Message, cancellationToken).ConfigureAwait(false);
+                if (row?.Delivery.State is MessageDeliveryState.Sent or MessageDeliveryState.Delivered or MessageDeliveryState.Read)
+                {
+                    var latest = await dispatches.GetAsync(scope, dispatch.Conversation, dispatch.Message, cancellationToken).ConfigureAwait(false);
+                    await CompleteFromEvidenceAsync(scope, row, latest, cancellationToken).ConfigureAwait(false);
+                }
+                return;
             case ConversationApplied:
             case ConversationNotFound:
                 return;
@@ -272,6 +410,9 @@ public sealed partial class ChannelOutboundDispatcher : IConversationOutboxHandl
         }
     }
 
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Resuming unconfirmed message {Message} in conversation {Conversation} with its original idempotency key on attempt {Attempt}.")]
+    private static partial void LogResumingAttempt(ILogger logger, MessageId message, ConversationId conversation, int attempt);
+
     [LoggerMessage(Level = LogLevel.Warning, Message = "A previous send attempt for message {Message} in conversation {Conversation} ended without an outcome; it is not retried.")]
     private static partial void LogPreviousAttemptUnknown(ILogger logger, MessageId message, ConversationId conversation);
 
@@ -284,13 +425,19 @@ public sealed partial class ChannelOutboundDispatcher : IConversationOutboxHandl
     [LoggerMessage(Level = LogLevel.Warning, Message = "The delivery update for message {Message} was refused as invalid.")]
     private static partial void LogDeliveryUpdateRefused(ILogger logger, MessageId message);
 
-    private async Task<ChannelRecipient?> RecipientAsync(TicketScope scope, Conversation conversation, ChannelConversationState? state, ITicketChannel channel, CancellationToken cancellationToken)
+    private async Task<ChannelRecipient?> RecipientAsync(TicketScope scope, Conversation conversation, ChannelConversationState? state, ITicketChannel channel, bool retrying, CancellationToken cancellationToken)
     {
         var contact = await contacts.GetAsync(scope, conversation.Contact, cancellationToken).ConfigureAwait(false);
-        if (contact is null || contact.Contact.Blocked)
+        if (contact is null || contact.Contact.Blocked || contact.Contact.MergedInto is not null)
+            return null;
+        if (retrying && state?.Contact is { } original && original != contact.Contact.Id)
             return null;
         if (state is not null && channel.RecipientKinds.Contains(state.Recipient.Kind))
+        {
+            if (retrying && !contact.Contact.Identities.Any(identity => ChannelRecipient.From(identity.Address) == state.Recipient))
+                return null;
             return state.Recipient;
+        }
         for (var k = 0; k < channel.RecipientKinds.Count; k++)
         {
             var kind = channel.RecipientKinds[k];

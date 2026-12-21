@@ -4,6 +4,9 @@ Epic: [E5 — Conversations and timeline](../PLAN.md)
 
 Status: **Completed**
 
+December 2026 follow-up completed. The service evaluates `DeliveryStatusUpdate.OnlyIfPending` on
+every write attempt to preserve confirmations during concurrent outbox failure updates.
+
 ## Goal
 
 `IConversationService`: start, incoming message (idempotent), reply (pending outbound message + outbox dispatch entry), note,

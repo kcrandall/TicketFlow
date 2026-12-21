@@ -122,23 +122,82 @@ public sealed class PostgresChannelStoreTests
     }
 
     [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task ShutdownAfterDefiniteRejectionPreservesTheOutcomeAndRetryAfter(bool retryable)
+    {
+        await using var database = await Database.CreateAsync();
+        using var stop = new CancellationTokenSource();
+        var email = new FakeChannel(new ChannelKind("email"), new ChannelCapabilities(ChannelFeatures.Threading), ContactIdentityKind.Email)
+            { RecoveryScope = "provider-v1" };
+        email.Then(_ =>
+        {
+            stop.Cancel();
+            return new ChannelSendRejected("unavailable", retryable, TimeSpan.FromMinutes(10));
+        });
+        await using var host = await CreatePostgresHostAsync(database, email);
+        var inbound = ChannelHost.Is<InboundRecorded>((await host.Pipeline.ReceiveAsync(host.Worker, host.Email("<root@x>"))).Value);
+        await host.DispatchAsync();
+        var reply = ChannelHost.Is<ConversationApplied>((await host.Replies.ReplyAsync(host.Agent, inbound.Conversation, new OutgoingMessageDraft("On it"))).Value);
+        var messageId = reply.Events.Select(item => item.Event.Value).OfType<MessageEvent>().Single().Id;
+        await Assert.ThrowsAsync<OperationCanceledException>(() => host.Outbox.RunOnceAsync(stop.Token));
+        var durable = (await database.Competing.GetAsync(host.Scope, inbound.Conversation, messageId))!.Dispatch;
+        Assert.AreEqual(retryable ? ChannelDispatchState.RetryScheduled : ChannelDispatchState.Rejected, durable.State);
+        Assert.AreEqual(0, durable.UnconfirmedAttempts);
+        host.Clock.Advance(TimeSpan.FromMinutes(2));
+        await host.DispatchAsync();
+        Assert.AreEqual(1, email.Requests.Count);
+        host.Clock.Advance(TimeSpan.FromMinutes(10));
+        await host.DispatchAsync();
+        Assert.AreEqual(retryable ? 2 : 1, email.Requests.Count);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task NewWorkerResumesOnlyUnconfirmedSends(bool confirmed)
+    {
+        await using var database = await Database.CreateAsync();
+        using var stop = new CancellationTokenSource();
+        var email = new FakeChannel(new ChannelKind("email"), new ChannelCapabilities(ChannelFeatures.Threading), ContactIdentityKind.Email)
+            { RecoveryScope = "provider-v1" };
+        email.Then(_ =>
+        {
+            stop.Cancel();
+            if (!confirmed)
+                throw new OperationCanceledException(stop.Token);
+            return new ChannelSendAccepted("queued", "<reply@x>");
+        }).Then(new ChannelSendAccepted("queued", "<reply@x>"));
+        await using var host = await CreatePostgresHostAsync(database, email);
+        var inbound = ChannelHost.Is<InboundRecorded>((await host.Pipeline.ReceiveAsync(host.Worker, host.Email("<root@x>"))).Value);
+        await host.DispatchAsync();
+        var reply = ChannelHost.Is<ConversationApplied>((await host.Replies.ReplyAsync(host.Agent, inbound.Conversation, new OutgoingMessageDraft("On it"))).Value);
+        var messageId = reply.Events.Select(item => item.Event.Value).OfType<MessageEvent>().Single().Id;
+        await Assert.ThrowsAsync<OperationCanceledException>(() => host.Outbox.RunOnceAsync(stop.Token));
+        var durable = (await database.Competing.GetAsync(host.Scope, inbound.Conversation, messageId))!.Dispatch;
+        Assert.AreEqual(confirmed ? ChannelDispatchState.Accepted : ChannelDispatchState.Sending, durable.State);
+
+        host.Clock.Advance(TimeSpan.FromMinutes(2));
+        await using var next = host.Provider.CreateAsyncScope();
+        await next.ServiceProvider.GetRequiredService<ConversationOutboxDispatcher>().RunOnceAsync();
+        Assert.AreEqual(confirmed ? 1 : 2, email.Requests.Count);
+        Assert.AreEqual(email.Requests[0].IdempotencyKey, email.Requests[^1].IdempotencyKey);
+        var receipt = (await database.Competing.GetAsync(host.Scope, inbound.Conversation, messageId))!.Dispatch;
+        Assert.AreEqual(ChannelDispatchState.Accepted, receipt.State);
+        Assert.AreEqual("queued", receipt.ExternalMessageId);
+        Assert.AreEqual(1, (await database.Competing.ListAsync(host.Scope, inbound.Conversation)).Count(item => item.Reference.Reference == "reply@x"));
+        var timeline = ChannelHost.Is<TimelinePage>((await host.Conversations.ReadTimelineAsync(host.Owner, inbound.Conversation)).Value);
+        var sent = timeline.Events.Select(item => item.Event.Event.Value).OfType<MessageEvent>().Single(message => message.Id == messageId);
+        Assert.AreEqual(MessageDeliveryState.Sent, sent.Delivery.State);
+    }
+
+    [TestMethod]
     public async Task PostgresRoundTripFromInboundToDeliveryStatus()
     {
         await using var database = await Database.CreateAsync();
-        var source = database.Storage.First;
         var email = new FakeChannel(new ChannelKind("email"), new ChannelCapabilities(ChannelFeatures.Threading | ChannelFeatures.DeliveryReceipts), ContactIdentityKind.Email)
             .Then(new ChannelSendAccepted("provider-1", "<out-1@ticketflow.example>"));
-        await using var host = await ChannelHost.CreateAsync(
-            services => services.AddSingleton<ITicketChannel>(email),
-            builder => builder.AddPostgresAccessStores(source).AddPostgresWorkspaceStores(source).AddPostgresContactStores(source)
-                .AddPostgresConversationStores(source).AddPostgresChannelStores(source),
-            initialize: async provider =>
-            {
-                await new PostgresAccessStore(source).InitializeAsync();
-                await new PostgresWorkspaceStore(source).InitializeAsync();
-                await new PostgresContactStore(source).InitializeAsync();
-                await new PostgresConversationStore(source).InitializeAsync();
-            });
+        await using var host = await CreatePostgresHostAsync(database, email);
 
         var inbound = await host.Pipeline.ReceiveAsync(host.Worker, host.Email("<root@x>", subject: "Order 42"));
         var recorded = ChannelHost.Is<InboundRecorded>(inbound.Value);
@@ -159,5 +218,21 @@ public sealed class PostgresChannelStoreTests
         var sent = timeline.Events.Select(item => item.Event.Event.Value).OfType<MessageEvent>().Single(message => message.Id == messageId);
         Assert.AreEqual(MessageDeliveryState.Read, sent.Delivery.State);
         Assert.AreEqual("provider-1", sent.ExternalId);
+    }
+
+    private static Task<ChannelHost> CreatePostgresHostAsync(Database database, ITicketChannel email)
+    {
+        var source = database.Storage.First;
+        return ChannelHost.CreateAsync(
+            services => services.AddSingleton(email),
+            builder => builder.AddPostgresAccessStores(source).AddPostgresWorkspaceStores(source).AddPostgresContactStores(source)
+                .AddPostgresConversationStores(source).AddPostgresChannelStores(source),
+            initialize: async provider =>
+            {
+                await new PostgresAccessStore(source).InitializeAsync();
+                await new PostgresWorkspaceStore(source).InitializeAsync();
+                await new PostgresContactStore(source).InitializeAsync();
+                await new PostgresConversationStore(source).InitializeAsync();
+            });
     }
 }

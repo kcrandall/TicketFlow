@@ -203,15 +203,20 @@ public static class ChannelStoreContract
     {
         var scope = TestScopes.Create(workspaceId: "dispatches");
         var at = new DateTimeOffset(2026, 3, 1, 0, 0, 0, TimeSpan.Zero);
-        var sending = new ChannelDispatch(new ConversationId("c-1"), new MessageId("m-1"), new InboxId("inbox-1"), Email, ChannelDispatchState.Sending, 1, at);
+        var sending = new ChannelDispatch(new ConversationId("c-1"), new MessageId("m-1"), new InboxId("inbox-1"), Email, ChannelDispatchState.Sending, 1, at)
+            { RecoveryFingerprint = new string('a', 64), UnconfirmedAttempts = 1 };
         Assert.AreEqual(1, Applied(await store.WriteAsync(scope, sending, null)).Revision);
+        Assert.AreEqual(sending, (await competing.GetAsync(scope, sending.Conversation, sending.Message))!.Dispatch);
         Assert.AreEqual(1L, Is<StoreConflict>((await competing.WriteAsync(scope, sending, null)).Value).CurrentRevision);
-        var retry = new ChannelDispatch(sending.Conversation, sending.Message, sending.Inbox, Email, ChannelDispatchState.RetryScheduled, 1, at, at.AddSeconds(30), code: "rate-limited");
+        var retry = new ChannelDispatch(sending.Conversation, sending.Message, sending.Inbox, Email, ChannelDispatchState.RecoveryScheduled, 1, at, at.AddSeconds(30), code: "outcome-unknown")
+            { RecoveryFingerprint = sending.RecoveryFingerprint, UnconfirmedAttempts = 1 };
         Assert.AreEqual(2, Applied(await competing.WriteAsync(scope, retry, 1)).Revision);
+        Assert.AreEqual(retry, (await store.GetAsync(scope, sending.Conversation, sending.Message))!.Dispatch);
         Assert.IsInstanceOfType<StoreConflict>((await store.WriteAsync(scope, retry, 1)).Value);
         Assert.IsInstanceOfType<StoreConflict>((await store.WriteAsync(scope,
             new ChannelDispatch(sending.Conversation, sending.Message, new InboxId("inbox-2"), Email, ChannelDispatchState.Accepted, 2, at), 2)).Value);
-        var accepted = new ChannelDispatch(sending.Conversation, sending.Message, sending.Inbox, Email, ChannelDispatchState.Accepted, 2, at.AddMinutes(1), externalMessageId: "provider-1");
+        var accepted = new ChannelDispatch(sending.Conversation, sending.Message, sending.Inbox, Email, ChannelDispatchState.Accepted, 2, at.AddMinutes(1), externalMessageId: "provider-1")
+            { ThreadReference = "reply@x" };
         Applied(await store.WriteAsync(scope, accepted, 2));
         Assert.IsInstanceOfType<StoreNotFound>((await store.WriteAsync(scope,
             new ChannelDispatch(sending.Conversation, new MessageId("m-missing"), sending.Inbox, Email, ChannelDispatchState.Sending, 1, at), 1)).Value);

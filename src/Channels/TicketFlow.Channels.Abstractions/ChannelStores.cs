@@ -114,7 +114,7 @@ public enum ChannelDispatchState
     /// <summary>A send attempt started; finding it again means the previous attempt's outcome is unknown.</summary>
     Sending = 1,
 
-    /// <summary>A retryable rejection; the next attempt is due at <see cref="ChannelDispatch.NextAttemptAt"/>.</summary>
+    /// <summary>A definite retryable rejection. The next attempt is due at <see cref="ChannelDispatch.NextAttemptAt"/>.</summary>
     RetryScheduled = 2,
 
     Accepted = 3,
@@ -127,6 +127,9 @@ public enum ChannelDispatchState
 
     /// <summary>Not sent by channel rules (reply window closed, no recipient, unsupported content).</summary>
     Refused = 6,
+
+    /// <summary>A possible submission is outstanding. Older readers must never treat this as an ordinary retry.</summary>
+    RecoveryScheduled = 7,
 }
 
 /// <summary>Dispatch progress of one outgoing message. <see cref="Code"/> is the last failure code token.</summary>
@@ -143,8 +146,8 @@ public sealed record ChannelDispatch
             throw new ArgumentOutOfRangeException(nameof(state));
         ArgumentOutOfRangeException.ThrowIfNegative(attempts);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(attempts, 1000);
-        if ((state == ChannelDispatchState.RetryScheduled) != nextAttemptAt.HasValue)
-            throw new ArgumentException("Exactly retry-scheduled dispatches carry a next attempt time.", nameof(nextAttemptAt));
+        if ((state is ChannelDispatchState.RetryScheduled or ChannelDispatchState.RecoveryScheduled) != nextAttemptAt.HasValue)
+            throw new ArgumentException("Exactly scheduled dispatches carry a next attempt time.", nameof(nextAttemptAt));
         Conversation = conversation;
         Message = message;
         Inbox = inbox;
@@ -167,6 +170,28 @@ public sealed record ChannelDispatch
     public DateTimeOffset? NextAttemptAt { get; }
     public string? ExternalMessageId { get; }
     public string? Code { get; }
+
+    /// <summary>Digest of the original submission route and key. Absent on legacy and non-recoverable sends.</summary>
+    public string? RecoveryFingerprint
+    {
+        get;
+        init => field = value is null || (value.Length == 64 && value.All(char.IsAsciiHexDigit))
+            ? value : throw new ArgumentException("A SHA-256 hex digest is required.", nameof(value));
+    }
+
+    /// <summary>Potentially accepted submissions, including an in-flight attempt. Definite rejections do not count.</summary>
+    public int UnconfirmedAttempts
+    {
+        get;
+        init => field = value is >= 0 and <= 2 ? value : throw new ArgumentOutOfRangeException(nameof(value));
+    }
+
+    /// <summary>Outgoing reference saved with acceptance so threading can be repaired without contacting the provider.</summary>
+    public string? ThreadReference
+    {
+        get;
+        init => field = ChannelText.OptionalText(value, ChannelText.MaximumExternalIdLength, nameof(value));
+    }
 
     public bool IsTerminal => State is ChannelDispatchState.Accepted or ChannelDispatchState.Rejected or ChannelDispatchState.Unknown or ChannelDispatchState.Refused;
 
@@ -278,6 +303,8 @@ public interface IChannelThreadStore
 /// <summary>
 /// Dispatch records keyed by (scope, conversation, message). Contract: scope-confined; <see cref="WriteAsync"/> creates at revision 1
 /// (conflict when present) or compare-and-sets (not found when absent); the inbox and channel of a record never change.
+/// Implementations must round-trip the entire record, including recovery metadata and the thread reference, and reject
+/// unrecognized states. Never downgrade <see cref="ChannelDispatchState.RecoveryScheduled"/> to an ordinary retry.
 /// </summary>
 public interface IChannelDispatchStore
 {

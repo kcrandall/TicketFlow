@@ -31,6 +31,13 @@ public sealed class InMemoryConversationStoreTests
     public Task ListAndFilterContract() => ConversationStoreContract.VerifyListAndFiltersAsync(new InMemoryConversationStore());
 
     [TestMethod]
+    public Task ThreadContract()
+    {
+        var store = new InMemoryConversationStore();
+        return ConversationStoreContract.VerifyThreadsAsync(store, store);
+    }
+
+    [TestMethod]
     public Task DeleteContract()
     {
         var store = new InMemoryConversationStore();

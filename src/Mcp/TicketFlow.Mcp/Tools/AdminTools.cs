@@ -124,7 +124,8 @@ public sealed class AdminTools(TicketFlowToolContext context)
 
     private static InboxOutput Inbox(StoredInbox stored) => new(stored.Inbox.Id.Value, stored.Inbox.Name,
         new ChannelBindingOutput(stored.Inbox.Channel.Kind.Value, stored.Inbox.Channel.ConfigurationId), stored.Inbox.Calendar?.Value, stored.Inbox.SlaPolicy?.Value,
-        stored.Inbox.RoutingPolicy?.Value, stored.Inbox.Enabled, stored.Revision);
+        stored.Inbox.RoutingPolicy?.Value, stored.Inbox.Enabled, stored.Revision,
+        stored.Inbox.Threading.LockToSingleConversation, (long)stored.Inbox.Threading.ResolvedGracePeriod.TotalSeconds);
 
     private static TeamOutput Team(StoredTeam stored) => new(stored.Team.Id.Value, stored.Team.Name, stored.Team.Description,
         [.. stored.Team.Members.Select(member => member.Value).Order(StringComparer.Ordinal)], stored.Revision);

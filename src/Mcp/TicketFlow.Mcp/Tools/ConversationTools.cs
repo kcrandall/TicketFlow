@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
+using TicketFlow.Channels;
 using TicketFlow.Conversations;
 using TicketFlow.Core;
 
@@ -110,9 +111,14 @@ public sealed class ConversationTools(TicketFlowToolContext context)
         [Description(RevisionHelp)] long? expectedRevision = null,
         [Description(WorkspaceHelp)] string? workspace = null,
         CancellationToken cancellationToken = default) =>
-        context.RunAsync(workspace, async principal => ToolViews.Map(await Service.ReplyAsync(principal, new ConversationId(conversationId),
-            new OutgoingMessageDraft(body, contentType is null ? MessageContentType.PlainText : TicketFlowToolJson.Parse<MessageContentType>(contentType, nameof(contentType))),
-            expectedRevision, cancellationToken)), cancellationToken);
+        context.RunAsync(workspace, async principal =>
+        {
+            var id = new ConversationId(conversationId);
+            var draft = new OutgoingMessageDraft(body, contentType is null ? MessageContentType.PlainText : TicketFlowToolJson.Parse<MessageContentType>(contentType, nameof(contentType)));
+            return ToolViews.Map(context.OptionalService<IChannelReplyService>() is { } replies
+                ? (await replies.ReplyAsync(principal, id, draft, expectedRevision, cancellationToken)).ToCommandResult()
+                : await Service.ReplyAsync(principal, id, draft, expectedRevision, cancellationToken));
+        }, cancellationToken);
 
     [McpServerTool(Name = "conversations_add_note", Title = "Add private note", Destructive = false, Idempotent = false, UseStructuredContent = true, OutputSchemaType = typeof(ConversationCommandOutput))]
     [Description("Adds a private note (visible to agents with note:read, never to the contact).")]

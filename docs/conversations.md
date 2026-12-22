@@ -35,6 +35,9 @@ await new PostgresConversationStore(dataSource).InitializeAsync();   // explicit
 - **SLA markers**: `WaitingSince` is the oldest incoming message not yet answered (set by an incoming message when empty; cleared
   by an outgoing reply, resolve or close), `FirstReplyAt` the first outgoing reply, plus `LastIncomingAt` and `LastOutgoingAt`.
   Policies, calendars and breach evaluation belong to E9.
+- **ResolvedAt** is set on the change to resolved, kept when closed and cleared when the conversation becomes active again.
+- **Threads**: `ListThreadAsync` pages the conversations on the same channel thread, inbox and contact that the principal may read.
+  Channels with one endless thread per customer use it for history ([single-thread-channels.md](single-thread-channels.md)).
 - **Attributes**: workspace-scoped `ConversationAttributeDefinition(key, type, sensitive, displayName)` (text, number, boolean,
   date, list; type immutable; ≤ 256 per workspace). Values are the `ConversationAttributeValue` union and must match their
   definition.

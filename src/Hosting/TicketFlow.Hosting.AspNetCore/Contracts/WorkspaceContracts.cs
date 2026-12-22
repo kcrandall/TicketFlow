@@ -18,9 +18,18 @@ public sealed record InboxResponse(
     bool Enabled,
     string? GreetingMessage,
     string? AwayMessage,
-    long Revision);
+    long Revision,
+    bool LockToSingleConversation,
+    long ResolvedGraceSeconds,
+    IReadOnlyList<string> CarryOver);
 
-/// <summary>Creates (<see cref="Id"/> generated when omitted) or replaces an inbox.</summary>
+/// <summary>
+/// Creates (<see cref="Id"/> generated when omitted) or replaces an inbox. The thread settings apply to channels with one endless
+/// thread per customer: <see cref="LockToSingleConversation"/> reopens the resolved conversation instead of starting a new one,
+/// <see cref="ResolvedGraceSeconds"/> (0-2592000) still reopens shortly after resolution when unlocked, and <see cref="CarryOver"/>
+/// copies <c>assignee</c>, <c>team</c>, <c>labels</c> or <c>priority</c> to the new conversation. An omitted thread setting keeps the
+/// stored value on replacement and uses the default (locked, 0, none) on creation.
+/// </summary>
 public sealed record InboxRequest(
     string Name,
     ChannelBindingModel Channel,
@@ -30,7 +39,10 @@ public sealed record InboxRequest(
     bool Enabled = true,
     string? GreetingMessage = null,
     string? AwayMessage = null,
-    string? Id = null);
+    string? Id = null,
+    bool? LockToSingleConversation = null,
+    long? ResolvedGraceSeconds = null,
+    IReadOnlyList<string>? CarryOver = null);
 
 /// <summary>Grants <see cref="UserId"/> the <see cref="Role"/> (default <c>agent</c>) on the inbox.</summary>
 public sealed record InboxAgentRequest(string UserId, string? Role = null);

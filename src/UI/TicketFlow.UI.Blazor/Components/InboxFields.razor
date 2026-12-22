@@ -48,6 +48,32 @@
             }
         </select>
     </div>
+    <div class="tf-field">
+        <label class="tf-label" for="tf-i-threading">When a customer writes after resolution</label>
+        <select id="tf-i-threading" name="threading" class="tf-select">
+            @if (Inbox is null)
+            {
+                <option value="default" selected="@(ThreadingValue == "default")">Channel default</option>
+            }
+            <option value="single" selected="@(ThreadingValue == "single")">Reopen the same conversation</option>
+            <option value="new" selected="@(ThreadingValue == "new")">Start a new conversation</option>
+        </select>
+        <span class="tf-small tf-muted">WhatsApp, Telegram, Apple Messages and SMS only. By default they start a new conversation.</span>
+    </div>
+    <div class="tf-field">
+        <label class="tf-label" for="tf-i-grace">Still reopen within (minutes)</label>
+        <input type="hidden" name="graceSeconds" value="@(((long)(Inbox?.Threading.ResolvedGracePeriod.TotalSeconds ?? 0)).ToString(System.Globalization.CultureInfo.InvariantCulture))" />
+        <input id="tf-i-grace" name="grace" type="number" min="0" max="43200" class="tf-input" value="@Session.FormValue("grace", ((long)(Inbox?.Threading.ResolvedGracePeriod.TotalMinutes ?? 0)).ToString(System.Globalization.CultureInfo.InvariantCulture))" />
+    </div>
+    <div class="tf-field">
+        <span class="tf-label">Copy to the new conversation</span>
+        <div class="tf-row">
+            @foreach (var flag in (InboxCarryOver[])[InboxCarryOver.Assignee, InboxCarryOver.Team, InboxCarryOver.Labels, InboxCarryOver.Priority])
+            {
+                <label class="tf-check"><input type="checkbox" name="carry" value="@flag" checked="@(Inbox?.Threading.CarryOver.HasFlag(flag) ?? false)" />@flag</label>
+            }
+        </div>
+    </div>
     <div class="tf-field" style="justify-content:flex-end"><label class="tf-check"><input type="checkbox" name="enabled" checked="@(Inbox?.Enabled ?? true)" />Enabled</label></div>
     <div class="tf-field tf-field--full"><label class="tf-label" for="tf-i-greeting">Greeting message</label><input id="tf-i-greeting" name="greeting" class="tf-input" maxlength="1024" value="@Session.FormValue("greeting", Inbox?.GreetingMessage)" /></div>
     <div class="tf-field tf-field--full"><label class="tf-label" for="tf-i-away">Away message</label><input id="tf-i-away" name="away" class="tf-input" maxlength="1024" value="@Session.FormValue("away", Inbox?.AwayMessage)" /></div>
@@ -60,7 +86,10 @@
     [Parameter] public IReadOnlyDictionary<string, string> SlaPolicies { get; set; } = new Dictionary<string, string>();
     [Parameter] public IReadOnlyDictionary<string, string> RoutingPolicies { get; set; } = new Dictionary<string, string>();
 
-    private static readonly string[] ChannelKinds = ["livechat", "email", "whatsapp", "sms", "slack", "teams", "api"];
+    private static readonly string[] ChannelKinds = ["livechat", "email", "whatsapp", "telegram", "apple-messages", "sms", "slack", "teams", "api"];
+
+    /// <summary>The submitted value, else the stored setting; a new inbox starts on the channel default.</summary>
+    private string ThreadingValue => Session.FormValue("threading", Inbox is null ? "default" : Inbox.Threading.LockToSingleConversation ? "single" : "new")!;
 
     /// <summary>Names of calendars, SLA policies and routing policies the viewer can read (empty when a feature is not registered).</summary>
     public static async Task<(Dictionary<string, string> Calendars, Dictionary<string, string> Sla, Dictionary<string, string> Routing)> LoadOptionsAsync(TicketFlowUISession session)

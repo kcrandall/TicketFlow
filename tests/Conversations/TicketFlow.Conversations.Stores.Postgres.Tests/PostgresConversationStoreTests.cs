@@ -141,12 +141,37 @@ public sealed class PostgresConversationStoreTests
     }
 
     [TestMethod]
+    public async Task ThreadContractUsesIndependentClients()
+    {
+        await using var database = await Database.CreateAsync();
+        await ConversationStoreContract.VerifyThreadsAsync(database.Store, database.Competing);
+    }
+
+    [TestMethod]
+    public async Task UpgradeToleratesRowsWrittenByThePreviousVersion()
+    {
+        await using var database = await Database.CreateAsync();
+        var scope = TestScopes.Create();
+        var created = await ConversationStoreContract.CreateAsync(database.Store, scope, ConversationStoreContract.NewConversation("c"));
+        // Resolved before the column existed.
+        await database.ScalarAsync("UPDATE tf_conversations SET status = 4, resolved_at = NULL");
+        var resolved = (await database.Store.GetAsync(scope, created.Id))!;
+        Assert.AreEqual(ConversationStatusKind.Resolved, resolved.Conversation.Status.Kind);
+        Assert.IsNull(resolved.Conversation.ResolvedAt);
+        // Reopened by a worker that does not know the column.
+        await database.ScalarAsync("UPDATE tf_conversations SET status = 1, resolved_at = now()");
+        var reopened = (await database.Store.GetAsync(scope, created.Id))!;
+        Assert.AreEqual(ConversationStatusKind.Open, reopened.Conversation.Status.Kind);
+        Assert.IsNull(reopened.Conversation.ResolvedAt);
+    }
+
+    [TestMethod]
     public async Task InitializationIsIdempotentAndVersioned()
     {
         await using var database = await Database.CreateAsync();
         await database.Competing.InitializeAsync();
         var inspection = await new PostgresMigrationRunner(database.Primary, PostgresConversationMigrations.Catalog).InspectAsync();
-        Assert.AreEqual(4, inspection.CurrentVersion);
+        Assert.AreEqual(5, inspection.CurrentVersion);
         Assert.AreEqual("ticketflow.conversations", inspection.Component);
     }
 

@@ -104,6 +104,13 @@ public static class WorkspaceStoreContract
         var minimal = new Inbox(new InboxId("chat"), "Chat", new ChannelBinding(new ChannelKind("live-chat"), "widget"), enabled: false);
         Assert.AreEqual("applied:1", I(await primary.CreateAsync(scope, minimal)));
         AssertInbox(minimal, (await competing.GetAsync(scope, minimal.Id))!.Inbox);
+        Assert.AreEqual(InboxThreadSettings.Default, minimal.Threading);
+        var messenger = new Inbox(new InboxId("messenger"), "WhatsApp", new ChannelBinding(new ChannelKind("whatsapp"), "wa"),
+            threading: new InboxThreadSettings(lockToSingleConversation: false, TimeSpan.FromHours(6), InboxCarryOver.Assignee | InboxCarryOver.Labels));
+        Assert.AreEqual("applied:1", I(await primary.CreateAsync(scope, messenger)));
+        Assert.AreEqual(messenger.Threading, (await competing.GetAsync(scope, messenger.Id))!.Inbox.Threading);
+        Assert.AreEqual("applied:2", I(await competing.UpdateAsync(scope, new Inbox(messenger.Id, messenger.Name, messenger.Channel), 1)));
+        Assert.AreEqual(InboxThreadSettings.Default, (await primary.GetAsync(scope, messenger.Id))!.Inbox.Threading);
 
         var renamed = SampleInbox("email", "Support desk", new BusinessCalendarId("office"));
         Assert.AreEqual("applied:2", I(await competing.UpdateAsync(scope, renamed, 1)));

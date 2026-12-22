@@ -42,6 +42,7 @@ public sealed partial class ChannelOutboundDispatcher : IConversationOutboxHandl
     private readonly ChannelsOptions options;
     private readonly TimeProvider time;
     private readonly ILogger logger;
+    private readonly IChannelThreadActivityStore? activity;
 
     public ChannelOutboundDispatcher(
         IConversationStore conversationStore,
@@ -56,8 +57,10 @@ public sealed partial class ChannelOutboundDispatcher : IConversationOutboxHandl
         IOptions<ChannelsOptions> options,
         IOptions<ConversationOutboxDispatcherOptions> outboxOptions,
         TimeProvider time,
-        ILogger<ChannelOutboundDispatcher>? logger = null)
+        ILogger<ChannelOutboundDispatcher>? logger = null,
+        IChannelThreadActivityStore? activity = null)
     {
+        this.activity = activity;
         this.conversationStore = conversationStore ?? throw new ArgumentNullException(nameof(conversationStore));
         this.conversations = conversations ?? throw new ArgumentNullException(nameof(conversations));
         this.inboxes = inboxes ?? throw new ArgumentNullException(nameof(inboxes));
@@ -140,10 +143,16 @@ public sealed partial class ChannelOutboundDispatcher : IConversationOutboxHandl
 
         var state = await stateTask.ConfigureAwait(false);
         var recipient = await RecipientAsync(scope, stored.Conversation, state?.State, channel, existing is not null, cancellationToken).ConfigureAwait(false);
+        var recent = options.IsSingleThread(registry, binding.Kind)
+            ? await ThreadActivity.LoadAsync(activity, stored, binding.Kind, state?.State, cancellationToken).ConfigureAwait(false)
+            : null;
+        var lastIncomingAt = ThreadActivity.LastIncoming(stored, state?.State, recent);
         string? refusal = null;
         if (recipient is null)
             refusal = "no-recipient";
-        else if (ChannelReplyWindow.Evaluate(channel.Capabilities, state?.State.LastIncomingAt ?? stored.Conversation.LastIncomingAt, now) is { Value: ReplyWindowClosed })
+        else if (recent is { CustomerLeft: true })
+            refusal = ChannelCustomerLeft.FailureCode;
+        else if (ChannelReplyWindow.Evaluate(channel.Capabilities, lastIncomingAt, now) is { Value: ReplyWindowClosed })
             refusal = ReplyWindowClosed.FailureCode;
         else if (outgoing.Attachments.Count > channel.Capabilities.MaximumAttachments)
             refusal = "attachments-unsupported";
@@ -189,7 +198,7 @@ public sealed partial class ChannelOutboundDispatcher : IConversationOutboxHandl
         var request = new OutboundChannelMessage(scope, stored.Conversation.Inbox, binding, conversationId, messageId, stored.Conversation.Contact, recipient!,
             outgoing.Body, outgoing.ContentType, ChannelAuthorization.IdempotencyKey(scope, binding.Kind.Value, conversationId.Value, messageId.Value),
             outgoing.Attachments, new ChannelThreadContext(state?.State.ExternalThreadId ?? stored.Conversation.ChannelThread?.ExternalThreadId, inReplyTo, chain, state?.State.Subject),
-            state?.State.LastIncomingAt ?? stored.Conversation.LastIncomingAt);
+            lastIncomingAt);
 
         var fingerprint = ChannelAuthorization.RecoveryFingerprint(channel, request);
         if (recovering && !string.Equals(existing!.Dispatch.RecoveryFingerprint, fingerprint, StringComparison.Ordinal))
@@ -248,7 +257,8 @@ public sealed partial class ChannelOutboundDispatcher : IConversationOutboxHandl
                 var receipt = new ChannelDispatch(conversationId, messageId, sending.Inbox, binding.Kind, ChannelDispatchState.Accepted, attempts,
                     time.GetUtcNow(), externalMessageId: accepted.ExternalMessageId)
                 {
-                    ThreadReference = ChannelText.NormalizeReference(accepted.ThreadReference ?? (supportsThreading ? accepted.ExternalMessageId : null)),
+                    ThreadReference = ChannelText.NormalizeReference(accepted.ThreadReference
+                        ?? (supportsThreading || options.IsSingleThread(registry, binding.Kind) ? accepted.ExternalMessageId : null)),
                 };
                 outcome = await RecordAcceptanceAsync(scope, current, receipt, commit.Token).ConfigureAwait(false);
                 break;

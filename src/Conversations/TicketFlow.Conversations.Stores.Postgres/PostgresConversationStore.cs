@@ -33,19 +33,19 @@ public sealed partial class PostgresConversationStore : IConversationStore, ICon
     private const string ConversationColumns = """
         c.conversation_id, c.format_version, c.inbox_id, c.contact_id, c.status, c.snoozed_until, c.priority, c.assignee_id, c.team_id, c.labels,
         c.attributes::text, c.participants, c.channel_kind, c.channel_thread_id, c.created_at, c.last_activity_at, c.waiting_since, c.first_reply_at,
-        c.last_incoming_at, c.last_outgoing_at, c.last_sequence, c.contact_redirects::text, c.revision
+        c.last_incoming_at, c.last_outgoing_at, c.last_sequence, c.contact_redirects::text, c.revision, c.resolved_at
         """;
 
     private const string UnaliasedConversationColumns = """
         conversation_id, format_version, inbox_id, contact_id, status, snoozed_until, priority, assignee_id, team_id, labels,
         attributes::text, participants, channel_kind, channel_thread_id, created_at, last_activity_at, waiting_since, first_reply_at,
-        last_incoming_at, last_outgoing_at, last_sequence, contact_redirects::text, revision
+        last_incoming_at, last_outgoing_at, last_sequence, contact_redirects::text, revision, resolved_at
         """;
 
     private const string DeletedConversationColumns = """
         d.conversation_id, d.format_version, d.inbox_id, d.contact_id, d.status, d.snoozed_until, d.priority, d.assignee_id, d.team_id, d.labels,
         d.attributes, d.participants, d.channel_kind, d.channel_thread_id, d.created_at, d.last_activity_at, d.waiting_since, d.first_reply_at,
-        d.last_incoming_at, d.last_outgoing_at, d.last_sequence, d.contact_redirects, d.revision
+        d.last_incoming_at, d.last_outgoing_at, d.last_sequence, d.contact_redirects, d.revision, d.resolved_at
         """;
 
     private const string MessageColumns = "conversation_id, inbox_id, message_id, sequence, direction, external_id, delivery_state, delivery_failure, delivery_updated_at, delivery_revision, format_version";
@@ -225,6 +225,52 @@ public sealed partial class PostgresConversationStore : IConversationStore, ICon
         return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? ReadConversation(reader, scope) : null;
     }
 
+    private const string ThreadMatch = $"""
+        c.thread_key=tf_key_v1(@tenant,@project,@environment,@app,@workspace,@inbox,@channel,@thread)
+              AND {ScopeWhereC}
+              AND c.inbox_id=@inbox AND c.channel_kind=@channel AND c.channel_thread_id=@thread AND c.contact_id=@contact
+        """;
+
+    private const string ActiveThreadOrder = "ORDER BY GREATEST(c.created_at, c.last_outgoing_at) DESC, c.conversation_id DESC LIMIT 1";
+
+    private const string ThreadSnapshotSql = $"""
+        (SELECT {ConversationColumns} FROM tf_conversations c WHERE {ThreadMatch} AND c.status < 4 {ActiveThreadOrder})
+        UNION ALL
+        (SELECT {ConversationColumns} FROM tf_conversations c WHERE {ThreadMatch} AND c.status = 4
+         ORDER BY COALESCE(c.resolved_at, c.last_activity_at) DESC, c.conversation_id DESC LIMIT 1)
+        """;
+
+    private const string ActiveThreadSql = $"SELECT c.conversation_id, c.revision FROM tf_conversations c WHERE {ThreadMatch} AND c.status < 4 {ActiveThreadOrder}";
+
+    public async Task<ConversationThreadSnapshot> GetThreadAsync(TicketScope scope, InboxId inbox, ContactId contact, ChannelThreadRef thread, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(thread);
+        await using var command = source.CreateCommand(ThreadSnapshotSql);
+        BindThread(command, scope, inbox, contact, thread);
+        StoredConversation? active = null;
+        StoredConversation? resolved = null;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            var stored = ReadConversation(reader, scope);
+            if (stored.Conversation.Status.Kind == ConversationStatusKind.Resolved)
+                resolved = stored;
+            else
+                active = stored;
+        }
+        return new(active, resolved);
+    }
+
+    private static void BindThread(NpgsqlCommand command, TicketScope scope, InboxId inbox, ContactId contact, ChannelThreadRef thread)
+    {
+        AddScope(command, scope);
+        AddText(command, "inbox", inbox.Value);
+        AddText(command, "contact", contact.Value);
+        AddText(command, "channel", thread.Channel);
+        AddText(command, "thread", thread.ExternalThreadId);
+    }
+
     public async Task<ConversationPage> ListAsync(TicketScope scope, ConversationListQuery query, AccessFilter filter, CancellationToken cancellationToken = default)
     {
         await using var command = CreateListCommand(scope, query, filter);
@@ -291,6 +337,15 @@ public sealed partial class PostgresConversationStore : IConversationStore, ICon
         {
             sql.Append(" AND c.contact_id=@contact");
             AddText(command, "contact", contact.Value);
+        }
+        if (query.Thread is { } thread)
+        {
+            sql.Append(" AND c.channel_kind=@channel AND c.channel_thread_id=@thread");
+            // The bounded thread key needs the inbox; without one the scope indexes still serve the query.
+            if (query.Inbox is not null)
+                sql.Append(" AND c.thread_key=tf_key_v1(@tenant,@project,@environment,@app,@workspace,@inbox,@channel,@thread)");
+            AddText(command, "channel", thread.Channel);
+            AddText(command, "thread", thread.ExternalThreadId);
         }
         if (query.After is { } after)
         {
@@ -398,7 +453,9 @@ public sealed partial class PostgresConversationStore : IConversationStore, ICon
                 reader.NullableInstant(18),
                 reader.NullableInstant(19),
                 reader.GetInt64(20),
-                ConversationJsonCodec.DeserializeRedirects(reader.GetString(21)));
+                ConversationJsonCodec.DeserializeRedirects(reader.GetString(21)),
+                // Workers of the previous version reopen conversations without clearing this column.
+                (ConversationStatusKind)reader.GetInt16(4) is ConversationStatusKind.Resolved or ConversationStatusKind.Closed ? reader.NullableInstant(23) : null);
             return new StoredConversation(scope, conversation, reader.GetInt64(22));
         }
         catch (Exception error) when (error is ArgumentException or FormatException or InvalidCastException or InvalidOperationException)

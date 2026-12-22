@@ -1,5 +1,6 @@
 using TicketFlow.Contacts;
 using TicketFlow.Core;
+using TicketFlow.Workspaces;
 
 namespace TicketFlow.Channels;
 
@@ -33,6 +34,17 @@ public sealed class ChannelsOptions
     /// and is not closed (default true).
     /// </summary>
     public bool EnableSubjectTicketTagCorrelation { get; set; } = true;
+
+    /// <summary>
+    /// Channel kinds treated as one endless thread per customer besides those whose channel declares
+    /// <see cref="ChannelFeatures.SingleThread"/>. The inbox's thread settings then apply to them. Only for channels whose external
+    /// thread identifies one customer.
+    /// </summary>
+    public ISet<ChannelKind> SingleThreadKinds { get; } = new HashSet<ChannelKind>();
+
+    /// <summary>Whether the inbox thread settings apply to <paramref name="kind"/>.</summary>
+    public bool IsSingleThread(IChannelRegistry? registry, ChannelKind kind) =>
+        SingleThreadKinds.Contains(kind) || registry?.Find(kind)?.Capabilities.Has(ChannelFeatures.SingleThread) == true;
 
     internal void Validate()
     {

@@ -87,14 +87,16 @@ public interface IChannelDeliveryIngestor
 }
 
 /// <summary>Outcome of a channel-aware reply. Switch over every case without a discard arm.</summary>
-public union ChannelReplyResult(ConversationApplied, ConversationNotFound, ConversationConflict, ConversationRefused, ReplyWindowClosed);
+public union ChannelReplyResult(ConversationApplied, ConversationNotFound, ConversationConflict, ConversationRefused, ReplyWindowClosed, ChannelCustomerLeft, ConversationSuperseded);
 
 /// <summary>Reply window as seen by a principal allowed to reply. Switch over every case without a discard arm.</summary>
-public union ReplyWindowResult(ReplyWindowOpen, ReplyWindowClosed, ConversationNotFound, ConversationRefused);
+public union ReplyWindowResult(ReplyWindowOpen, ReplyWindowClosed, ChannelCustomerLeft, ConversationNotFound, ConversationRefused);
 
 /// <summary>
 /// Agent replies with channel rules: requires <c>conversation:reply</c> on the conversation, refuses free-form replies outside the
-/// channel's reply window (<see cref="ReplyWindowClosed"/>) and attachments the channel cannot send, then records the reply through
+/// channel's reply window (<see cref="ReplyWindowClosed"/>), replies to a customer who left the thread
+/// (<see cref="ChannelCustomerLeft"/>), replies from a finished conversation whose thread continued in a newer one
+/// (<see cref="ConversationSuperseded"/>) and attachments the channel cannot send, then records the reply through
 /// <see cref="IConversationService.ReplyAsync"/> for dispatch.
 /// </summary>
 public interface IChannelReplyService

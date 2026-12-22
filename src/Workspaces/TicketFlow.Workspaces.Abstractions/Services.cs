@@ -34,6 +34,12 @@ public interface IInboxService
 
     Task<TicketResult<StoredInbox>> UpdateAsync(PrincipalRef actor, Inbox inbox, long expectedRevision, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Replaces the inbox with what <paramref name="replacement"/> builds from its stored thread settings, for callers that may leave
+    /// them unchanged. Needs only <c>inbox:manage</c>, like the other overload.
+    /// </summary>
+    Task<TicketResult<StoredInbox>> UpdateAsync(PrincipalRef actor, InboxId id, Func<InboxThreadSettings, Inbox> replacement, long expectedRevision, CancellationToken cancellationToken = default);
+
     Task<TicketResult<StoredInbox>> DeleteAsync(PrincipalRef actor, InboxId id, long expectedRevision, CancellationToken cancellationToken = default);
 
     /// <summary>

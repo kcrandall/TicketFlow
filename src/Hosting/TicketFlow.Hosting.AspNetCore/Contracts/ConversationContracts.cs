@@ -29,7 +29,23 @@ public sealed record ConversationResponse(
     DateTimeOffset? LastIncomingAt,
     DateTimeOffset? LastOutgoingAt,
     long LastSequence,
-    IReadOnlyList<MaskedFieldResponse> MaskedFields);
+    IReadOnlyList<MaskedFieldResponse> MaskedFields,
+    DateTimeOffset? ResolvedAt = null);
+
+/// <summary>
+/// Starts a second conversation on the same single-thread channel (WhatsApp, Telegram, Apple Messages, SMS). Repeating
+/// <see cref="RequestId"/> returns the same conversation. <see cref="CarryOver"/> copies <c>assignee</c>, <c>team</c>,
+/// <c>labels</c> or <c>priority</c>.
+/// </summary>
+public sealed record SplitRequest(string RequestId, string? AssigneeId = null, string? TeamId = null, IReadOnlyList<string>? CarryOver = null);
+
+public sealed record SplitResponse(string SourceId, string ConversationId, bool Replayed);
+
+/// <summary>
+/// Whether a reply can be sent now: <c>open</c> (until <see cref="Until"/> when the channel limits it), <c>closed</c>, or
+/// <c>customerLeft</c> (the customer blocked, unsubscribed or closed the thread; replies work again once they write).
+/// </summary>
+public sealed record ReplyWindowResponse(string State, DateTimeOffset? Until = null);
 
 /// <summary>A message party: <see cref="Kind"/> is <c>contact</c> (<see cref="ContactId"/>) or <c>principal</c> (<see cref="Actor"/>).</summary>
 public sealed record PartyResponse(string Kind, string? ContactId = null, ActorResponse? Actor = null);

@@ -31,7 +31,10 @@ public static class ChannelsTicketFlowBuilderExtensions
         services.TryAddSingleton<IChannelRegistry, ChannelRegistry>();
         services.TryAddSingleton<IChannelWorkerPrincipalResolver, OptionsChannelWorkerPrincipalResolver>();
         services.TryAddScoped<IChannelAddressOwnershipValidator, CrossScopeAddressOwnershipValidator>();
+        services.TryAddSingleton<ISingleThreadPolicy, InboxSingleThreadPolicy>();
         services.TryAddScoped<IInboundChannelPipeline, InboundChannelPipeline>();
+        services.TryAddScoped<IChannelDepartureIngestor, ChannelDepartureIngestor>();
+        services.TryAddScoped<IConversationSplitService, ConversationSplitService>();
         services.TryAddScoped<IChannelReplyService, ChannelReplyService>();
         services.TryAddScoped<IChannelDeliveryIngestor, ChannelDeliveryIngestor>();
         services.TryAddScoped<IChannelEndpointService, ChannelEndpointService>();
@@ -39,7 +42,7 @@ public static class ChannelsTicketFlowBuilderExtensions
         return builder;
     }
 
-    /// <summary>Registers <see cref="InMemoryChannelStore"/> (development only: process-local, bounded, not durable) for all four channel store contracts.</summary>
+    /// <summary>Registers <see cref="InMemoryChannelStore"/> (development only: process-local, bounded, not durable) for all five channel store contracts.</summary>
     public static TicketFlowBuilder AddInMemoryChannelStores(this TicketFlowBuilder builder)
     {
         ArgumentNullException.ThrowIfNull(builder);
@@ -49,6 +52,7 @@ public static class ChannelsTicketFlowBuilderExtensions
         services.TryAddSingleton<IChannelConversationStateStore>(provider => provider.GetRequiredService<InMemoryChannelStore>());
         services.TryAddSingleton<IChannelThreadStore>(provider => provider.GetRequiredService<InMemoryChannelStore>());
         services.TryAddSingleton<IChannelDispatchStore>(provider => provider.GetRequiredService<InMemoryChannelStore>());
+        services.TryAddSingleton<IChannelThreadActivityStore>(provider => provider.GetRequiredService<InMemoryChannelStore>());
         return builder;
     }
 

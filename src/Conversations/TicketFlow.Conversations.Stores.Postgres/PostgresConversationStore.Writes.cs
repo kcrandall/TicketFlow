@@ -31,6 +31,10 @@ public sealed partial class PostgresConversationStore
         await using var connection = await source.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
 
+        if (write is { ExpectedRevision: null, ThreadFence: { } fence, Conversation.ChannelThread: { } thread }
+            && await ThreadFenceAsync(connection, transaction, scope, conversation, thread, fence, cancellationToken).ConfigureAwait(false) is { } moved)
+            return moved;
+
         // The snapshot row first: the revision (and timeline head) fence takes the row lock that serializes this conversation's writers.
         var head = (write.FirstSequence ?? conversation.LastSequence + 1) - 1;
         long revision;
@@ -193,6 +197,29 @@ public sealed partial class PostgresConversationStore
         return new ConversationWriteApplied(new StoredConversation(scope, conversation, revision), write.Events, entry);
     }
 
+    /// <summary>
+    /// Serializes fenced creates on one thread with a transaction-scoped advisory lock, then compares the active conversation in a
+    /// fresh Read Committed snapshot. A hash collision between threads only adds waiting.
+    /// </summary>
+    private static async Task<ConversationWriteConflict?> ThreadFenceAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, TicketScope scope,
+        Conversation conversation, ChannelThreadRef thread, ConversationThreadFence fence, CancellationToken cancellationToken)
+    {
+        await using (var gate = new NpgsqlCommand("""
+            SELECT pg_advisory_xact_lock(hashtextextended('ticketflow.conversations.thread:' ||
+                encode(tf_key_v1(@tenant,@project,@environment,@app,@workspace,@inbox,@channel,@thread), 'hex'), 0))
+            """, connection, transaction))
+        {
+            BindThread(gate, scope, conversation.Inbox, conversation.Contact, thread);
+            await gate.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        await using var check = new NpgsqlCommand(ActiveThreadSql, connection, transaction);
+        BindThread(check, scope, conversation.Inbox, conversation.Contact, thread);
+        await using var reader = await check.ExecuteReaderAsync(CommandBehavior.SingleRow, cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            return fence.ExpectedActive is null ? null : new ConversationWriteConflict(0);
+        return string.Equals(reader.GetString(0), fence.ExpectedActive?.Value, StringComparison.Ordinal) ? null : new ConversationWriteConflict(reader.GetInt64(1));
+    }
+
     /// <summary>Runs a batch and returns the single outbox sequence it produced, if any. Per-command row counts are then available.</summary>
     private static async Task<long?> ExecuteBatchAsync(NpgsqlBatch batch, CancellationToken cancellationToken)
     {
@@ -253,7 +280,7 @@ public sealed partial class PostgresConversationStore
             if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
                 var deleted = ReadConversation(reader, scope);
-                var sequence = reader.GetInt64(23);
+                var sequence = reader.GetInt64(24);
                 return new ConversationWriteApplied(deleted, [], new ConversationOutboxEntry(sequence, change));
             }
         }
@@ -348,10 +375,10 @@ public sealed partial class PostgresConversationStore
     private const string InsertConversation = """
         INSERT INTO tf_conversations(tenant_id, project_id, environment_id, app_id, workspace_id, conversation_id, format_version, inbox_id, contact_id, status,
             snoozed_until, priority, assignee_id, team_id, labels, attributes, access_attributes, participants, channel_kind, channel_thread_id, created_at,
-            last_activity_at, waiting_since, first_reply_at, last_incoming_at, last_outgoing_at, last_sequence, contact_redirects, revision)
+            last_activity_at, waiting_since, first_reply_at, last_incoming_at, last_outgoing_at, last_sequence, contact_redirects, resolved_at, revision)
         VALUES(@tenant, @project, @environment, @app, @workspace, @conversation, 1, @inbox, @contact, @status, @snoozed_until, @priority, @assignee, @team,
             @labels, @attributes::jsonb, @access_attributes::jsonb, @participants, @channel_kind, @channel_thread, @created_at, @last_activity_at, @waiting_since,
-            @first_reply_at, @last_incoming_at, @last_outgoing_at, @last_sequence, @redirects::jsonb, 1)
+            @first_reply_at, @last_incoming_at, @last_outgoing_at, @last_sequence, @redirects::jsonb, @resolved_at, 1)
         ON CONFLICT DO NOTHING RETURNING revision
         """;
 
@@ -359,7 +386,7 @@ public sealed partial class PostgresConversationStore
         UPDATE tf_conversations SET contact_id=@contact, status=@status, snoozed_until=@snoozed_until, priority=@priority, assignee_id=@assignee, team_id=@team,
             labels=@labels, attributes=@attributes::jsonb, access_attributes=@access_attributes::jsonb, participants=@participants,
             last_activity_at=@last_activity_at, waiting_since=@waiting_since, first_reply_at=@first_reply_at, last_incoming_at=@last_incoming_at,
-            last_outgoing_at=@last_outgoing_at, last_sequence=@last_sequence, contact_redirects=@redirects::jsonb, revision=revision+1
+            last_outgoing_at=@last_outgoing_at, last_sequence=@last_sequence, contact_redirects=@redirects::jsonb, resolved_at=@resolved_at, revision=revision+1
         WHERE {ConversationKey} AND revision=@expected AND last_sequence=@head AND inbox_id=@inbox AND created_at=@created_at
             AND channel_kind IS NOT DISTINCT FROM @channel_kind AND channel_thread_id IS NOT DISTINCT FROM @channel_thread
         RETURNING revision
@@ -408,6 +435,7 @@ public sealed partial class PostgresConversationStore
         AddInstant(command, "first_reply_at", conversation.FirstReplyAt);
         AddInstant(command, "last_incoming_at", conversation.LastIncomingAt);
         AddInstant(command, "last_outgoing_at", conversation.LastOutgoingAt);
+        AddInstant(command, "resolved_at", conversation.ResolvedAt);
         AddInt64(command, "last_sequence", conversation.LastSequence);
         AddText(command, "redirects", ConversationJsonCodec.SerializeRedirects(conversation.ContactRedirects));
     }

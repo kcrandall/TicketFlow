@@ -92,10 +92,11 @@ public sealed record EnvelopeFlowDestinationContext(TicketScope Scope, Conversat
 /// <summary>
 /// Trusted lookup for host-supplied EnvelopeFlow binding delegates (for example <c>MetaWhatsAppTransport</c>'s binding resolver):
 /// decodes the destination and returns the conversation's recorded recipient, thread and last customer message time
-/// (<c>LastCustomerMessageAtUtc</c>). Returns <see langword="null"/> for unknown or foreign destinations, or when the contact on the
-/// destination no longer owns the conversation.
+/// (<c>LastCustomerMessageAtUtc</c>). When a thread activity store is registered, that time covers every conversation on the
+/// customer's thread, so a reply window opened from another conversation counts. Returns <see langword="null"/> for unknown or
+/// foreign destinations, or when the contact on the destination no longer owns the conversation.
 /// </summary>
-public sealed class EnvelopeFlowDestinationContextResolver(IChannelConversationStateStore states, Conversations.IConversationStore conversations)
+public sealed class EnvelopeFlowDestinationContextResolver(IChannelConversationStateStore states, Conversations.IConversationStore conversations, IChannelThreadActivityStore? activity = null)
 {
     private readonly IChannelConversationStateStore states = states ?? throw new ArgumentNullException(nameof(states));
     private readonly Conversations.IConversationStore conversations = conversations ?? throw new ArgumentNullException(nameof(conversations));
@@ -115,7 +116,11 @@ public sealed class EnvelopeFlowDestinationContextResolver(IChannelConversationS
         var state = stateTask.Result;
         if (state is null)
             return null;
-        return new EnvelopeFlowDestinationContext(scope, conversation, configurationId, state.State.Recipient, state.State.ExternalThreadId,
-            state.State.LastIncomingAt ?? stored.Conversation.LastIncomingAt);
+        var lastIncomingAt = state.State.LastIncomingAt ?? stored.Conversation.LastIncomingAt;
+        if (activity is not null && state.State.ExternalThreadId is { } thread
+            && await activity.GetActivityAsync(scope, stored.Conversation.Inbox, state.State.Channel, thread, cancellationToken).ConfigureAwait(false) is { LastIncomingAt: { } newest }
+            && (lastIncomingAt is not { } own || newest > own))
+            lastIncomingAt = newest;
+        return new EnvelopeFlowDestinationContext(scope, conversation, configurationId, state.State.Recipient, state.State.ExternalThreadId, lastIncomingAt);
     }
 }

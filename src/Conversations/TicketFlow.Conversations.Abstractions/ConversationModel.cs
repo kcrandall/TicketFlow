@@ -219,7 +219,8 @@ public sealed record Conversation
         DateTimeOffset? lastIncomingAt,
         DateTimeOffset? lastOutgoingAt,
         long lastSequence,
-        IEnumerable<ContactRedirect>? contactRedirects = null)
+        IEnumerable<ContactRedirect>? contactRedirects = null,
+        DateTimeOffset? resolvedAt = null)
     {
         if (id == default || inbox == default || contact == default)
             throw new ArgumentException("Conversation, inbox and contact identifiers are required.", id == default ? nameof(id) : inbox == default ? nameof(inbox) : nameof(contact));
@@ -251,6 +252,9 @@ public sealed record Conversation
             throw new ArgumentException("Last activity cannot precede creation.", nameof(lastActivityAt));
         LastSequence = lastSequence;
         ContactRedirects = NormalizeRedirects(contactRedirects, nameof(contactRedirects));
+        if (resolvedAt is not null && status.Kind is not (ConversationStatusKind.Resolved or ConversationStatusKind.Closed))
+            throw new ArgumentException("Only resolved and closed conversations carry a resolution time.", nameof(resolvedAt));
+        ResolvedAt = ConversationText.Instant(resolvedAt);
     }
 
     private Conversation(
@@ -273,7 +277,8 @@ public sealed record Conversation
         DateTimeOffset? lastIncomingAt,
         DateTimeOffset? lastOutgoingAt,
         long lastSequence,
-        IReadOnlyList<ContactRedirect> contactRedirects)
+        IReadOnlyList<ContactRedirect> contactRedirects,
+        DateTimeOffset? resolvedAt)
     {
         Id = id;
         Inbox = inbox;
@@ -295,6 +300,7 @@ public sealed record Conversation
         LastOutgoingAt = lastOutgoingAt;
         LastSequence = lastSequence;
         ContactRedirects = contactRedirects;
+        ResolvedAt = resolvedAt;
     }
 
     public ConversationId Id { get; }
@@ -324,12 +330,16 @@ public sealed record Conversation
     public DateTimeOffset? FirstReplyAt { get; }
     public DateTimeOffset? LastIncomingAt { get; }
     public DateTimeOffset? LastOutgoingAt { get; }
+
+    /// <summary>When the conversation was last resolved; kept when it is then closed and cleared when it becomes active again.</summary>
+    public DateTimeOffset? ResolvedAt { get; }
+
     public long LastSequence { get; }
 
     /// <summary>Contact merge re-pointings, oldest first.</summary>
     public IReadOnlyList<ContactRedirect> ContactRedirects { get; }
 
-    /// <summary>A copy with the supplied values replaced.</summary>
+    /// <summary>A copy with the supplied values replaced. An active status (open, pending, snoozed) clears <see cref="ResolvedAt"/>.</summary>
     public Conversation With(
         ContactId? contact = null,
         ConversationStatus? status = null,
@@ -345,7 +355,8 @@ public sealed record Conversation
         Optional<DateTimeOffset?> lastIncomingAt = default,
         Optional<DateTimeOffset?> lastOutgoingAt = default,
         long? lastSequence = null,
-        IEnumerable<ContactRedirect>? contactRedirects = null)
+        IEnumerable<ContactRedirect>? contactRedirects = null,
+        Optional<DateTimeOffset?> resolvedAt = default)
     {
         var nextContact = contact ?? Contact;
         if (nextContact == default)
@@ -375,7 +386,9 @@ public sealed record Conversation
             firstReplyAt.HasValue ? ConversationText.Instant(firstReplyAt.Value) : FirstReplyAt,
             lastIncomingAt.HasValue ? ConversationText.Instant(lastIncomingAt.Value) : LastIncomingAt,
             lastOutgoingAt.HasValue ? ConversationText.Instant(lastOutgoingAt.Value) : LastOutgoingAt,
-            nextSequence, nextRedirects);
+            nextSequence, nextRedirects,
+            nextStatus.Kind is not (ConversationStatusKind.Resolved or ConversationStatusKind.Closed) ? null
+                : resolvedAt.HasValue ? ConversationText.Instant(resolvedAt.Value) : ResolvedAt);
     }
 
     public bool Equals(Conversation? other)
@@ -386,7 +399,7 @@ public sealed record Conversation
             || Participants.Count != other.Participants.Count || ContactRedirects.Count != other.ContactRedirects.Count
             || !Equals(ChannelThread, other.ChannelThread) || CreatedAt != other.CreatedAt
             || LastActivityAt != other.LastActivityAt || WaitingSince != other.WaitingSince || FirstReplyAt != other.FirstReplyAt
-            || LastIncomingAt != other.LastIncomingAt || LastOutgoingAt != other.LastOutgoingAt || LastSequence != other.LastSequence)
+            || LastIncomingAt != other.LastIncomingAt || LastOutgoingAt != other.LastOutgoingAt || ResolvedAt != other.ResolvedAt || LastSequence != other.LastSequence)
             return false;
         for (var i = 0; i < Labels.Count; i++)
             if (Labels[i] != other.Labels[i])

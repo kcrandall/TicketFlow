@@ -14,6 +14,13 @@ public sealed class InMemoryChannelStoreTests
     }
 
     [TestMethod]
+    public async Task ThreadActivityContract()
+    {
+        var store = new InMemoryChannelStore();
+        await ChannelStoreContract.VerifyThreadActivityAsync(store, store);
+    }
+
+    [TestMethod]
     public async Task ReceiptRetentionContract()
     {
         var store = new InMemoryChannelStore();

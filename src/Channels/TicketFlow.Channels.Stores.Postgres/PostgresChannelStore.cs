@@ -19,7 +19,7 @@ namespace TicketFlow.Channels.Stores.Postgres;
 /// revision; endpoint capacity and reference pruning run under transaction-scoped advisory locks; address uniqueness is a partial
 /// unique index. Rows that fail to decode throw.
 /// </summary>
-public sealed class PostgresChannelStore : IChannelEndpointStore, IChannelConversationStateStore, IChannelThreadStore, IChannelDispatchStore
+public sealed class PostgresChannelStore : IChannelEndpointStore, IChannelConversationStateStore, IChannelThreadStore, IChannelDispatchStore, IChannelThreadActivityStore
 {
     private const string ScopeWhere = "tenant_id=@tenant AND project_id=@project AND environment_id=@environment AND app_id=@app AND workspace_id=@workspace";
     private const string ScopeArgs = "@tenant,@project,@environment,@app,@workspace";
@@ -297,6 +297,53 @@ public sealed class PostgresChannelStore : IChannelEndpointStore, IChannelConver
         AddText(command, "configuration", endpoint.ConfigurationId);
         AddText(command, "inbox", endpoint.Inbox.Value);
         AddText(command, "address", endpoint.Address);
+    }
+
+    // ---- Thread activity ----
+
+    public Task RecordIncomingAsync(TicketScope scope, InboxId inbox, ChannelKind channel, string externalThreadId, DateTimeOffset receivedAt, CancellationToken cancellationToken = default) =>
+        RecordActivityAsync("last_incoming_at", scope, inbox, channel, externalThreadId, receivedAt, cancellationToken);
+
+    public Task RecordDepartureAsync(TicketScope scope, InboxId inbox, ChannelKind channel, string externalThreadId, DateTimeOffset leftAt, CancellationToken cancellationToken = default) =>
+        RecordActivityAsync("left_at", scope, inbox, channel, externalThreadId, leftAt, cancellationToken);
+
+    private async Task RecordActivityAsync(string column, TicketScope scope, InboxId inbox, ChannelKind channel, string externalThreadId, DateTimeOffset at, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(externalThreadId);
+        await using var command = source.CreateCommand($"""
+            INSERT INTO tf_channel_thread_activity AS a (tenant_id, project_id, environment_id, app_id, workspace_id, inbox_id, channel_kind, external_thread_id, format_version, {column})
+            VALUES ({ScopeArgs},@inbox,@kind,@thread,1,@at)
+            ON CONFLICT (activity_key) DO UPDATE SET {column}=EXCLUDED.{column} WHERE a.{column} IS NULL OR a.{column} < EXCLUDED.{column}
+            """);
+        BindActivity(command, scope, inbox, channel, externalThreadId);
+        AddInstant(command, "at", at);
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<ChannelThreadActivity?> GetActivityAsync(TicketScope scope, InboxId inbox, ChannelKind channel, string externalThreadId, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(externalThreadId);
+        await using var command = source.CreateCommand($"""
+            SELECT last_incoming_at, left_at, format_version FROM tf_channel_thread_activity
+            WHERE activity_key=tf_key_v1({ScopeArgs},@inbox,@kind,@thread) AND {ScopeWhere} AND inbox_id=@inbox AND channel_kind=@kind AND external_thread_id=@thread
+            """);
+        BindActivity(command, scope, inbox, channel, externalThreadId);
+        await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SingleRow, cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            return null;
+        return reader.GetInt16(2) == 1
+            ? new ChannelThreadActivity(reader.NullableInstant(0), reader.NullableInstant(1))
+            : throw new InvalidOperationException("A stored channel thread activity record is invalid or incompatible.");
+    }
+
+    private static void BindActivity(NpgsqlCommand command, TicketScope scope, InboxId inbox, ChannelKind channel, string externalThreadId)
+    {
+        AddScope(command, scope);
+        AddText(command, "inbox", inbox.Value);
+        AddText(command, "kind", Kind(channel));
+        AddText(command, "thread", externalThreadId);
     }
 
     // ---- Conversation state ----

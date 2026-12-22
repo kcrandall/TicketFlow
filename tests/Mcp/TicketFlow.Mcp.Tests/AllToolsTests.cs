@@ -183,7 +183,8 @@ public sealed class AllToolsTests
 
         await Call("admin_get_workspace");
         await Call("admin_list_inboxes");
-        await Call("admin_get_inbox", new() { ["inboxId"] = "support" });
+        var inbox = await Call("admin_get_inbox", new() { ["inboxId"] = "support" });
+        Assert.IsTrue(inbox.GetProperty("lockToSingleConversation").GetBoolean());
         await Call("admin_list_teams");
         var team = await Call("admin_get_team", new() { ["teamId"] = "tier1" });
         team = await Call("admin_add_team_member", new() { ["teamId"] = "tier1", ["userId"] = "light", ["expectedRevision"] = team.GetProperty("revision").GetInt64() });

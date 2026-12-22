@@ -225,7 +225,8 @@ public sealed record WorkspaceSettingsOutput(string Workspace, string Name, stri
 
 public sealed record ChannelBindingOutput(string Kind, string ConfigurationId);
 
-public sealed record InboxOutput(string Id, string Name, ChannelBindingOutput Channel, string? CalendarId, string? SlaPolicyId, string? RoutingPolicyId, bool Enabled, long Revision);
+public sealed record InboxOutput(string Id, string Name, ChannelBindingOutput Channel, string? CalendarId, string? SlaPolicyId, string? RoutingPolicyId, bool Enabled, long Revision,
+    bool LockToSingleConversation, long ResolvedGraceSeconds);
 
 public sealed record TeamSummaryOutput(string Id, string Name, string? Description, int MemberCount, long Revision);
 

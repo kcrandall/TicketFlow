@@ -28,6 +28,7 @@ Reference abstractions first. Add implementation packages only for the providers
 | SMS providers (host choice) | `EnvelopeFlow.Providers.Sms.Twilio`, `.Telnyx`, `.AzureCommunicationServices` |
 | WhatsApp | `EnvelopeFlow.Providers.WhatsApp.Meta` |
 | Slack / Teams | `EnvelopeFlow.Providers.Chat.Slack`, `EnvelopeFlow.Providers.Chat.Teams` |
+| WhatsApp through Twilio or Bird, Telegram, Apple Messages (not yet published) | See [single-thread-channels.md](single-thread-channels.md) |
 
 Do not take a dependency on `EnvelopeFlow.Conversations*`. Its threading model would duplicate TicketFlow's own conversations. TicketFlow keeps its own `provider + account + thread key → conversation` index.
 

@@ -42,7 +42,9 @@ internal static class WorkspaceEndpoints
         {
             if (!TicketFlowHttp.TryRequireRevision(http, out var revision, out var failure))
                 return failure;
-            return Map(http, await service.UpdateAsync(actor.Principal, Inbox(inboxId, request), revision, http.RequestAborted), stored => TicketFlowHttp.Ok(http, Dto(stored), stored.Revision));
+            // Omitted thread settings keep the stored values, so clients that predate them do not reset them.
+            return Map(http, await service.UpdateAsync(actor.Principal, new InboxId(inboxId), current => Inbox(inboxId, request, current), revision, http.RequestAborted),
+                stored => TicketFlowHttp.Ok(http, Dto(stored), stored.Revision));
         }).WithName("UpdateInbox").Produces<InboxResponse>();
         group.MapDelete("/inboxes/{inboxId}", async (TicketFlowActor actor, string inboxId, [FromServices] IInboxService service, HttpContext http) =>
         {
@@ -130,21 +132,48 @@ internal static class WorkspaceEndpoints
     private static WorkspaceSettingsResponse Dto(StoredWorkspaceSettings stored) =>
         new(stored.Settings.Name, stored.Settings.DefaultLocale, stored.Settings.TimeZoneId, stored.Settings.FeatureToggles, stored.Revision);
 
-    private static Inbox Inbox(string id, InboxRequest request)
+    private static readonly (string Name, InboxCarryOver Flag)[] CarryOvers =
+        [("assignee", InboxCarryOver.Assignee), ("team", InboxCarryOver.Team), ("labels", InboxCarryOver.Labels), ("priority", InboxCarryOver.Priority)];
+
+    internal static InboxCarryOver CarryOver(IReadOnlyList<string> names)
+    {
+        var value = InboxCarryOver.None;
+        foreach (var name in names)
+        {
+            var match = Array.Find(CarryOvers, item => string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase));
+            if (match.Name is null)
+                throw new ArgumentException("carryOver accepts assignee, team, labels and priority.", nameof(names));
+            value |= match.Flag;
+        }
+        return value;
+    }
+
+    private static InboxThreadSettings Threading(InboxRequest request, InboxThreadSettings current)
+    {
+        if (request.ResolvedGraceSeconds is < 0 or > 30 * 24 * 60 * 60)
+            throw new ArgumentException("resolvedGraceSeconds is 0-2592000.", nameof(request));
+        return new(request.LockToSingleConversation ?? current.LockToSingleConversation,
+            request.ResolvedGraceSeconds is { } seconds ? TimeSpan.FromSeconds(seconds) : current.ResolvedGracePeriod,
+            request.CarryOver is { } names ? CarryOver(names) : current.CarryOver);
+    }
+
+    private static Inbox Inbox(string id, InboxRequest request, InboxThreadSettings? current = null)
     {
         ArgumentNullException.ThrowIfNull(request.Channel, nameof(request));
         return new Inbox(new InboxId(id), request.Name, new ChannelBinding(new ChannelKind(request.Channel.Kind), request.Channel.ConfigurationId),
             request.CalendarId is null ? null : new BusinessCalendarId(request.CalendarId),
             request.SlaPolicyId is null ? null : new SlaPolicyId(request.SlaPolicyId),
             request.RoutingPolicyId is null ? null : new RoutingPolicyId(request.RoutingPolicyId),
-            request.Enabled, request.GreetingMessage, request.AwayMessage);
+            request.Enabled, request.GreetingMessage, request.AwayMessage, Threading(request, current ?? InboxThreadSettings.Default));
     }
 
     internal static InboxResponse Dto(StoredInbox stored)
     {
         var inbox = stored.Inbox;
         return new InboxResponse(inbox.Id.Value, inbox.Name, new ChannelBindingModel(inbox.Channel.Kind.Value, inbox.Channel.ConfigurationId), inbox.Calendar?.Value,
-            inbox.SlaPolicy?.Value, inbox.RoutingPolicy?.Value, inbox.Enabled, inbox.GreetingMessage, inbox.AwayMessage, stored.Revision);
+            inbox.SlaPolicy?.Value, inbox.RoutingPolicy?.Value, inbox.Enabled, inbox.GreetingMessage, inbox.AwayMessage, stored.Revision,
+            inbox.Threading.LockToSingleConversation, (long)inbox.Threading.ResolvedGracePeriod.TotalSeconds,
+            [.. CarryOvers.Where(item => inbox.Threading.CarryOver.HasFlag(item.Flag)).Select(item => item.Name)]);
     }
 
     private static Team Team(string id, TeamRequest request) =>

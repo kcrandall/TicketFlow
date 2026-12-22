@@ -82,7 +82,7 @@ internal sealed class ConversationMasking
         return new ConversationView(conversation.Id, stored.Revision, conversation.Inbox, conversation.Contact, conversation.Status, conversation.Priority,
             conversation.Assignee, conversation.Team, conversation.Labels, attributes, conversation.Participants, thread, conversation.CreatedAt,
             conversation.LastActivityAt, conversation.WaitingSince, conversation.FirstReplyAt, conversation.LastIncomingAt, conversation.LastOutgoingAt,
-            conversation.LastSequence, masks.Fields);
+            conversation.LastSequence, masks.Fields) { ResolvedAt = conversation.ResolvedAt };
     }
 
     public TimelineEventView Project(TimelineEvent timelineEvent, AccessDecision decision) => timelineEvent.Event switch

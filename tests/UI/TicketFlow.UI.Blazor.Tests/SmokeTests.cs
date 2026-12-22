@@ -38,6 +38,7 @@ public sealed partial class SmokeTests
             builder.Services.PostConfigure<TicketFlowBlazorUIOptions>(options => options.ResolveWorkspace = http =>
                 ValueTask.FromResult<WorkspaceId?>(http.Request.Cookies["active-workspace"] is { } id ? new WorkspaceId(id) : options.Workspace));
             builder.Services.AddSingleton<IAssistService, TestAssist>();
+            builder.Services.PostConfigure<TicketFlow.Channels.ChannelsOptions>(options => options.SingleThreadKinds.Add(Telegram));
         });
         await SampleHostApp.InitializeAsync(app, seed: true);
         await ProvisionTeamScopedAgentAsync(app.Services);

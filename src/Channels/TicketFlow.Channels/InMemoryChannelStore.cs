@@ -6,10 +6,10 @@ using TicketFlow.Workspaces;
 namespace TicketFlow.Channels;
 
 /// <summary>
-/// Development-only, process-local implementation of the four channel state store contracts. Bounded
+/// Development-only, process-local implementation of the five channel state store contracts. Bounded
 /// (<see cref="MaximumRecords"/> per record kind), serialized by one lock, not durable.
 /// </summary>
-public sealed class InMemoryChannelStore : IChannelEndpointStore, IChannelConversationStateStore, IChannelThreadStore, IChannelDispatchStore
+public sealed class InMemoryChannelStore : IChannelEndpointStore, IChannelConversationStateStore, IChannelThreadStore, IChannelDispatchStore, IChannelThreadActivityStore
 {
     public const int MaximumRecords = 100_000;
 
@@ -20,7 +20,40 @@ public sealed class InMemoryChannelStore : IChannelEndpointStore, IChannelConver
     private readonly Dictionary<(TicketScope Scope, ConversationId Conversation, MessageId Message), StoredChannelDispatch> dispatches = [];
     private readonly Dictionary<(TicketScope Scope, string Receipt), DateTimeOffset> receiptTimes = [];
     private readonly PriorityQueue<(TicketScope Scope, string Receipt), DateTimeOffset> receiptsByAge = new();
+    private readonly Dictionary<(TicketScope Scope, InboxId Inbox, ChannelKind Channel, string Thread), ChannelThreadActivity> activities = [];
     private long nextReference;
+
+    public Task RecordIncomingAsync(TicketScope scope, InboxId inbox, ChannelKind channel, string externalThreadId, DateTimeOffset receivedAt, CancellationToken cancellationToken = default) =>
+        RecordActivity(scope, inbox, channel, externalThreadId, new(ChannelConversationState.Microseconds(receivedAt), null));
+
+    public Task RecordDepartureAsync(TicketScope scope, InboxId inbox, ChannelKind channel, string externalThreadId, DateTimeOffset leftAt, CancellationToken cancellationToken = default) =>
+        RecordActivity(scope, inbox, channel, externalThreadId, new(null, ChannelConversationState.Microseconds(leftAt)));
+
+    private Task RecordActivity(TicketScope scope, InboxId inbox, ChannelKind channel, string externalThreadId, ChannelThreadActivity next)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(externalThreadId);
+        var key = (scope, inbox, channel, externalThreadId);
+        lock (gate)
+        {
+            if (activities.TryGetValue(key, out var current))
+                next = new(Latest(current.LastIncomingAt, next.LastIncomingAt), Latest(current.LeftAt, next.LeftAt));
+            else if (activities.Count >= MaximumRecords)
+                throw new InvalidOperationException("The in-memory channel store is full.");
+            activities[key] = next;
+        }
+        return Task.CompletedTask;
+
+        static DateTimeOffset? Latest(DateTimeOffset? left, DateTimeOffset? right) => left is null || right > left ? right ?? left : left;
+    }
+
+    public Task<ChannelThreadActivity?> GetActivityAsync(TicketScope scope, InboxId inbox, ChannelKind channel, string externalThreadId, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(externalThreadId);
+        lock (gate)
+            return Task.FromResult(activities.GetValueOrDefault((scope, inbox, channel, externalThreadId)));
+    }
 
     /// <summary>At capacity the oldest receipt records (the ones furthest past their correlation grace) are evicted, never refused.</summary>
     public Task<DateTimeOffset> GetOrAddReceiptTimeAsync(TicketScope scope, string receiptKey, DateTimeOffset now, CancellationToken cancellationToken = default)

@@ -15,7 +15,7 @@ namespace TicketFlow.Channels.Stores.Postgres.Tests;
 [TestClass]
 public sealed class PostgresChannelStoreTests
 {
-    private sealed class Database : IAsyncDisposable
+    internal sealed class Database : IAsyncDisposable
     {
         private readonly PostgresTestDatabase storage;
 
@@ -83,7 +83,7 @@ public sealed class PostgresChannelStoreTests
         await using var count = database.Storage.First.CreateCommand("SELECT count(*) FROM tf_channel_receipt_times");
         Assert.AreEqual(0L, await count.ExecuteScalarAsync());
         await using var indexes = database.Storage.First.CreateCommand(
-            "SELECT count(*) FROM pg_indexes WHERE tablename = 'tf_channel_receipt_times' AND indexname IN ('tf_channel_receipt_times_first_seen', 'tf_channel_receipt_times_scope')");
+            "SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'tf_channel_receipt_times' AND indexname IN ('tf_channel_receipt_times_first_seen', 'tf_channel_receipt_times_scope')");
         Assert.AreEqual(2L, await indexes.ExecuteScalarAsync());
     }
 
@@ -99,6 +99,13 @@ public sealed class PostgresChannelStoreTests
     {
         await using var database = await Database.CreateAsync();
         await ChannelStoreContract.VerifyThreadsAsync(database.Store, database.Competing);
+    }
+
+    [TestMethod]
+    public async Task ThreadActivityContract()
+    {
+        await using var database = await Database.CreateAsync();
+        await ChannelStoreContract.VerifyThreadActivityAsync(database.Store, database.Competing);
     }
 
     [TestMethod]
@@ -220,7 +227,7 @@ public sealed class PostgresChannelStoreTests
         Assert.AreEqual("provider-1", sent.ExternalId);
     }
 
-    private static Task<ChannelHost> CreatePostgresHostAsync(Database database, ITicketChannel email)
+    internal static Task<ChannelHost> CreatePostgresHostAsync(Database database, ITicketChannel email)
     {
         var source = database.Storage.First;
         return ChannelHost.CreateAsync(

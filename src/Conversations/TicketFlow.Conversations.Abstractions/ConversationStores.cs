@@ -60,9 +60,25 @@ public sealed record ConversationWrite
     public ConversationChange? Change { get; }
     public string? MutationKey { get; init; }
 
+    /// <summary>For a create with a channel thread: the store refuses with a conflict when the thread's active conversation differs.</summary>
+    public ConversationThreadFence? ThreadFence { get; init; }
+
     /// <summary>The first appended sequence, or <see langword="null"/> when no events are appended.</summary>
     public long? FirstSequence => Events.Count == 0 ? null : Events[0].Sequence;
 }
+
+/// <summary>
+/// Guards a create on a channel thread against concurrent creates: the new conversation is written only while the thread's active
+/// conversation for the same contact (<see cref="ConversationThreadSnapshot.Active"/>) is <see cref="ExpectedActive"/>.
+/// </summary>
+public sealed record ConversationThreadFence(ConversationId? ExpectedActive);
+
+/// <summary>
+/// The conversations of one contact on one channel thread that a new message can join. <see cref="Active"/> is the open, pending or
+/// snoozed one where an agent spoke last (creation counts as speaking), so an answer returns to the agent who asked.
+/// <see cref="Resolved"/> is the most recently resolved one. Closed conversations are never returned.
+/// </summary>
+public sealed record ConversationThreadSnapshot(StoredConversation? Active, StoredConversation? Resolved);
 
 /// <summary>A message's mutable delivery projection. <see cref="DeliveryRevision"/> starts at 1 and fences delivery updates.</summary>
 public sealed record StoredMessage(
@@ -186,7 +202,8 @@ public sealed record ConversationListQuery
         LabelId? label = null,
         ContactId? contact = null,
         int limit = DefaultLimit,
-        ConversationListCursor? after = null)
+        ConversationListCursor? after = null,
+        ChannelThreadRef? thread = null)
     {
         if (inbox == default(InboxId) || assignee == default(UserId) || team == default(TeamId) || label == default(LabelId) || contact == default(ContactId))
             throw new ArgumentException("Criteria must be initialized when supplied.", inbox == default(InboxId) ? nameof(inbox) : assignee == default(UserId) ? nameof(assignee) : team == default(TeamId) ? nameof(team) : label == default(LabelId) ? nameof(label) : nameof(contact));
@@ -205,6 +222,7 @@ public sealed record ConversationListQuery
         Contact = contact;
         Limit = limit;
         After = after;
+        Thread = thread;
     }
 
     public InboxId? Inbox { get; }
@@ -217,7 +235,13 @@ public sealed record ConversationListQuery
     public int Limit { get; }
     public ConversationListCursor? After { get; }
 
-    public ConversationListQuery WithAfter(ConversationListCursor? after) => new(Inbox, Status, Assignee, Unassigned, Team, Label, Contact, Limit, after);
+    /// <summary>
+    /// The channel thread. Thread identifiers are maskable, so <see cref="IConversationService.ListAsync"/> refuses this criterion;
+    /// use <see cref="IConversationService.ListThreadAsync"/>.
+    /// </summary>
+    public ChannelThreadRef? Thread { get; }
+
+    public ConversationListQuery WithAfter(ConversationListCursor? after) => new(Inbox, Status, Assignee, Unassigned, Team, Label, Contact, Limit, after, Thread);
 
     /// <summary>True when <paramref name="conversation"/> satisfies every criterion (not the cursor).</summary>
     public bool Matches(Conversation conversation)
@@ -226,7 +250,7 @@ public sealed record ConversationListQuery
         return (Inbox is null || conversation.Inbox == Inbox) && (Status is null || conversation.Status.Kind == Status)
             && (Assignee is null || conversation.Assignee == Assignee) && (!Unassigned || conversation.Assignee is null)
             && (Team is null || conversation.Team == Team) && (Label is null || conversation.Labels.Contains(Label.Value))
-            && (Contact is null || conversation.Contact == Contact);
+            && (Contact is null || conversation.Contact == Contact) && (Thread is null || Equals(conversation.ChannelThread, Thread));
     }
 
     /// <summary>True when <paramref name="conversation"/> sorts after <see cref="After"/> (or there is no cursor).</summary>
@@ -255,6 +279,8 @@ public sealed record ConversationMutationReceipt(long AfterSequence, int EventCo
 /// revision or timeline; the timeline returns messages with their current delivery state and external identifier.</item>
 /// <item><see cref="ListAsync"/> applies the supplied <see cref="AccessFilter"/> (over <see cref="ConversationAccess.Resource(StoredConversation)"/>)
 /// inside the bounded keyset query, never by post-filtering an unbounded result; untranslatable filters return no rows.</item>
+/// <item>A create with a <see cref="ConversationWrite.ThreadFence"/> checks <see cref="GetThreadAsync"/>'s active conversation and
+/// inserts atomically with respect to other fenced creates on the thread; a mismatch is a <see cref="ConversationWriteConflict"/>.</item>
 /// <item><see cref="DeleteAsync"/> removes the conversation, its timeline and message rows and appends the change.</item>
 /// </list>
 /// </summary>
@@ -297,6 +323,12 @@ public interface IConversationStore
 
     /// <summary>The most recently created conversation in <paramref name="inbox"/> with this thread reference that is not closed.</summary>
     Task<StoredConversation?> FindByThreadAsync(TicketScope scope, InboxId inbox, ChannelThreadRef thread, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// What a new message from <paramref name="contact"/> on <paramref name="thread"/> can join. Active is ordered by the later of
+    /// creation and last outgoing message, Resolved by resolution time (last activity when unknown); ties by identifier, all descending.
+    /// </summary>
+    Task<ConversationThreadSnapshot> GetThreadAsync(TicketScope scope, InboxId inbox, ContactId contact, ChannelThreadRef thread, CancellationToken cancellationToken = default);
 
     Task<ConversationPage> ListAsync(TicketScope scope, ConversationListQuery query, AccessFilter filter, CancellationToken cancellationToken = default);
 }

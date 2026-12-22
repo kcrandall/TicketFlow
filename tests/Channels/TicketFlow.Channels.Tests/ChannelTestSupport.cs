@@ -40,6 +40,8 @@ internal static class ChannelTestSupport
         ConversationConflict conflict => throw new AssertFailedException($"Expected applied but was conflict {conflict.CurrentRevision}."),
         ConversationRefused refused => throw new AssertFailedException($"Expected applied but was refused: {refused.Reason}."),
         ReplyWindowClosed => throw new AssertFailedException("Expected applied but the reply window was closed."),
+        ChannelCustomerLeft => throw new AssertFailedException("Expected applied but the customer left."),
+        ConversationSuperseded => throw new AssertFailedException("Expected applied but the conversation was superseded."),
     };
 
     public static MessageId OutgoingId(ConversationApplied applied) =>

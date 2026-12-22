@@ -41,7 +41,8 @@ public sealed record StartConversationRequest(
     TeamId? Team = null,
     UserId? Assignee = null,
     IncomingMessageDraft? InitialMessage = null,
-    ConversationId? Id = null);
+    ConversationId? Id = null,
+    ConversationThreadFence? ThreadFence = null);
 
 /// <summary>
 /// A channel delivery report, correlated either by conversation and message identifier or by inbox and external (provider) message
@@ -179,6 +180,9 @@ public sealed record ConversationView(
     long LastSequence,
     IReadOnlyList<MaskedField> MaskedFields)
 {
+    /// <summary>When the conversation was last resolved; <see langword="null"/> while it is active.</summary>
+    public DateTimeOffset? ResolvedAt { get; init; }
+
     public override string ToString() => $"ConversationView {{ Id = {Id}, Revision = {Revision} }}";
 }
 
@@ -199,6 +203,9 @@ public union TimelineReadResult(TimelinePage, ConversationNotFound, Conversation
 public sealed record ConversationListPage(IReadOnlyList<ConversationView> Conversations, string? NextCursor);
 
 public union ConversationListResult(ConversationListPage, ConversationRefused);
+
+/// <summary>Outcome of listing the conversations on one channel thread. Switch over every case without a discard arm.</summary>
+public union ConversationThreadListResult(ConversationListPage, ConversationNotFound, ConversationRefused);
 
 /// <summary>
 /// Access-checked conversation commands and reads. Every read and mutation authorizes through <see cref="IAccessEvaluator"/>; list
@@ -264,6 +271,14 @@ public interface IConversationService
 
     /// <summary>Requires <c>conversation:read</c>; rows are filtered by the planned Access filter inside the store query.</summary>
     Task<ConversationListResult> ListAsync(PrincipalRef actor, ConversationListQuery query, string? cursor = null, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// The conversations on the same channel thread as <paramref name="id"/> (same inbox and contact), newest activity first,
+    /// including <paramref name="id"/> itself. Requires <c>conversation:read</c> on <paramref name="id"/>; the others are filtered
+    /// by the planned Access filter inside the store query. The thread identifier itself is never accepted or returned unmasked. A
+    /// conversation without a channel thread is listed alone.
+    /// </summary>
+    Task<ConversationThreadListResult> ListThreadAsync(PrincipalRef actor, ConversationId id, int limit = ConversationListQuery.DefaultLimit, string? cursor = null, CancellationToken cancellationToken = default);
 
     /// <summary>Requires <c>conversation:ingest</c>: the newest conversation of the inbox with this channel thread that is not closed.</summary>
     Task<ConversationReadResult> FindByThreadAsync(PrincipalRef actor, InboxId inbox, ChannelThreadRef thread, CancellationToken cancellationToken = default);

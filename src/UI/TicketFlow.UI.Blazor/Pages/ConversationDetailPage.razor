@@ -1,6 +1,7 @@
 @inherits UiPageBase
 @using TicketFlow.Assist
 @using TicketFlow.Automation
+@using TicketFlow.Channels
 @using TicketFlow.Contacts
 @using TicketFlow.Conversations
 @using TicketFlow.Routing
@@ -87,7 +88,36 @@ else
                     </div>
                 }
                 @{ DateOnly? day = null; }
-                @foreach (var item in timeline)
+                @if (others.Count > 0)
+                {
+                    <div class="tf-event"><LucideIcon Name="history" Size="12" />
+                        @if (showHistory)
+                        {
+                            <a href="@Url($"conversations/{Uri.EscapeDataString(conversation.Id.Value)}")">Hide earlier conversations</a>
+                        }
+                        else
+                        {
+                            <a href="@Url($"conversations/{Uri.EscapeDataString(conversation.Id.Value)}?history=1")">Show earlier conversations on this channel</a>
+                        }
+                    </div>
+                }
+                @foreach (var (segment, items) in segments)
+                {
+                    @if (segments.Count > 1)
+                    {
+                        day = null;
+                        <div class="tf-event" data-thread-conversation="@segment.Id.Value"><LucideIcon Name="messages-square" Size="12" />
+                            @if (segment.Id == conversation.Id)
+                            {
+                                <strong>This conversation</strong>
+                            }
+                            else
+                            {
+                                <a href="@Url($"conversations/{Uri.EscapeDataString(segment.Id.Value)}")">Conversation from @UiFormat.Short(segment.CreatedAt)</a><span>· @UiFormat.Status(segment.Status.Kind)</span>
+                            }
+                        </div>
+                    }
+                @foreach (var item in items)
                 {
                     var current = DateOnly.FromDateTime(item.Event.OccurredAt.UtcDateTime);
                     if (day != current)
@@ -136,24 +166,37 @@ else
                             break;
                     }
                 }
+                }
                 @if (timeline.Count == 0)
                 {
                     <EmptyState Icon="message-square" Title="No messages yet" />
                 }
             </div>
             <div class="tf-typing" id="tf-typing" aria-live="polite"></div>
-            @if (Session.CanAny(AccessPermissions.ConversationReply, AccessPermissions.NoteWrite) && conversation.Status.Kind != ConversationStatusKind.Closed)
+            @if (continuedIn is { } next)
+            {
+                <div class="tf-card__content" style="padding-bottom:0">
+                    <div class="tf-alert tf-alert--info" id="tf-continued"><LucideIcon Name="corner-down-right" Size="16" Class="tf-alert__icon" /><div class="tf-alert__body"><div class="tf-alert__title">The customer continued in a newer conversation</div><div class="tf-small"><a href="@Url($"conversations/{Uri.EscapeDataString(next.Value)}")">Open it to reply</a></div></div></div>
+                </div>
+            }
+            else if (replyNotice is not null)
+            {
+                <div class="tf-card__content" style="padding-bottom:0">
+                    <div class="tf-alert tf-alert--warning" id="tf-reply-notice"><LucideIcon Name="clock-alert" Size="16" Class="tf-alert__icon" /><div class="tf-alert__body"><div class="tf-alert__title">@replyNotice</div></div></div>
+                </div>
+            }
+            @if ((CanReply || Session.Can(AccessPermissions.NoteWrite)) && conversation.Status.Kind != ConversationStatusKind.Closed)
             {
                 <TfForm Action="conversation.send" Revision="conversation.Revision" Class="tf-composer" Id="tf-composer">
                     <div class="tf-composer__bar">
                         <div class="tf-composer__tabs" role="radiogroup" aria-label="Message type">
-                            @if (Session.Can(AccessPermissions.ConversationReply))
+                            @if (CanReply)
                             {
                                 <label><input type="radio" name="kind" value="reply" checked="@(Session.FormValue("kind", "reply") == "reply")" />Reply</label>
                             }
                             @if (Session.Can(AccessPermissions.NoteWrite))
                             {
-                                <label><input type="radio" name="kind" value="note" checked="@(Session.FormValue("kind", Session.Can(AccessPermissions.ConversationReply) ? "reply" : "note") == "note")" />Private note</label>
+                                <label><input type="radio" name="kind" value="note" checked="@(!CanReply || Session.FormValue("kind", "reply") == "note")" />Private note</label>
                             }
                         </div>
                         <span class="tf-spacer"></span>
@@ -288,6 +331,18 @@ else
                 }
             </div>
 
+            @if (canSplit)
+            {
+                <div class="tf-side-section">
+                    <div class="tf-side-section__title">New topic</div>
+                    <TfForm Action="conversation.split" Class="tf-field">
+                        <input type="hidden" name="request" value="@Guid.NewGuid().ToString("N")" />
+                        <button class="tf-button tf-button--outline tf-button--sm" type="submit"><LucideIcon Name="split" Size="14" />Split into a new conversation</button>
+                        <span class="tf-small tf-muted">The customer's next message goes there.</span>
+                    </TfForm>
+                </div>
+            }
+
             @if (macros.Count > 0 && Session.Can(AutomationPermissions.MacroRun))
             {
                 <div class="tf-side-section">
@@ -397,7 +452,19 @@ else
     private ConversationView? conversation;
     private string? missing;
     private readonly List<TimelineEventView> timeline = [];
+    private readonly List<(ConversationView Conversation, List<TimelineEventView> Events)> segments = [];
+    private List<ConversationView> others = [];
+    private ConversationId? continuedIn;
+    private string? replyNotice;
+    private bool showHistory;
+    private bool canSplit;
     private SlaStatusView? sla;
+
+    /// <summary>Earlier conversations rendered at once, and events read from each: history is context, not an export.</summary>
+    private const int MaximumHistory = 10;
+    private const int MaximumHistoryEvents = 100;
+
+    private bool CanReply => continuedIn is null && Session.Can(AccessPermissions.ConversationReply);
     private ContactView? contact;
     private List<string> agents = [];
     private List<StoredMacro> macros = [];
@@ -437,8 +504,11 @@ else
                 return;
         }
         var loaded = conversation!;
+        showHistory = Session.Http.Request.Query["history"] == "1";
         var workspaceTask = LoadWorkspaceAsync();
         var timelineTask = LoadTimelineAsync(service, id);
+        var threadTask = loaded.ChannelThread is null ? Task.CompletedTask : LoadThreadAsync(service, loaded);
+        var windowTask = LoadReplyWindowAsync(id);
         var slaTask = Service<ISlaService>()?.GetStatusAsync(Actor, id, Aborted);
         var contactTask = Service<IContactService>()?.GetAsync(Actor, loaded.Contact, Aborted);
         var availabilityTask = Service<IAgentAvailabilityService>()?.ListAsync(Actor, null, 100, Aborted);
@@ -448,7 +518,7 @@ else
         var lockTask = collisions?.GetReplyLockAsync(Actor, id, Aborted);
         var activityTask = collisions?.ListActivityAsync(Actor, id, Aborted);
 
-        var pending = new List<Task>(9) { workspaceTask, timelineTask };
+        var pending = new List<Task>(11) { workspaceTask, timelineTask, threadTask, windowTask };
         if (slaTask is not null) pending.Add(slaTask);
         if (contactTask is not null) pending.Add(contactTask);
         if (availabilityTask is not null) pending.Add(availabilityTask);
@@ -457,6 +527,7 @@ else
         if (lockTask is not null) pending.Add(lockTask);
         if (activityTask is not null) pending.Add(activityTask);
         await Task.WhenAll(pending);
+        segments.Add((loaded, timeline));
 
         if (slaTask is not null && await slaTask is TicketValue<SlaStatusView> status)
             sla = status.Value;
@@ -494,13 +565,45 @@ else
             draft = state.Draft;
             summary = state.Summary;
         }
-        var users = timeline.Select(item => item.Event.Actor).Where(actor => actor.Kind == AccessActorKind.User).Select(actor => (UserId?)new UserId(actor.Id))
+        var users = segments.SelectMany(segment => segment.Events).Select(item => item.Event.Actor).Where(actor => actor.Kind == AccessActorKind.User).Select(actor => (UserId?)new UserId(actor.Id))
             .Concat(agents.Select(agent => (UserId?)new UserId(agent))).Concat(loaded.Participants.Select(user => (UserId?)user)).Concat(viewers.Select(user => (UserId?)new UserId(user)));
         await Session.LoadUsersAsync(users);
         participants = [.. loaded.Participants.Select(user => Session.UserName(user))];
         viewers = [.. viewers.Select(user => Session.UserName(new UserId(user)))];
         if (lockHolder is not null)
             lockHolder = Session.UserName(new UserId(lockHolder));
+    }
+
+    /// <summary>The other conversations on this channel thread that the viewer may read; their timelines only when asked for.</summary>
+    private async Task LoadThreadAsync(IConversationService service, ConversationView loaded)
+    {
+        if (await service.ListThreadAsync(Actor, loaded.Id, 25, null, Aborted) is not ConversationListPage page)
+            return;
+        others = [.. page.Conversations.Where(item => item.Id != loaded.Id)];
+        var kind = loaded.ChannelThread!.Channel;
+        var singleThread = Service<Microsoft.Extensions.Options.IOptions<ChannelsOptions>>()?.Value.IsSingleThread(Service<IChannelRegistry>(), new ChannelKind(kind)) == true;
+        canSplit = singleThread && Service<IConversationSplitService>() is not null
+            && Session.Can(AccessPermissions.ConversationReply) && Session.Can(ConversationPermissions.Create);
+        if (singleThread && loaded.Status.Kind is ConversationStatusKind.Resolved or ConversationStatusKind.Closed)
+            continuedIn = others.Where(item => item.Status.Kind is not (ConversationStatusKind.Resolved or ConversationStatusKind.Closed))
+                .OrderByDescending(item => item.LastOutgoingAt > item.CreatedAt ? item.LastOutgoingAt : item.CreatedAt).Select(item => (ConversationId?)item.Id).FirstOrDefault();
+        if (!showHistory)
+            return;
+        foreach (var earlier in others.OrderByDescending(item => item.CreatedAt).Take(MaximumHistory).Reverse())
+            if (await service.ReadTimelineAsync(Actor, earlier.Id, Math.Max(0, earlier.LastSequence - MaximumHistoryEvents), MaximumHistoryEvents, Aborted) is TimelinePage events)
+                segments.Add((earlier, [.. events.Events]));
+    }
+
+    private async Task LoadReplyWindowAsync(ConversationId id)
+    {
+        if (!Session.Can(AccessPermissions.ConversationReply) || Service<IChannelReplyService>() is not { } replies)
+            return;
+        replyNotice = await replies.GetReplyWindowAsync(Actor, id, Aborted) switch
+        {
+            ReplyWindowClosed => "The reply window is closed. Replies cannot be delivered until the customer writes again.",
+            ChannelCustomerLeft => "The customer left this chat. Replies cannot be delivered until they write again.",
+            ReplyWindowOpen or ConversationNotFound or ConversationRefused => null,
+        };
     }
 
     private async Task LoadTimelineAsync(IConversationService service, ConversationId id)
@@ -555,6 +658,8 @@ else
                 "sla.warning" => ("alarm-clock", "SLA target at risk"),
                 "sla.met" => ("shield-check", "SLA target met"),
                 "sla.applied" or "automation.applied" => null,
+                IConversationSplitService.TimelineKind => ("split", extension.Payload.StartsWith("{\"to\"", StringComparison.Ordinal)
+                    ? $"{who} split a new conversation from this one" : $"{who} started this conversation from an earlier one"),
                 var kind => ("puzzle", kind),
             },
             _ => null,

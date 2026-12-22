@@ -1,8 +1,10 @@
 using TicketFlow.Assist;
 using TicketFlow.Automation;
+using TicketFlow.Channels;
 using TicketFlow.Conversations;
 using TicketFlow.Core;
 using TicketFlow.UI.Blazor.Pages;
+using TicketFlow.Workspaces;
 
 namespace TicketFlow.UI.Blazor.Infrastructure;
 
@@ -23,6 +25,7 @@ public static partial class UiActions
             service.UpdateLabelsAsync(context.Actor, id, [new LabelId(context.Require("label", "Label").ToLowerInvariant().Replace(' ', '-'))], [], revision, context.Aborted));
         handlers["conversation.labels.remove"] = context => CommandAsync(context, "Label removed", (service, id, revision) =>
             service.UpdateLabelsAsync(context.Actor, id, [], [new LabelId(context.Require("label", "Label"))], revision, context.Aborted));
+        handlers["conversation.split"] = SplitAsync;
         handlers["conversation.macro"] = MacroAsync;
         handlers["conversation.canned"] = CannedAsync;
         handlers["conversation.assist.draft"] = DraftAsync;
@@ -42,6 +45,19 @@ public static partial class UiActions
             return UiOutcome.NotFound();
         // Every state-changing command is fenced on the revision the agent saw.
         return UiOutcomes.From(await command(service, ConversationFromPath(context), context.RequireRevision()), success);
+    }
+
+    private static async Task<UiActionResult> SplitAsync(UiActionContext context)
+    {
+        if (context.Session.Service<IConversationSplitService>() is not { } service)
+            return UiOutcome.NotFound();
+        return await service.SplitAsync(context.Actor, ConversationFromPath(context), new SplitConversationRequest(context.Require("request", "Request"),
+            InboxCarryOver.Assignee | InboxCarryOver.Team), context.Aborted) switch
+        {
+            ConversationSplit split => UiOutcome.Success("New conversation started", $"conversations/{Uri.EscapeDataString(split.Created.Value)}"),
+            ConversationNotFound => UiOutcome.NotFound(),
+            ConversationRefused refused => UiOutcomes.From((ConversationCommandResult)refused, ""),
+        };
     }
 
     private static ConversationStatus Status(string value) => value switch
@@ -66,7 +82,9 @@ public static partial class UiActions
         var revision = context.RequireRevision();
         var result = note
             ? await service.AddNoteAsync(context.Actor, id, new NoteDraft(body), revision, context.Aborted)
-            : await service.ReplyAsync(context.Actor, id, new OutgoingMessageDraft(body), revision, context.Aborted);
+            : context.Session.Service<IChannelReplyService>() is { } replies
+                ? (await replies.ReplyAsync(context.Actor, id, new OutgoingMessageDraft(body), revision, context.Aborted)).ToCommandResult()
+                : await service.ReplyAsync(context.Actor, id, new OutgoingMessageDraft(body), revision, context.Aborted);
         var outcome = UiOutcomes.From(result, note ? "Note added" : "Reply sent");
         if (result.Value is ConversationApplied applied && context.Flag("resolve"))
             outcome = UiOutcomes.From(await service.ChangeStatusAsync(context.Actor, id, ConversationStatus.Resolved, applied.Revision, context.Aborted),

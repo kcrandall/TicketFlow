@@ -97,6 +97,24 @@ public sealed class InboxService : IInboxService
         return Map(await inboxes.UpdateAsync(actor.Scope, inbox, expectedRevision, cancellationToken).ConfigureAwait(false));
     }
 
+    public async Task<TicketResult<StoredInbox>> UpdateAsync(PrincipalRef actor, InboxId id, Func<InboxThreadSettings, Inbox> replacement, long expectedRevision, CancellationToken cancellationToken = default)
+    {
+        RequireActor(actor);
+        RequireId(id);
+        ArgumentNullException.ThrowIfNull(replacement);
+        var refused = await AuthorizeAsync(evaluator, actor, WorkspacePermissions.InboxManage, WorkspaceResources.Inbox(actor.Scope, id), cancellationToken).ConfigureAwait(false)
+            ?? ValidateRevision(expectedRevision);
+        if (refused is not null)
+            return refused;
+        var current = await inboxes.GetAsync(actor.Scope, id, cancellationToken).ConfigureAwait(false);
+        if (Fence(current?.Revision, expectedRevision) is { } fenced)
+            return fenced;
+        var inbox = replacement(current!.Inbox.Threading);
+        if (inbox.Id != id)
+            throw new ArgumentException("The replacement must keep the inbox identifier.", nameof(replacement));
+        return await UpdateAsync(actor, inbox, expectedRevision, cancellationToken).ConfigureAwait(false);
+    }
+
     /// <summary>
     /// Deletes the inbox and then revokes its inbox agent grants (<see cref="InboxAgentGrants"/>) through
     /// <see cref="IAccessAdministrator"/>. The actor needs the authority to revoke them (checked in bounded batches before anything is

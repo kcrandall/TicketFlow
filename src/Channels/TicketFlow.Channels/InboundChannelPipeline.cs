@@ -31,6 +31,9 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
     private readonly ChannelsOptions options;
     private readonly TimeProvider time;
     private readonly ILogger logger;
+    private readonly IChannelRegistry? registry;
+    private readonly ISingleThreadPolicy policy;
+    private readonly IChannelThreadActivityStore? activity;
 
     public InboundChannelPipeline(
         IChannelEndpointStore endpoints,
@@ -43,8 +46,14 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
         IAccessEvaluator evaluator,
         IOptions<ChannelsOptions> options,
         TimeProvider time,
-        ILogger<InboundChannelPipeline>? logger = null)
+        ILogger<InboundChannelPipeline>? logger = null,
+        IChannelRegistry? registry = null,
+        ISingleThreadPolicy? policy = null,
+        IChannelThreadActivityStore? activity = null)
     {
+        this.registry = registry;
+        this.policy = policy ?? new InboxSingleThreadPolicy();
+        this.activity = activity;
         this.endpoints = endpoints ?? throw new ArgumentNullException(nameof(endpoints));
         this.states = states ?? throw new ArgumentNullException(nameof(states));
         this.threads = threads ?? throw new ArgumentNullException(nameof(threads));
@@ -110,7 +119,10 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
         {
             if (!await evaluator.PermittedAsync(actor, ConversationPermissions.Ingest, ConversationAccess.Resource(owner), cancellationToken).ConfigureAwait(false))
                 return InboundRejected.Of(InboundRejection.Forbidden);
-            await RecordStateAsync(scope, inboxId, existing.Conversation, existing.Message, message, receivedAt, recipient, contact: null, replay: true, cancellationToken).ConfigureAwait(false);
+            // Providers without message times report the redelivery's own time: the customer did not write again.
+            var recorded = await states.GetAsync(scope, existing.Conversation, cancellationToken).ConfigureAwait(false);
+            var observedAt = (recorded?.State.LastIncomingAt ?? owner.Conversation.LastIncomingAt) is { } last && last < receivedAt ? last : receivedAt;
+            await RecordStateAsync(scope, inboxId, existing.Conversation, existing.Message, message, observedAt, recipient, contact: null, replay: true, cancellationToken).ConfigureAwait(false);
             return new InboundRecorded(existing.Conversation, existing.Message, false, true);
         }
 
@@ -143,6 +155,21 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
             return InboundRejected.Of(InboundRejection.ContactBlocked, "The contact is blocked.");
         }
 
+        ChannelThreadRef? thread = null;
+        if (message.ExternalThreadId is { } threadId)
+        {
+            try
+            {
+                thread = new ChannelThreadRef(message.Channel.Value, threadId);
+            }
+            catch (ArgumentException)
+            {
+                thread = null;
+            }
+        }
+        if (thread is not null && options.IsSingleThread(registry, message.Channel))
+            return await ReceiveSingleThreadAsync(actor, inbox.Inbox, contact.Id, thread, draft, message, receivedAt, recipient, cancellationToken).ConfigureAwait(false);
+
         if (await CorrelateAsync(actor, scope, inboxId, contact.Id, message, cancellationToken).ConfigureAwait(false) is { } conversationId)
         {
             var appended = await conversations.AppendIncomingAsync(actor, conversationId, draft, cancellationToken).ConfigureAwait(false);
@@ -161,18 +188,6 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
             }
         }
 
-        ChannelThreadRef? thread = null;
-        if (message.ExternalThreadId is { } threadId)
-        {
-            try
-            {
-                thread = new ChannelThreadRef(message.Channel.Value, threadId);
-            }
-            catch (ArgumentException)
-            {
-                thread = null;
-            }
-        }
         var start = await conversations.StartAsync(actor, new StartConversationRequest(inboxId, contact.Id, thread, InitialMessage: draft), cancellationToken).ConfigureAwait(false);
         return start switch
         {
@@ -182,6 +197,75 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
             ConversationRefused refused => Rejected(refused),
         };
     }
+
+    private const int MaximumSelectionAttempts = 8;
+
+    /// <summary>
+    /// One endless thread per customer: the policy picks a conversation or asks for a new one. Creation is fenced on the active
+    /// conversation the policy saw, so messages racing after a resolution join one new conversation instead of each starting one.
+    /// </summary>
+    private async Task<InboundResult> ReceiveSingleThreadAsync(PrincipalRef actor, Inbox inbox, ContactId contact, ChannelThreadRef thread, IncomingMessageDraft draft,
+        InboundChannelMessage message, DateTimeOffset receivedAt, ChannelRecipient recipient, CancellationToken cancellationToken)
+    {
+        var scope = message.Scope;
+        var carryAllowed = ~InboxCarryOver.None;
+        for (var attempt = 0; attempt < MaximumSelectionAttempts; attempt++)
+        {
+            var snapshot = await conversationStore.GetThreadAsync(scope, inbox.Id, contact, thread, cancellationToken).ConfigureAwait(false);
+            var quoted = await ReferencedAsync(scope, inbox.Id, contact, message, cancellationToken).ConfigureAwait(false);
+            var decision = await policy.DecideAsync(new SingleThreadContext(scope, inbox, contact, message, snapshot.Active, snapshot.Resolved, quoted, time.GetUtcNow()), cancellationToken).ConfigureAwait(false);
+            switch (decision)
+            {
+                case ReuseConversation reuse:
+                    if (reuse.Conversation != snapshot.Active?.Id && reuse.Conversation != snapshot.Resolved?.Id && reuse.Conversation != quoted?.Id)
+                        throw new InvalidOperationException("The single-thread policy chose a conversation that was not offered.");
+                    switch (await conversations.AppendIncomingAsync(actor, reuse.Conversation, draft, cancellationToken).ConfigureAwait(false))
+                    {
+                        case ConversationApplied applied:
+                            return await RecordedAsync(scope, inbox.Id, applied, started: false, message, receivedAt, recipient, contact, cancellationToken).ConfigureAwait(false);
+                        case ConversationConflict:
+                            return InboundRejected.Of(InboundRejection.Rejected, "Concurrent writers kept winning; retry.");
+                        case ConversationNotFound:
+                        case ConversationRefused { Reason: ConversationRefusal.Closed }:
+                            continue;
+                        case ConversationRefused refused:
+                            return Rejected(refused);
+                    }
+                    break;
+                case StartNewConversation start:
+                    var carry = (start.CarryOver ?? inbox.Threading.CarryOver) & carryAllowed;
+                    var previous = carry == InboxCarryOver.None ? null
+                        : snapshot.Active ?? await LatestAsync(scope, inbox.Id, contact, thread, cancellationToken).ConfigureAwait(false);
+                    var request = SingleThreadStart.Request(inbox.Id, contact, thread, previous?.Conversation, carry) with
+                    {
+                        InitialMessage = draft,
+                        ThreadFence = new ConversationThreadFence(snapshot.Active?.Id),
+                    };
+                    switch (await conversations.StartAsync(actor, request, cancellationToken).ConfigureAwait(false))
+                    {
+                        case ConversationApplied applied:
+                            return await RecordedAsync(scope, inbox.Id, applied, started: !applied.Replayed, message, receivedAt, recipient, contact, cancellationToken).ConfigureAwait(false);
+                        case ConversationConflict:
+                            continue;
+                        case ConversationNotFound:
+                            return InboundRejected.Of(InboundRejection.Invalid, "The conversation could not be started.");
+                        case ConversationRefused when carry != InboxCarryOver.None:
+                            // The previous team may be gone, or the channel principal's grants may not cover it: the message matters more.
+                            carryAllowed = carry.HasFlag(InboxCarryOver.Team) ? ~InboxCarryOver.Team : InboxCarryOver.None;
+                            continue;
+                        case ConversationRefused refused:
+                            return Rejected(refused);
+                    }
+                    break;
+            }
+        }
+        return InboundRejected.Of(InboundRejection.Rejected, "The channel thread kept changing; retry.");
+    }
+
+    /// <summary>The thread's latest conversation in any status, closed included. Trusted read: only the inbox's carry-over choices are copied.</summary>
+    private async Task<StoredConversation?> LatestAsync(TicketScope scope, InboxId inbox, ContactId contact, ChannelThreadRef thread, CancellationToken cancellationToken) =>
+        (await conversationStore.ListAsync(scope, new ConversationListQuery(inbox, contact: contact, limit: 1, thread: thread), AllowAllFilter.Instance, cancellationToken).ConfigureAwait(false))
+            .Conversations is [var latest, ..] ? latest : null;
 
     private static readonly string[] SubjectPrefixes = ["re:", "fw:", "fwd:", "aw:", "sv:"];
 
@@ -203,8 +287,8 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
         return new InboundRecorded(applied.Conversation, incoming.Id, started, applied.Replayed);
     }
 
-    /// <summary>Reference chain first (In-Reply-To, then References newest first), then channel thread, then subject ticket tag; same contact, not closed.</summary>
-    private async Task<ConversationId?> CorrelateAsync(PrincipalRef actor, TicketScope scope, InboxId inbox, ContactId contact, InboundChannelMessage message, CancellationToken cancellationToken)
+    /// <summary>The conversation of a referenced message (In-Reply-To, then References newest first); same contact, not closed.</summary>
+    private async Task<StoredConversation?> ReferencedAsync(TicketScope scope, InboxId inbox, ContactId contact, InboundChannelMessage message, CancellationToken cancellationToken)
     {
         List<string>? references = null;
         HashSet<string>? seenRefs = null;
@@ -228,11 +312,19 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
         AddCandidate(message.InReplyTo);
         for (var i = message.References.Count - 1; i >= 0; i--)
             AddCandidate(message.References[i]);
-        if (references is { Count: > 0 }
+        return references is { Count: > 0 }
             && await threads.FindConversationAsync(scope, inbox, references, cancellationToken).ConfigureAwait(false) is { } referenced
             && await conversationStore.GetAsync(scope, referenced, cancellationToken).ConfigureAwait(false) is { } stored
-            && stored.Conversation.Contact == contact && stored.Conversation.Status.Value is not ClosedStatus)
-            return referenced;
+            && stored.Conversation.Inbox == inbox && stored.Conversation.Contact == contact && stored.Conversation.Status.Value is not ClosedStatus
+            ? stored
+            : null;
+    }
+
+    /// <summary>Reference chain first, then channel thread, then subject ticket tag; same contact, not closed.</summary>
+    private async Task<ConversationId?> CorrelateAsync(PrincipalRef actor, TicketScope scope, InboxId inbox, ContactId contact, InboundChannelMessage message, CancellationToken cancellationToken)
+    {
+        if (await ReferencedAsync(scope, inbox, contact, message, cancellationToken).ConfigureAwait(false) is { } referenced)
+            return referenced.Id;
 
         if (message.ExternalThreadId is { } threadId)
         {
@@ -296,6 +388,9 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
     private async Task RecordStateAsync(TicketScope scope, InboxId inbox, ConversationId conversation, MessageId messageId, InboundChannelMessage message,
         DateTimeOffset receivedAt, ChannelRecipient recipient, ContactId? contact, bool replay, CancellationToken cancellationToken)
     {
+        var singleThread = options.IsSingleThread(registry, message.Channel);
+        if (activity is not null && singleThread && message.ExternalThreadId is { } activeThread)
+            await activity.RecordIncomingAsync(scope, inbox, message.Channel, activeThread, receivedAt, cancellationToken).ConfigureAwait(false);
         var ownReference = ChannelText.NormalizeReference(message.ExternalMessageId);
         for (var attempt = 0; attempt < 8; attempt++)
         {
@@ -317,7 +412,8 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
                 break;
         }
 
-        if (replay)
+        // On an endless thread a quote may point at another conversation, so it is never claimed for this one.
+        if (replay || singleThread)
         {
             if (ownReference is not null)
                 await threads.AddAsync(scope, inbox, conversation, [new ChannelMessageReference(ownReference, MessageDirection.Incoming, messageId)], time.GetUtcNow(), cancellationToken).ConfigureAwait(false);

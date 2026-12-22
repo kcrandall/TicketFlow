@@ -114,7 +114,7 @@ public sealed class EnvelopeFlowSmsChannel(ISmsTransport transport, IEnvelopeFlo
     public ChannelKind Kind => EnvelopeFlowChannelKinds.Sms;
 
     public ChannelCapabilities Capabilities { get; } = new((transport.Capabilities.DeliveryReceipts ? ChannelFeatures.DeliveryReceipts : ChannelFeatures.None)
-        | (transport.Capabilities.ReadReceipts ? ChannelFeatures.ReadReceipts : ChannelFeatures.None), maximumBodyLength: 1600);
+        | (transport.Capabilities.ReadReceipts ? ChannelFeatures.ReadReceipts : ChannelFeatures.None) | ChannelFeatures.SingleThread, maximumBodyLength: 1600);
 
     public IReadOnlyList<ContactIdentityKind> RecipientKinds { get; } = [ContactIdentityKind.Phone];
 
@@ -143,16 +143,35 @@ public sealed class EnvelopeFlowSmsChannel(ISmsTransport transport, IEnvelopeFlo
 /// WhatsApp over <see cref="IWhatsAppTransport"/>. Destinations are encoded with <see cref="EnvelopeFlowDestinations"/>; the provider
 /// re-resolves the binding (and enforces the 24-hour window from TicketFlow's last customer message time). A
 /// <see cref="ChannelTemplate"/> is sent as an approved template; otherwise free text, optionally quoting the customer's last message.
+/// A customer has one endless thread, so the inbox's thread settings apply.
 /// </summary>
-public sealed class EnvelopeFlowWhatsAppChannel(IWhatsAppTransport transport, IOptions<EnvelopeFlowIntegrationOptions> options) : IEnvelopeFlowChannel
+public sealed class EnvelopeFlowWhatsAppChannel : IEnvelopeFlowChannel
 {
-    private readonly IWhatsAppTransport transport = transport ?? throw new ArgumentNullException(nameof(transport));
-    private readonly EnvelopeFlowIntegrationOptions options = (options ?? throw new ArgumentNullException(nameof(options))).Value;
+    private readonly Func<TicketScope, string, CancellationToken, ValueTask<IWhatsAppTransport?>> select;
+    private readonly EnvelopeFlowIntegrationOptions options;
+
+    /// <summary>Sends every configuration through one transport.</summary>
+    public EnvelopeFlowWhatsAppChannel(IWhatsAppTransport transport, IOptions<EnvelopeFlowIntegrationOptions> options)
+        : this(Fixed(transport), options) { }
+
+    internal EnvelopeFlowWhatsAppChannel(Func<TicketScope, string, CancellationToken, ValueTask<IWhatsAppTransport?>> select, IOptions<EnvelopeFlowIntegrationOptions> options)
+    {
+        this.select = select;
+        this.options = (options ?? throw new ArgumentNullException(nameof(options))).Value;
+        this.options.Validate();
+        Capabilities = new(ChannelFeatures.ReplyWindow | ChannelFeatures.Templates | ChannelFeatures.DeliveryReceipts | ChannelFeatures.ReadReceipts | ChannelFeatures.SingleThread,
+            TimeSpan.FromHours(24), maximumBodyLength: this.options.WhatsAppMaximumBodyLength);
+    }
+
+    private static Func<TicketScope, string, CancellationToken, ValueTask<IWhatsAppTransport?>> Fixed(IWhatsAppTransport transport)
+    {
+        ArgumentNullException.ThrowIfNull(transport);
+        return (_, _, _) => ValueTask.FromResult<IWhatsAppTransport?>(transport);
+    }
 
     public ChannelKind Kind => EnvelopeFlowChannelKinds.WhatsApp;
 
-    public ChannelCapabilities Capabilities { get; } = new(ChannelFeatures.ReplyWindow | ChannelFeatures.Templates | ChannelFeatures.DeliveryReceipts | ChannelFeatures.ReadReceipts,
-        TimeSpan.FromHours(24), maximumBodyLength: 4096);
+    public ChannelCapabilities Capabilities { get; }
 
     public IReadOnlyList<ContactIdentityKind> RecipientKinds { get; } = [ContactIdentityKind.WhatsApp, ContactIdentityKind.Phone];
 
@@ -163,7 +182,11 @@ public sealed class EnvelopeFlowWhatsAppChannel(IWhatsAppTransport transport, IO
             return new ChannelSendRejected("attachments-unsupported", retryable: false);
         if (EnvelopeFlowDestinations.Encode(message.Scope, message.Binding.ConfigurationId, message.Conversation) is not { } destinationId)
             return new ChannelSendRejected("destination-too-long", retryable: false);
+        if (await select(message.Scope, message.Binding.ConfigurationId, cancellationToken).ConfigureAwait(false) is not { } transport)
+            return new ChannelSendRejected("provider-missing", retryable: false);
         WhatsAppSendRequest request;
+        // Quotes only exist at the provider that issued the id: Twilio and Bird refuse Meta's, for example after an inbox switched provider.
+        var quote = message.Template is null && options.QuoteWhatsAppReplies && message.Thread.InReplyTo is { } quoted && quoted.StartsWith("wamid.", StringComparison.Ordinal) ? quoted : null;
         try
         {
             var content = message.Template is { } template
@@ -171,11 +194,19 @@ public sealed class EnvelopeFlowWhatsAppChannel(IWhatsAppTransport transport, IO
                     template.Parameters.Count == 0 ? [] : [new WhatsAppTextComponent(WhatsAppComponentKind.Body, template.Parameters)]))
                 : new WhatsAppMessage(Text: message.Body)
                 {
-                    ReplyToMessageId = options.QuoteWhatsAppReplies && message.Thread.InReplyTo is { } quoted && quoted.StartsWith("wamid.", StringComparison.Ordinal) ? quoted : null,
+                    ReplyToMessageId = quote,
                 };
             request = new WhatsAppSendRequest(new WhatsAppDestination(EnvelopeFlowDestinations.Owner(message.Scope, message.Contact), destinationId, 1), content);
             request.Validate();
-            transport.Validate(request);
+            try
+            {
+                transport.Validate(request);
+            }
+            catch (ArgumentException) when (quote is not null)
+            {
+                request = request with { Message = content with { ReplyToMessageId = null } };
+                transport.Validate(request);
+            }
         }
         catch (ArgumentException)
         {
@@ -194,23 +225,37 @@ public sealed class EnvelopeFlowWhatsAppChannel(IWhatsAppTransport transport, IO
 }
 
 /// <summary>
-/// Slack (or Teams, unthreaded) over <see cref="IChatTransport"/>. Slack replies are threaded under the conversation's root
-/// <c>ts</c> (the last segment of the channel thread key <c>{channel}:{ts}</c>); Teams Workflows cannot thread, so no thread id is
-/// sent. Destinations are encoded with <see cref="EnvelopeFlowDestinations"/>.
+/// Slack, Telegram, Apple Messages (or Teams, unthreaded) over <see cref="IChatTransport"/>. Slack replies are threaded under the
+/// conversation's root <c>ts</c> (the last segment of the channel thread key <c>{channel}:{ts}</c>); the others send no thread id.
+/// Destinations are encoded with <see cref="EnvelopeFlowDestinations"/>.
 /// </summary>
 public sealed partial class EnvelopeFlowChatChannel : IEnvelopeFlowChannel
 {
-    private readonly IChatTransport transport;
+    private const int MaximumBodyLength = 4000;
+    private readonly Func<TicketScope, string, CancellationToken, ValueTask<IChatTransport?>> select;
     private readonly bool threaded;
 
     public EnvelopeFlowChatChannel(IChatTransport transport, ChannelKind kind, bool threaded)
+        : this(transport, kind, new ChannelCapabilities(threaded ? ChannelFeatures.Threading : ChannelFeatures.None, maximumBodyLength: MaximumBodyLength)) { }
+
+    /// <summary>A chat channel with chosen capabilities, for example <see cref="ChannelFeatures.SingleThread"/> for one endless thread per customer.</summary>
+    public EnvelopeFlowChatChannel(IChatTransport transport, ChannelKind kind, ChannelCapabilities capabilities)
+        : this(Fixed(transport), kind, capabilities) { }
+
+    internal EnvelopeFlowChatChannel(Func<TicketScope, string, CancellationToken, ValueTask<IChatTransport?>> select, ChannelKind kind, ChannelCapabilities capabilities)
     {
-        this.transport = transport ?? throw new ArgumentNullException(nameof(transport));
         if (!kind.IsInitialized)
             throw new ArgumentException("A channel kind is required.", nameof(kind));
+        this.select = select;
         Kind = kind;
-        this.threaded = threaded;
-        Capabilities = new(threaded ? ChannelFeatures.Threading : ChannelFeatures.None, maximumBodyLength: 4000);
+        Capabilities = capabilities ?? throw new ArgumentNullException(nameof(capabilities));
+        threaded = capabilities.Has(ChannelFeatures.Threading);
+    }
+
+    private static Func<TicketScope, string, CancellationToken, ValueTask<IChatTransport?>> Fixed(IChatTransport transport)
+    {
+        ArgumentNullException.ThrowIfNull(transport);
+        return (_, _, _) => ValueTask.FromResult<IChatTransport?>(transport);
     }
 
     public ChannelKind Kind { get; }
@@ -224,6 +269,8 @@ public sealed partial class EnvelopeFlowChatChannel : IEnvelopeFlowChannel
             return new ChannelSendRejected("attachments-unsupported", retryable: false);
         if (EnvelopeFlowDestinations.Encode(message.Scope, message.Binding.ConfigurationId, message.Conversation) is not { } destinationId)
             return new ChannelSendRejected("destination-too-long", retryable: false);
+        if (await select(message.Scope, message.Binding.ConfigurationId, cancellationToken).ConfigureAwait(false) is not { } transport)
+            return new ChannelSendRejected("provider-missing", retryable: false);
         string? threadId = null;
         if (threaded && message.Thread.ExternalThreadId is { } thread)
         {

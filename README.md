@@ -58,6 +58,7 @@ Set `TICKETFLOW_TEST_POSTGRES` to an isolated PostgreSQL database to run durable
 - [Access control model](docs/access-control.md)
 - [Project structure and dependency rules](docs/project-structure.md)
 - [Channels](docs/channels.md) & [EnvelopeFlow integration](docs/envelopeflow-integration.md)
+- [WhatsApp, Telegram, Apple Messages and SMS](docs/single-thread-channels.md)
 - [Live chat](docs/live-chat.md) & [Realtime](docs/realtime.md)
 - [Reporting](docs/reporting.md) & [Integration event stream](docs/events.md)
 - [Hosting: endpoints, workers and sample host](docs/hosting.md) & [Blazor UI](docs/ui-blazor.md)

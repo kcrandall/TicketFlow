@@ -91,7 +91,31 @@ public static partial class UiActions
         context.Text("calendar") is { } calendar ? new BusinessCalendarId(calendar) : null,
         context.Text("sla") is { } sla ? new SlaPolicyId(sla) : null,
         context.Text("routing") is { } routing ? new RoutingPolicyId(routing) : null,
-        context.Flag("enabled"), context.Text("greeting"), context.Text("away"));
+        context.Flag("enabled"), context.Text("greeting"), context.Text("away"), Threading(context));
+
+    private static readonly HashSet<string> SingleThreadKinds = new(StringComparer.Ordinal) { "whatsapp", "telegram", "apple-messages", "sms" };
+
+    /// <summary>"Channel default" starts a new conversation after resolution on endless-thread channels and keeps one conversation elsewhere.</summary>
+    private static InboxThreadSettings Threading(UiActionContext context)
+    {
+        var locked = context.Text("threading") switch
+        {
+            "single" => true,
+            "new" => false,
+            _ => !SingleThreadKinds.Contains(context.Text("kind") ?? ""),
+        };
+        var minutes = context.Text("grace") is null ? 0 : context.Int("grace") ?? throw new UiInputException("The grace period must be a whole number of minutes.");
+        if (minutes is < 0 or > 43200)
+            throw new UiInputException("The grace period is 0-43200 minutes (30 days).");
+        // The API stores seconds: saving the form without touching the shown minutes keeps them.
+        var grace = TimeSpan.FromMinutes(minutes);
+        if (context.Int("graceSeconds") is { } stored and > 0 and <= 2592000 && stored / 60 == minutes)
+            grace = TimeSpan.FromSeconds(stored);
+        var carry = InboxCarryOver.None;
+        foreach (var name in context.All("carry"))
+            carry |= Enum.TryParse<InboxCarryOver>(name, out var flag) ? flag : throw new UiInputException("Choose valid carry-over values.");
+        return new(locked, grace, carry);
+    }
 
     private static ChannelEndpoint Endpoint(UiActionContext context) => new(new ChannelKind(context.Require("kind", "Channel")), context.Require("configuration", "Configuration"),
         new InboxId(context.Require("inbox", "Inbox")), context.Text("address"));

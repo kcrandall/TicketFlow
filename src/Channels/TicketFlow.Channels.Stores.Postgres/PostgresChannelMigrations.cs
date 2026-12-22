@@ -83,5 +83,14 @@ public static class PostgresChannelMigrations
             ADD COLUMN recovery_fingerprint text NULL,
             ADD COLUMN unconfirmed_attempts smallint NOT NULL DEFAULT 0 CHECK (unconfirmed_attempts BETWEEN 0 AND 2),
             ADD COLUMN thread_reference text NULL;
+        """),
+        new(6, "thread-activity", $"""
+        CREATE TABLE tf_channel_thread_activity (
+            {Scope}, inbox_id text COLLATE "C" NOT NULL, channel_kind text COLLATE "C" NOT NULL, external_thread_id text COLLATE "C" NOT NULL,
+            format_version smallint NOT NULL CHECK (format_version = 1),
+            last_incoming_at timestamptz NULL, left_at timestamptz NULL,
+            activity_key bytea GENERATED ALWAYS AS (tf_key_v1({ScopeParts}, inbox_id, channel_kind, external_thread_id)) STORED NOT NULL,
+            PRIMARY KEY (activity_key),
+            CHECK (last_incoming_at IS NOT NULL OR left_at IS NOT NULL));
         """)]);
 }

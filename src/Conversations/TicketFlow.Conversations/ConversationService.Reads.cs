@@ -66,20 +66,55 @@ public sealed partial class ConversationService
 
     public async Task<ConversationListResult> ListAsync(PrincipalRef actor, ConversationListQuery query, string? cursor = null, CancellationToken cancellationToken = default)
     {
-        var scope = RequireActor(actor);
         ArgumentNullException.ThrowIfNull(query);
+        // Thread identifiers are maskable: filtering by one would let a principal confirm a value it cannot read.
+        if (query.Thread is not null)
+            return ConversationRefused.Invalid("List a channel thread by conversation, not by thread identifier.");
+        return await ListCoreAsync(actor, query, cursor, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<ConversationThreadListResult> ListThreadAsync(PrincipalRef actor, ConversationId id, int limit = ConversationListQuery.DefaultLimit, string? cursor = null, CancellationToken cancellationToken = default)
+    {
+        var scope = RequireActor(actor);
+        RequireId(id);
+        if (limit is < 1 or > ConversationListQuery.MaximumLimit)
+            return ConversationRefused.Invalid($"Limits are 1-{ConversationListQuery.MaximumLimit}.");
+        var stored = await store.GetAsync(scope, id, cancellationToken).ConfigureAwait(false);
+        if (stored is null)
+            return ConversationNotFound.Instance;
+        if (stored.Conversation.ChannelThread is not { } thread)
+            return await GetAsync(actor, id, cancellationToken).ConfigureAwait(false) switch
+            {
+                ConversationView view => new ConversationListPage([view], null),
+                ConversationNotFound missing => missing,
+                ConversationRefused refused => refused,
+            };
+        if (!await PermittedAsync(actor, ConversationPermissions.Read, ConversationAccess.Resource(stored), cancellationToken).ConfigureAwait(false))
+            return ConversationRefused.Forbidden;
+        var query = new ConversationListQuery(stored.Conversation.Inbox, contact: stored.Conversation.Contact, limit: limit, thread: thread);
+        return await ListCoreAsync(actor, query, cursor, cancellationToken, id.Value).ConfigureAwait(false) switch
+        {
+            ConversationListPage page => page,
+            ConversationRefused refused => refused,
+        };
+    }
+
+    /// <summary><paramref name="binding"/> ties cursors of a thread listing to the conversation it was asked for.</summary>
+    private async Task<ConversationListResult> ListCoreAsync(PrincipalRef actor, ConversationListQuery query, string? cursor, CancellationToken cancellationToken, string binding = "")
+    {
+        var scope = RequireActor(actor);
         string? fingerprint = null;
         ConversationListCursor? after = null;
         if (cursor is not null)
         {
-            fingerprint = Fingerprint(query);
+            fingerprint = Fingerprint(query, binding);
             if (!TryDecodeCursor(cursor, fingerprint, out after))
                 return ConversationRefused.Invalid("The cursor is invalid or belongs to a different query.");
         }
         var filter = await planner.PlanAsync(new AccessQuery(actor, ConversationPermissions.Read, scope), cancellationToken).ConfigureAwait(false);
         var page = await store.ListAsync(scope, after is not null ? query.WithAfter(after) : query, filter, cancellationToken).ConfigureAwait(false);
         if (page.Conversations.Count == 0)
-            return new ConversationListPage([], page.Next is { } emptyNext ? EncodeCursor(emptyNext, fingerprint ?? Fingerprint(query)) : null);
+            return new ConversationListPage([], page.Next is { } emptyNext ? EncodeCursor(emptyNext, fingerprint ?? Fingerprint(query, binding)) : null);
         var hasAttributes = false;
         for (var i = 0; i < page.Conversations.Count; i++)
             if (page.Conversations[i].Conversation.Attributes.Count > 0)
@@ -113,7 +148,7 @@ public sealed partial class ConversationService
             if (decision.IsPermitted)
                 views.Add(masking.Project(stored, decision));
         }
-        return new ConversationListPage(views, page.Next is { } next ? EncodeCursor(next, fingerprint ?? Fingerprint(query)) : null);
+        return new ConversationListPage(views, page.Next is { } next ? EncodeCursor(next, fingerprint ?? Fingerprint(query, binding)) : null);
     }
 
     public async Task<ConversationReadResult> FindByThreadAsync(PrincipalRef actor, InboxId inbox, ChannelThreadRef thread, CancellationToken cancellationToken = default)
@@ -140,11 +175,15 @@ public sealed partial class ConversationService
     private Task<ConversationMasking> MaskingAsync(TicketScope scope, CancellationToken cancellationToken) =>
         ConversationMasking.LoadAsync(scope, ConversationPermissions.Read, definitions, policies, cancellationToken);
 
-    /// <summary>A short hash of the query criteria so a cursor cannot be replayed against a different query.</summary>
-    private static string Fingerprint(ConversationListQuery query)
+    /// <summary>
+    /// A short hash of the query criteria so a cursor cannot be replayed against a different query. Never add the thread identifier: it
+    /// can be a phone number masked from the caller, who could find it by hashing candidates.
+    /// </summary>
+    private static string Fingerprint(ConversationListQuery query, string binding)
     {
         var text = string.Join('\u001F', query.Inbox?.Value ?? "", query.Status?.ToString() ?? "", query.Assignee?.Value ?? "", query.Unassigned ? "1" : "0",
-            query.Team?.Value ?? "", query.Label?.Value ?? "", query.Contact?.Value ?? "", query.Limit.ToString(CultureInfo.InvariantCulture));
+            query.Team?.Value ?? "", query.Label?.Value ?? "", query.Contact?.Value ?? "", query.Limit.ToString(CultureInfo.InvariantCulture),
+            binding);
         Span<byte> hash = stackalloc byte[32];
         var maxBytes = Encoding.UTF8.GetMaxByteCount(text.Length);
         byte[]? rented = null;

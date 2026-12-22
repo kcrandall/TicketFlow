@@ -12,6 +12,8 @@ public static class EnvelopeFlowChannelKinds
     public static ChannelKind WhatsApp { get; } = new("whatsapp");
     public static ChannelKind Slack { get; } = new("slack");
     public static ChannelKind Teams { get; } = new("teams");
+    public static ChannelKind Telegram { get; } = new("telegram");
+    public static ChannelKind AppleMessages { get; } = new("apple-messages");
 }
 
 public sealed class EnvelopeFlowIntegrationOptions
@@ -28,15 +30,51 @@ public sealed class EnvelopeFlowIntegrationOptions
         ["twilio"] = EnvelopeFlowChannelKinds.Sms,
         ["telnyx"] = EnvelopeFlowChannelKinds.Sms,
         ["azure-sms"] = EnvelopeFlowChannelKinds.Sms,
-        ["whatsapp-meta"] = EnvelopeFlowChannelKinds.WhatsApp,
+        [EnvelopeFlowProviderNames.WhatsAppMeta] = EnvelopeFlowChannelKinds.WhatsApp,
+        [EnvelopeFlowProviderNames.WhatsAppTwilio] = EnvelopeFlowChannelKinds.WhatsApp,
+        [EnvelopeFlowProviderNames.WhatsAppBird] = EnvelopeFlowChannelKinds.WhatsApp,
+        [EnvelopeFlowProviderNames.AppleMessagesBird] = EnvelopeFlowChannelKinds.AppleMessages,
+        [EnvelopeFlowProviderNames.Telegram] = EnvelopeFlowChannelKinds.Telegram,
         ["slack"] = EnvelopeFlowChannelKinds.Slack,
     };
 
     /// <summary>
-    /// Kinds whose sender address the provider authenticates strongly enough to record as a verified identity (default WhatsApp and
-    /// Slack). Email senders and SMS numbers can be spoofed and are recorded as claimed.
+    /// Kinds whose sender address the provider authenticates strongly enough to record as a verified identity (default WhatsApp,
+    /// Slack, Telegram and Apple Messages). Email senders and SMS numbers can be spoofed and are recorded as claimed.
     /// </summary>
-    public ISet<ChannelKind> VerifiedSenderKinds { get; } = new HashSet<ChannelKind> { EnvelopeFlowChannelKinds.WhatsApp, EnvelopeFlowChannelKinds.Slack };
+    public ISet<ChannelKind> VerifiedSenderKinds { get; } = new HashSet<ChannelKind>
+    {
+        EnvelopeFlowChannelKinds.WhatsApp, EnvelopeFlowChannelKinds.Slack, EnvelopeFlowChannelKinds.Telegram, EnvelopeFlowChannelKinds.AppleMessages,
+    };
+
+    /// <summary>
+    /// Kinds whose senders are opaque provider users with one thread each, mapped to the contact identity namespace they are recorded
+    /// under (default Telegram and Apple Messages). Add an entry with <see cref="ProviderKinds"/> to support another messenger.
+    /// </summary>
+    public IDictionary<ChannelKind, string> ExternalUserKinds { get; } = new Dictionary<ChannelKind, string>
+    {
+        [EnvelopeFlowChannelKinds.Telegram] = "telegram",
+        [EnvelopeFlowChannelKinds.AppleMessages] = "apple-messages",
+    };
+
+    /// <summary>
+    /// Kinds whose provider reports a customer blocking or closing the thread as an unsubscribe (default WhatsApp, Telegram and Apple
+    /// Messages). Replies are then refused until the customer writes again. SMS is left out because STOP handling belongs to the
+    /// carrier or provider.
+    /// </summary>
+    public ISet<ChannelKind> DepartureKinds { get; } = new HashSet<ChannelKind>
+    {
+        EnvelopeFlowChannelKinds.WhatsApp, EnvelopeFlowChannelKinds.Telegram, EnvelopeFlowChannelKinds.AppleMessages,
+    };
+
+    /// <summary>Longest WhatsApp free-text reply (1-4096, default 4096). Set 1600 when any WhatsApp inbox sends through Twilio.</summary>
+    public int WhatsAppMaximumBodyLength { get; set; } = 4096;
+
+    /// <summary>
+    /// Text recorded for media the provider counted but gave no reference to, so a photo is not lost silently (default
+    /// <c>[Attachment]</c>; <see langword="null"/> disables it). Does not apply to email.
+    /// </summary>
+    public string? MediaPlaceholder { get; set; } = "[Attachment]";
 
     /// <summary>How long a delivery receipt for a not-yet-correlated message is retried (default 10 minutes from its first unmatched reception by TicketFlow).</summary>
     public TimeSpan ReceiptCorrelationGrace { get; set; } = TimeSpan.FromMinutes(10);
@@ -60,7 +98,9 @@ public sealed class EnvelopeFlowIntegrationOptions
     {
         if (ReceiptCorrelationGrace < TimeSpan.Zero || ReceiptCorrelationGrace > TimeSpan.FromDays(1)
             || ReceiptRetentionMargin < TimeSpan.Zero || ReceiptRetentionMargin > TimeSpan.FromDays(7) || string.IsNullOrWhiteSpace(DefaultEmailSubject)
-            || DefaultEmailSubject.Length > 900 || DefaultEmailSubject.Any(char.IsControl) || ProviderKinds.Values.Any(kind => !kind.IsInitialized))
+            || DefaultEmailSubject.Length > 900 || DefaultEmailSubject.Any(char.IsControl) || ProviderKinds.Values.Any(kind => !kind.IsInitialized)
+            || WhatsAppMaximumBodyLength is < 1 or > 4096 || MediaPlaceholder is { } placeholder && (string.IsNullOrWhiteSpace(placeholder) || placeholder.Length > 200)
+            || ExternalUserKinds.Any(pair => !pair.Key.IsInitialized || string.IsNullOrWhiteSpace(pair.Value)))
             throw new InvalidOperationException("EnvelopeFlow integration options are invalid.");
     }
 }

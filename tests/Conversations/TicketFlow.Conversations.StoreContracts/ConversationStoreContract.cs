@@ -412,6 +412,58 @@ public static class ConversationStoreContract
             Assert.IsTrue(await primary.AcknowledgeAsync("sla", claim.Entry.Sequence, claim.Fence));
     }
 
+    /// <summary>
+    /// The newest active and resolved conversation of a thread, and the fence that lets only one writer continue it. "Active" follows
+    /// where an agent last spoke, or else the newest.
+    /// </summary>
+    public static async Task VerifyThreadsAsync(IConversationStore primary, IConversationStore competing)
+    {
+        var scope = TestScopes.Create(workspaceId: "threads-contract");
+        var thread = new ChannelThreadRef("whatsapp", "+1555");
+        var inbox = new InboxId("email");
+        var ada = new ContactId("ada");
+        async Task<(string? Active, string? Resolved)> ReadAsync(ChannelThreadRef? on = null, string contact = "ada")
+        {
+            var snapshot = await competing.GetThreadAsync(scope, inbox, new ContactId(contact), on ?? thread);
+            return (snapshot.Active?.Id.Value, snapshot.Resolved?.Id.Value);
+        }
+
+        Assert.AreEqual((null, null), await ReadAsync());
+        var resolved = await CreateAsync(primary, scope, NewConversation("r1", thread: thread));
+        Assert.AreEqual(("r1", null), await ReadAsync());
+        await AppendAsync(primary, resolved, current => current.With(status: ConversationStatus.Resolved, resolvedAt: At.AddMinutes(1)));
+        Assert.AreEqual((null, "r1"), await ReadAsync());
+        Assert.AreEqual(At.AddMinutes(1), (await competing.GetAsync(scope, new ConversationId("r1")))!.Conversation.ResolvedAt);
+        Assert.AreEqual((null, null), await ReadAsync(contact: "grace"));
+        Assert.AreEqual((null, null), await ReadAsync(new ChannelThreadRef("sms", "+1555")));
+        foreach (var other in TestScopes.LevelVariants(scope).Skip(1))
+            Assert.IsNull((await competing.GetThreadAsync(other, inbox, ada, thread)).Resolved);
+
+        async Task<string> StartAsync(IConversationStore store, string id, string? expected)
+        {
+            var created = NewConversation(id, thread: thread);
+            return Describe(await store.WriteAsync(scope, new ConversationWrite(created, null) { ThreadFence = new ConversationThreadFence(expected is null ? null : new ConversationId(expected)) }));
+        }
+
+        var race = await Task.WhenAll(Enumerable.Range(0, 6).Select(index => Task.Run(() => StartAsync(index % 2 == 0 ? primary : competing, $"race-{index}", null))));
+        Assert.AreEqual(1, race.Count(result => result == "applied:1"), string.Join(",", race));
+        Assert.AreEqual(5, race.Count(result => result.StartsWith("conflict", StringComparison.Ordinal)), string.Join(",", race));
+        var winner = (await ReadAsync()).Active!;
+        StringAssert.StartsWith(await StartAsync(primary, "stale", null), "conflict", StringComparison.Ordinal);
+        StringAssert.StartsWith(await StartAsync(primary, "stale", "r1"), "conflict", StringComparison.Ordinal);
+        Assert.AreEqual("applied:1", await StartAsync(competing, "next", winner));
+        Assert.IsNull(await primary.GetAsync(scope, new ConversationId("stale")));
+
+        // The agent's latest reply decides between active conversations.
+        await AppendAsync(primary, (await primary.GetAsync(scope, new ConversationId("next")))!, current => current.With(lastOutgoingAt: At.AddMinutes(2)));
+        Assert.AreEqual("next", (await ReadAsync()).Active);
+        await AppendAsync(primary, (await primary.GetAsync(scope, new ConversationId(winner)))!, current => current.With(lastOutgoingAt: At.AddMinutes(3)));
+        Assert.AreEqual(winner, (await ReadAsync()).Active);
+
+        var listed = await competing.ListAsync(scope, new ConversationListQuery(inbox: inbox, thread: thread), AllowAllFilter.Instance);
+        CollectionAssert.AreEquivalent(new[] { "r1", "next", winner }, listed.Conversations.Select(item => item.Id.Value).ToArray());
+    }
+
     public static async Task VerifyDefinitionsAsync(IConversationAttributeDefinitionStore primary, IConversationAttributeDefinitionStore competing)
     {
         var scope = TestScopes.Create(workspaceId: "definitions-contract");

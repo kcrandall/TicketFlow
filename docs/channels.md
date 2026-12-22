@@ -89,6 +89,9 @@ precedes the store write (exact duplicates remain atomically refused by the stor
    the inbox, then the channel thread looked up per contact in channel state (`IChannelConversationStateStore.FindByThreadAsync`,
    so a shared Slack thread with alternating speakers keeps one conversation per contact), then E5 `FindByThreadAsync` for
    conversations without channel state. A match is used only when it belongs to the resolved contact and is not closed — a forged Message-Id from another sender starts a new conversation instead of injecting into someone else's.
+   On channels with `ChannelFeatures.SingleThread`, `ISingleThreadPolicy` then chooses between the matches and a new conversation from
+   the inbox settings, and a per-thread fence keeps simultaneous messages in one conversation. See
+   [single-thread-channels.md](single-thread-channels.md).
 6. `AppendIncomingAsync` (reopens pending/snoozed/resolved) or `StartAsync` with the channel thread; both idempotent by external id.
 7. Channel state: contact, recipient (latest inbound sender), thread id, subject (reply prefixes stripped), last incoming time
    (provider receive time, monotonic, clamped to now + 2 minutes so a skewed or forged timestamp cannot hold a reply window open)
@@ -100,9 +103,9 @@ are cut at 64 KiB UTF-8.
 ## Replies, reply windows and dispatch
 
 `IChannelReplyService.ReplyAsync` checks existence, `conversation:reply`, then channel rules, and returns
-`ChannelReplyResult = ConversationApplied | NotFound | Conflict | Refused | ReplyWindowClosed(closedAt)`. The window is measured
-from the channel state's last incoming time (falling back to the conversation's) and is half-open; a new customer message reopens
-it. `GetReplyWindowAsync` tells composers whether and until when a free-form reply is possible. Attachments beyond the channel's
+`ChannelReplyResult = ConversationApplied | NotFound | Conflict | Refused | ReplyWindowClosed(closedAt) | ChannelCustomerLeft |
+ConversationSuperseded`. The window is measured from the channel state's last incoming time (falling back to the conversation's; on
+single-thread channels, the newest on the whole thread) and is half-open; a new customer message reopens it. `GetReplyWindowAsync` tells composers whether and until when a free-form reply is possible. Attachments beyond the channel's
 capability are refused as `Invalid`. Conversations whose inbox kind has no registered channel are not restricted.
 
 `ChannelOutboundDispatcher` (consumer `channels.dispatch`) handles `Started`/`EventsAppended` outbox entries with outgoing messages:
@@ -172,7 +175,8 @@ is bounded by the same timeout; a stalled body only loses the optional external 
     attachment refs (never downloaded).
   - Receipts: Accepted/Sent → Sent, Delivered, Read, Failed/Undelivered → Failed (provider code or `bounce-*`), Deferred ignored.
     Receipts for messages not yet correlated throw `EnvelopeFlowReceiptPendingException` within `ReceiptCorrelationGrace` (default
-    10 minutes) so the durable receipt retries, then are dropped. Feedback is ignored.
+    10 minutes) so the durable receipt retries, then are dropped. An `Unsubscribe` on a kind in `DepartureKinds` (WhatsApp, Telegram,
+    Apple Messages) blocks replies until the customer writes again; other feedback is ignored.
   - Unknown providers/endpoints and invalid messages are dropped; store rejections and missing grants throw (retry).
 - Channels: email (`In-Reply-To`, `References`, `Re:` subject, `EmailSubmissionContext` = idempotency key; provider ids that are
   Message-Ids — SMTP, Mailgun — are recorded as thread references), SMS (sender number or messaging service from
@@ -183,6 +187,8 @@ is bounded by the same timeout; a stalled body only loses the optional external 
   `tfc1.` destination id encoding (workspace, configuration, conversation). Host binding delegates (for example
   `MetaWhatsAppTransport`'s) call `EnvelopeFlowDestinationContextResolver.ResolveAsync(owner, destinationId)` to get the recipient,
   thread and `LastCustomerMessageAtUtc`; foreign scopes and mismatched contacts resolve to `null`.
+- WhatsApp, Telegram and Apple Messages can use several providers at once, chosen per inbox. See
+  [single-thread-channels.md](single-thread-channels.md).
 - Channel registrations are per kind: calling `AddEnvelopeFlowEmailChannel()` (etc.) twice registers one channel.
 - `EnvelopeFlowSurveyInvitationSender` (package `TicketFlow.Integrations.EnvelopeFlow.Surveys`) sends the survey link over the conversation's EnvelopeFlow channel to the recorded recipient;
   outside the WhatsApp window it uses `EnvelopeFlowSurveyOptions.WhatsAppTemplate` (one body parameter: the link).

@@ -99,6 +99,9 @@ public sealed class InMemoryConversationStore : IConversationStore, IConversatio
         {
             if (exists)
                 return new ConversationWriteConflict(existing!.Revision);
+            if (write.ThreadFence is { } fence && conversation.ChannelThread is { } fenced
+                && Snapshot(scope, conversation.Inbox, conversation.Contact, fenced).Active is var active && active?.Id != fence.ExpectedActive)
+                return new ConversationWriteConflict(active?.Revision ?? 0);
             if (conversationCount >= MaximumConversations)
                 return new ConversationWriteRejected(ConversationWriteRejection.CapacityExceeded);
         }
@@ -332,6 +335,42 @@ public sealed class InMemoryConversationStore : IConversationStore, IConversatio
             }
             return Task.FromResult(best);
         }
+    }
+
+    public Task<ConversationThreadSnapshot> GetThreadAsync(TicketScope scope, InboxId inbox, ContactId contact, ChannelThreadRef thread, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(thread);
+        lock (gate)
+            return Task.FromResult(Snapshot(scope, inbox, contact, thread));
+    }
+
+    private ConversationThreadSnapshot Snapshot(TicketScope scope, InboxId inbox, ContactId contact, ChannelThreadRef thread)
+    {
+        StoredConversation? active = null;
+        StoredConversation? resolved = null;
+        if (byThread.TryGetValue((scope, inbox, thread), out var ids) && conversationsByScope.TryGetValue(scope, out var bucket))
+            foreach (var id in ids)
+            {
+                if (!bucket.TryGetValue(id, out var stored) || stored.Conversation.Contact != contact)
+                    continue;
+                var kind = stored.Conversation.Status.Kind;
+                if (kind is ConversationStatusKind.Open or ConversationStatusKind.Pending or ConversationStatusKind.Snoozed)
+                {
+                    if (active is null || Later(stored, active, LastSpoke(stored), LastSpoke(active)))
+                        active = stored;
+                }
+                else if (kind == ConversationStatusKind.Resolved
+                    && (resolved is null || Later(stored, resolved, ResolvedOrder(stored), ResolvedOrder(resolved))))
+                    resolved = stored;
+            }
+        return new(active, resolved);
+
+        static DateTimeOffset LastSpoke(StoredConversation item) =>
+            item.Conversation.LastOutgoingAt is { } outgoing && outgoing > item.Conversation.CreatedAt ? outgoing : item.Conversation.CreatedAt;
+        static DateTimeOffset ResolvedOrder(StoredConversation item) => item.Conversation.ResolvedAt ?? item.Conversation.LastActivityAt;
+        static bool Later(StoredConversation a, StoredConversation b, DateTimeOffset left, DateTimeOffset right) =>
+            left > right || left == right && string.CompareOrdinal(a.Id.Value, b.Id.Value) > 0;
     }
 
     public Task<ConversationPage> ListAsync(TicketScope scope, ConversationListQuery query, AccessFilter filter, CancellationToken cancellationToken = default)

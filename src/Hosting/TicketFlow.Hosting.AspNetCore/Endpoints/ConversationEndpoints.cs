@@ -2,7 +2,9 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.DependencyInjection;
 using TicketFlow.Access;
+using TicketFlow.Channels;
 using TicketFlow.Conversations;
 using TicketFlow.Core;
 using TicketFlow.Hosting.AspNetCore.Contracts;
@@ -63,8 +65,61 @@ internal static class ConversationEndpoints
                 ConversationRefused refused => Refused(http, refused),
             }).WithName("ReadTimeline").Produces<TimelinePageResponse>();
 
-        Command<MessageInput>(group, "/conversations/{conversationId}/replies", "Reply", (service, actor, id, body, revision, ct) =>
-            service.ReplyAsync(actor.Principal, id, new OutgoingMessageDraft(body.Body, ContentType(body.ContentType), Attachments(body.Attachments), MessageId(body.Id)), revision, ct));
+        group.MapGet("/conversations/{conversationId}/thread", async (TicketFlowActor actor, string conversationId, int? limit, string? cursor, [FromServices] IConversationService service, HttpContext http) =>
+            await service.ListThreadAsync(actor.Principal, new ConversationId(conversationId), limit ?? ConversationListQuery.DefaultLimit, cursor, http.RequestAborted) switch
+            {
+                ConversationListPage page => TicketFlowHttp.Ok(http, new PageResponse<ConversationResponse>([.. page.Conversations.Select(Dto)], page.NextCursor)),
+                ConversationNotFound => TicketFlowHttp.NotFound(),
+                ConversationRefused refused => Refused(http, refused),
+            }).WithName("ListConversationThread").Produces<PageResponse<ConversationResponse>>();
+        // Channel features are optional: without AddChannels these two report not found.
+        group.MapGet("/conversations/{conversationId}/reply-window", async (TicketFlowActor actor, string conversationId, HttpContext http) =>
+        {
+            if (http.RequestServices.GetService<IChannelReplyService>() is not { } replies)
+                return TicketFlowHttp.NotFound();
+            return await replies.GetReplyWindowAsync(actor.Principal, new ConversationId(conversationId), http.RequestAborted) switch
+            {
+                ReplyWindowOpen open => TicketFlowHttp.Ok(http, new ReplyWindowResponse("open", open.Until)),
+                ReplyWindowClosed => TicketFlowHttp.Ok(http, new ReplyWindowResponse("closed")),
+                ChannelCustomerLeft => TicketFlowHttp.Ok(http, new ReplyWindowResponse("customerLeft")),
+                ConversationNotFound => TicketFlowHttp.NotFound(),
+                ConversationRefused refused => Refused(http, refused),
+            };
+        }).WithName("GetReplyWindow").Produces<ReplyWindowResponse>();
+        group.MapPost("/conversations/{conversationId}/split", async (TicketFlowActor actor, string conversationId, SplitRequest request, HttpContext http) =>
+        {
+            if (http.RequestServices.GetService<IConversationSplitService>() is not { } splits)
+                return TicketFlowHttp.NotFound();
+            return await splits.SplitAsync(actor.Principal, new ConversationId(conversationId), new SplitConversationRequest(request.RequestId, WorkspaceEndpoints.CarryOver(request.CarryOver ?? []),
+                request.AssigneeId is null ? null : new UserId(request.AssigneeId), request.TeamId is null ? null : new TeamId(request.TeamId)), http.RequestAborted) switch
+            {
+                ConversationSplit split => TicketFlowHttp.Ok(http, new SplitResponse(split.Source.Value, split.Created.Value, split.Replayed)),
+                ConversationNotFound => TicketFlowHttp.NotFound(),
+                ConversationRefused refused => Refused(http, refused),
+            };
+        }).WithName("SplitConversation").Produces<SplitResponse>();
+
+        group.MapPost("/conversations/{conversationId}/replies", async (TicketFlowActor actor, string conversationId, MessageInput body, [FromServices] IConversationService service, HttpContext http) =>
+        {
+            ArgumentNullException.ThrowIfNull(body);
+            if (!TicketFlowHttp.TryOptionalRevision(http, out var revision, out var failure))
+                return failure;
+            var id = new ConversationId(conversationId);
+            var draft = new OutgoingMessageDraft(body.Body, ContentType(body.ContentType), Attachments(body.Attachments), MessageId(body.Id));
+            if (http.RequestServices.GetService<IChannelReplyService>() is not { } replies)
+                return Map(http, await service.ReplyAsync(actor.Principal, id, draft, revision, http.RequestAborted), applied => TicketFlowHttp.Ok(http, Command(applied), applied.Revision));
+            return await replies.ReplyAsync(actor.Principal, id, draft, revision, http.RequestAborted) switch
+            {
+                ConversationApplied applied => TicketFlowHttp.Ok(http, Command(applied), applied.Revision),
+                ConversationNotFound => TicketFlowHttp.NotFound(),
+                ConversationConflict conflict => TicketFlowHttp.Conflict(http, conflict.CurrentRevision),
+                ConversationRefused refused => Refused(http, refused),
+                ReplyWindowClosed => TicketFlowHttp.Problem(StatusCodes.Status409Conflict, "reply-window-closed"),
+                ChannelCustomerLeft => TicketFlowHttp.Problem(StatusCodes.Status409Conflict, ChannelCustomerLeft.FailureCode),
+                ConversationSuperseded superseded => TicketFlowHttp.Problem(StatusCodes.Status409Conflict, "conversation-superseded",
+                    extensions: superseded.Current is { } current ? new Dictionary<string, object?>(StringComparer.Ordinal) { ["currentConversationId"] = current.Value } : null),
+            };
+        }).WithName("Reply").Produces<ConversationCommandResponse>().ProducesProblem(StatusCodes.Status409Conflict).ProducesProblem(StatusCodes.Status412PreconditionFailed);
         Command<NoteInput>(group, "/conversations/{conversationId}/notes", "AddNote", (service, actor, id, body, revision, ct) =>
             service.AddNoteAsync(actor.Principal, id, new NoteDraft(body.Body, Attachments(body.Attachments), MessageId(body.Id)), revision, ct));
         Command<AssigneeRequest>(group, "/conversations/{conversationId}/assignee", "Assign", (service, actor, id, body, revision, ct) =>
@@ -192,7 +247,8 @@ internal static class ConversationEndpoints
         view.LastIncomingAt,
         view.LastOutgoingAt,
         view.LastSequence,
-        Attributes.Masked(view.MaskedFields));
+        Attributes.Masked(view.MaskedFields),
+        view.ResolvedAt);
 
     internal static TimelineEventResponse Dto(TimelineEventView view)
     {

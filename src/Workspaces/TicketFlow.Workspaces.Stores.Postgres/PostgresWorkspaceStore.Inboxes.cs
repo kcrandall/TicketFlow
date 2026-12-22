@@ -8,10 +8,10 @@ namespace TicketFlow.Workspaces.Stores.Postgres;
 public sealed partial class PostgresWorkspaceStore
 {
     private const string InboxColumns =
-        "inbox_id, format_version, name, channel_kind, channel_config_id, calendar_id, sla_policy_id, routing_policy_id, enabled, greeting_message, away_message, revision";
+        "inbox_id, format_version, name, channel_kind, channel_config_id, calendar_id, sla_policy_id, routing_policy_id, enabled, greeting_message, away_message, revision, lock_to_single_conversation, resolved_grace_seconds, carry_over";
 
     private const string AliasedInboxColumns =
-        "r.inbox_id, r.format_version, r.name, r.channel_kind, r.channel_config_id, r.calendar_id, r.sla_policy_id, r.routing_policy_id, r.enabled, r.greeting_message, r.away_message, r.revision";
+        "r.inbox_id, r.format_version, r.name, r.channel_kind, r.channel_config_id, r.calendar_id, r.sla_policy_id, r.routing_policy_id, r.enabled, r.greeting_message, r.away_message, r.revision, r.lock_to_single_conversation, r.resolved_grace_seconds, r.carry_over";
 
     private const string InboxKey = "inbox_key=tf_key_v1(@tenant,@project,@environment,@app,@workspace,@inbox) AND " + WorkspaceWhere + " AND inbox_id=@inbox";
     private const string InboxRevision = $"SELECT revision FROM tf_workspace_inboxes WHERE {InboxKey}";
@@ -68,8 +68,9 @@ public sealed partial class PostgresWorkspaceStore
         }
         await using (var insert = new NpgsqlCommand("""
             INSERT INTO tf_workspace_inboxes(tenant_id, project_id, environment_id, app_id, workspace_id, inbox_id, format_version, name, channel_kind,
-                channel_config_id, calendar_id, sla_policy_id, routing_policy_id, enabled, greeting_message, away_message, revision)
-            VALUES(@tenant, @project, @environment, @app, @workspace, @inbox, 1, @name, @kind, @config, @calendar, @sla, @routing, @enabled, @greeting, @away, 1)
+                channel_config_id, calendar_id, sla_policy_id, routing_policy_id, enabled, greeting_message, away_message, revision,
+                lock_to_single_conversation, resolved_grace_seconds, carry_over)
+            VALUES(@tenant, @project, @environment, @app, @workspace, @inbox, 1, @name, @kind, @config, @calendar, @sla, @routing, @enabled, @greeting, @away, 1, @lock, @grace, @carry)
             """, connection, transaction))
         {
             BindInbox(insert, scope, inbox);
@@ -94,7 +95,8 @@ public sealed partial class PostgresWorkspaceStore
         await using var connection = await source.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using (var update = new NpgsqlCommand($"""
             UPDATE tf_workspace_inboxes SET name=@name, channel_kind=@kind, channel_config_id=@config, calendar_id=@calendar, sla_policy_id=@sla,
-                routing_policy_id=@routing, enabled=@enabled, greeting_message=@greeting, away_message=@away, revision=revision+1
+                routing_policy_id=@routing, enabled=@enabled, greeting_message=@greeting, away_message=@away,
+                lock_to_single_conversation=@lock, resolved_grace_seconds=@grace, carry_over=@carry, revision=revision+1
             WHERE {InboxKey} AND revision=@expected RETURNING revision
             """, connection))
         {
@@ -164,6 +166,9 @@ public sealed partial class PostgresWorkspaceStore
         AddBool(command, "enabled", inbox.Enabled);
         AddText(command, "greeting", inbox.GreetingMessage);
         AddText(command, "away", inbox.AwayMessage);
+        AddBool(command, "lock", inbox.Threading.LockToSingleConversation);
+        AddLong(command, "grace", (long)inbox.Threading.ResolvedGracePeriod.TotalSeconds);
+        AddLong(command, "carry", (long)inbox.Threading.CarryOver);
     }
 
     private static StoredInbox ReadInbox(NpgsqlDataReader reader, TicketScope scope, int offset = 0)
@@ -181,7 +186,8 @@ public sealed partial class PostgresWorkspaceStore
                 reader.NullableText(offset + 7) is { } routing ? new RoutingPolicyId(routing) : null,
                 reader.GetBoolean(offset + 8),
                 reader.NullableText(offset + 9),
-                reader.NullableText(offset + 10));
+                reader.NullableText(offset + 10),
+                new InboxThreadSettings(reader.GetBoolean(offset + 12), TimeSpan.FromSeconds(reader.GetInt64(offset + 13)), (InboxCarryOver)reader.GetInt32(offset + 14)));
             return new StoredInbox(scope, inbox, reader.GetInt64(offset + 11));
         }
         catch (Exception error) when (error is ArgumentException or FormatException or InvalidCastException or InvalidOperationException)

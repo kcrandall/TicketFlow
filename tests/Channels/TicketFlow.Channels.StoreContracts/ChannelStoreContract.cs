@@ -16,6 +16,30 @@ public static class ChannelStoreContract
     private static readonly ChannelKind Email = new("email");
     private static readonly ChannelKind Sms = new("sms");
 
+    /// <summary>Thread activity only moves forward, whatever order events arrive in, and is confined to scope, inbox, channel and thread.</summary>
+    public static async Task VerifyThreadActivityAsync(IChannelThreadActivityStore store, IChannelThreadActivityStore competing)
+    {
+        var scope = TestScopes.Create(workspaceId: "activity");
+        var inbox = new InboxId("inbox-1");
+        var start = DateTimeOffset.UnixEpoch.AddDays(300);
+        Assert.IsNull(await store.GetActivityAsync(scope, inbox, Sms, "+1555"));
+        await store.RecordDepartureAsync(scope, inbox, Sms, "+1555", start);
+        Assert.AreEqual(new ChannelThreadActivity(null, start), await competing.GetActivityAsync(scope, inbox, Sms, "+1555"));
+        Assert.IsTrue((await store.GetActivityAsync(scope, inbox, Sms, "+1555"))!.CustomerLeft);
+        await competing.RecordIncomingAsync(scope, inbox, Sms, "+1555", start.AddMinutes(-1));
+        Assert.IsTrue((await store.GetActivityAsync(scope, inbox, Sms, "+1555"))!.CustomerLeft, "An older message is not a return.");
+        await Task.WhenAll(store.RecordIncomingAsync(scope, inbox, Sms, "+1555", start.AddMinutes(5)), competing.RecordIncomingAsync(scope, inbox, Sms, "+1555", start.AddMinutes(3)));
+        await competing.RecordDepartureAsync(scope, inbox, Sms, "+1555", start.AddMinutes(-9));
+        var activity = (await competing.GetActivityAsync(scope, inbox, Sms, "+1555"))!;
+        Assert.AreEqual(new ChannelThreadActivity(start.AddMinutes(5), start), activity);
+        Assert.IsFalse(activity.CustomerLeft);
+        foreach (var other in TestScopes.LevelVariants(scope).Skip(1))
+            Assert.IsNull(await competing.GetActivityAsync(other, inbox, Sms, "+1555"));
+        Assert.IsNull(await store.GetActivityAsync(scope, new InboxId("inbox-2"), Sms, "+1555"));
+        Assert.IsNull(await store.GetActivityAsync(scope, inbox, Email, "+1555"));
+        Assert.IsNull(await store.GetActivityAsync(scope, inbox, Sms, "+15550"));
+    }
+
     /// <summary>Receipt first-seen retention: oldest-first bounded pruning, confined to a scope or across scopes, and per-scope purge.</summary>
     public static async Task VerifyReceiptRetentionAsync(IChannelEndpointStore store, IChannelEndpointStore competing)
     {

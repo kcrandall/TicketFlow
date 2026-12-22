@@ -31,6 +31,12 @@ public enum ChannelFeatures
 
     /// <summary>Pre-approved templates can be sent outside the reply window.</summary>
     Templates = 128,
+
+    /// <summary>
+    /// The provider keeps one endless thread per customer (WhatsApp, Telegram, Apple Messages for Business, SMS), so the inbox's
+    /// thread settings decide when a message starts a new conversation. Not combinable with <see cref="Threading"/>.
+    /// </summary>
+    SingleThread = 256,
 }
 
 /// <summary>
@@ -44,9 +50,12 @@ public sealed record ChannelCapabilities
     public ChannelCapabilities(ChannelFeatures features, TimeSpan? replyWindow = null, int maximumAttachments = 0, int maximumBodyLength = ConversationMessageLimits.MaximumBodyBytes)
     {
         const ChannelFeatures all = ChannelFeatures.Attachments | ChannelFeatures.RichContent | ChannelFeatures.ReplyWindow | ChannelFeatures.Threading
-            | ChannelFeatures.Typing | ChannelFeatures.DeliveryReceipts | ChannelFeatures.ReadReceipts | ChannelFeatures.Templates;
+            | ChannelFeatures.Typing | ChannelFeatures.DeliveryReceipts | ChannelFeatures.ReadReceipts | ChannelFeatures.Templates
+            | ChannelFeatures.SingleThread;
         if ((features & ~all) != ChannelFeatures.None)
             throw new ArgumentOutOfRangeException(nameof(features));
+        if (features.HasFlag(ChannelFeatures.SingleThread) && features.HasFlag(ChannelFeatures.Threading))
+            throw new ArgumentException("A channel is either single-thread or threaded.", nameof(features));
         if (features.HasFlag(ChannelFeatures.ReplyWindow) != replyWindow.HasValue
             || replyWindow is { } window && (window < TimeSpan.FromMinutes(1) || window > MaximumReplyWindow))
             throw new ArgumentException("A reply window (1 minute to 30 days) is required exactly when the ReplyWindow feature is set.", nameof(replyWindow));

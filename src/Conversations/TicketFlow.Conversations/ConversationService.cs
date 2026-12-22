@@ -113,7 +113,7 @@ public sealed partial class ConversationService : IConversationService
         IReadOnlyList<ConversationEventSummary> summaries = initial is null ? [] : [ConversationEventSummary.From(events[0])];
         var change = new ConversationChange(Guid.CreateVersion7(), scope, conversation.Id, conversation.Inbox, 1, ConversationChangeKind.Started,
             summaries, null, null, now);
-        var result = await store.WriteAsync(scope, new ConversationWrite(conversation, null, events, change), cancellationToken).ConfigureAwait(false);
+        var result = await store.WriteAsync(scope, new ConversationWrite(conversation, null, events, change) { ThreadFence = request.ThreadFence }, cancellationToken).ConfigureAwait(false);
         return result switch
         {
             ConversationWriteApplied applied => await StartedAsync(actor, applied, cancellationToken).ConfigureAwait(false),
@@ -246,7 +246,8 @@ public sealed partial class ConversationService : IConversationService
             };
             var stopsWaiting = status.Value is ResolvedStatus or ClosedStatus;
             return Decided(new Plan(conversation.With(status: status, lastActivityAt: Later(conversation, now),
-                waitingSince: stopsWaiting ? new Optional<DateTimeOffset?>(null) : default), [changed]));
+                waitingSince: stopsWaiting ? new Optional<DateTimeOffset?>(null) : default,
+                resolvedAt: status.Value is ResolvedStatus ? new Optional<DateTimeOffset?>(now) : default), [changed]));
         }, cancellationToken);
     }
 

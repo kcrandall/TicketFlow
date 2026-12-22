@@ -40,7 +40,8 @@ public sealed record Inbox
         RoutingPolicyId? routingPolicy = null,
         bool enabled = true,
         string? greetingMessage = null,
-        string? awayMessage = null)
+        string? awayMessage = null,
+        InboxThreadSettings? threading = null)
     {
         if (id == default)
             throw new ArgumentException("An inbox identifier is required.", nameof(id));
@@ -56,6 +57,7 @@ public sealed record Inbox
         Enabled = enabled;
         GreetingMessage = greetingMessage is null ? null : WorkspaceText.RequireMessage(greetingMessage, MaximumMessageLength, nameof(greetingMessage));
         AwayMessage = awayMessage is null ? null : WorkspaceText.RequireMessage(awayMessage, MaximumMessageLength, nameof(awayMessage));
+        Threading = threading ?? InboxThreadSettings.Default;
     }
 
     public InboxId Id { get; }
@@ -74,6 +76,9 @@ public sealed record Inbox
 
     /// <summary>Message shown outside business hours. Customer-facing content; never logged.</summary>
     public string? AwayMessage { get; }
+
+    /// <summary>How messages on one endless channel thread (WhatsApp, Telegram, Apple Messages, SMS) are split into conversations.</summary>
+    public InboxThreadSettings Threading { get; }
 
     public override string ToString() => "Inbox { <redacted> }";
 }

@@ -91,5 +91,12 @@ public static class PostgresWorkspaceMigrations
         INSERT INTO tf_workspace_calendar_revisions(tenant_id, project_id, environment_id, app_id, workspace_id, calendar_id, revision, format_version, name, time_zone, schedule, effective_at)
             SELECT tenant_id, project_id, environment_id, app_id, workspace_id, calendar_id, revision, format_version, name, time_zone, schedule, now()
             FROM tf_workspace_calendars;
+        """),
+        // Existing inboxes keep one conversation per thread, which is how they behaved before the setting existed.
+        new(5, "inbox-thread-settings", """
+        ALTER TABLE tf_workspace_inboxes
+            ADD COLUMN lock_to_single_conversation boolean NOT NULL DEFAULT true,
+            ADD COLUMN resolved_grace_seconds bigint NOT NULL DEFAULT 0 CHECK (resolved_grace_seconds BETWEEN 0 AND 2592000),
+            ADD COLUMN carry_over integer NOT NULL DEFAULT 0 CHECK (carry_over BETWEEN 0 AND 15);
         """)]);
 }

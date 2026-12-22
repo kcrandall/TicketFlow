@@ -1,0 +1,335 @@
+using Microsoft.Extensions.DependencyInjection;
+using TicketFlow.Access;
+using TicketFlow.Contacts;
+using TicketFlow.Conversations;
+using TicketFlow.Core;
+using TicketFlow.Workspaces;
+
+namespace TicketFlow.Channels.Testing;
+
+/// <summary>End-to-end behavior of single-thread channels, run against every store set. Each scenario needs its own host.</summary>
+public static class SingleThreadScenarios
+{
+    private static readonly InboxId WhatsAppInbox = new("wa-inbox");
+    private const string Customer = "+15550001111";
+
+    public static FakeChannel Channel() => new(new ChannelKind("whatsapp"),
+        new ChannelCapabilities(ChannelFeatures.SingleThread | ChannelFeatures.ReplyWindow | ChannelFeatures.Templates, TimeSpan.FromHours(24)), ContactIdentityKind.WhatsApp);
+
+    public static async Task ConfigureAsync(ChannelHost host, InboxThreadSettings settings)
+    {
+        var inboxes = host.Services.GetRequiredService<IInboxStore>();
+        var stored = (await inboxes.GetAsync(host.Scope, WhatsAppInbox))!;
+        Assert.IsInstanceOfType<StoreApplied<StoredInbox>>((await inboxes.UpdateAsync(host.Scope,
+            new Inbox(stored.Inbox.Id, stored.Inbox.Name, stored.Inbox.Channel, threading: settings), stored.Revision)).Value);
+    }
+
+    public static async Task<InboundRecorded> ReceiveAsync(ChannelHost host, string id, string? quoted = null, DateTimeOffset? receivedAt = null) =>
+        ChannelHost.Is<InboundRecorded>((await host.Pipeline.ReceiveAsync(host.Worker, new InboundChannelMessage(host.Scope, new ChannelKind("whatsapp"), "cfg-wa", id,
+            new ChannelSenderEvidence(ContactIdentityKind.WhatsApp, Customer, verified: true), receivedAt ?? host.Clock.GetUtcNow(), bodyText: "Hi " + id, externalThreadId: Customer, inReplyTo: quoted))).Value);
+
+    public static async Task StatusAsync(ChannelHost host, ConversationId id, ConversationStatus status) =>
+        ChannelHost.Is<ConversationApplied>((await host.Conversations.ChangeStatusAsync(host.Agent, id, status)).Value);
+
+    public static async Task<ConversationView> ViewAsync(ChannelHost host, ConversationId id) =>
+        ChannelHost.Is<ConversationView>((await host.Conversations.GetAsync(host.Owner, id)).Value);
+
+    public static Task<ChannelReplyResult> ReplyAsync(ChannelHost host, ConversationId id, PrincipalRef? actor = null) =>
+        host.Replies.ReplyAsync(actor ?? host.Agent, id, new OutgoingMessageDraft("On it"));
+
+    /// <summary>Locked inboxes reopen the resolved conversation however old it is; closed conversations never reopen.</summary>
+    public static async Task LockedAsync(ChannelHost host)
+    {
+        var first = await ReceiveAsync(host, "wamid.1");
+        await StatusAsync(host, first.Conversation, ConversationStatus.Resolved);
+        host.Clock.Advance(TimeSpan.FromDays(90));
+        var second = await ReceiveAsync(host, "wamid.2");
+        Assert.AreEqual(first.Conversation, second.Conversation);
+        var view = await ViewAsync(host, first.Conversation);
+        Assert.AreEqual(ConversationStatusKind.Open, view.Status.Kind);
+        Assert.IsNull(view.ResolvedAt);
+        await StatusAsync(host, first.Conversation, ConversationStatus.Closed);
+        Assert.AreNotEqual(first.Conversation, (await ReceiveAsync(host, "wamid.3")).Conversation);
+    }
+
+    /// <summary>Unlocked inboxes start a new conversation after resolution, except inside the grace period, which agent replies extend.</summary>
+    public static async Task UnlockedAsync(ChannelHost host)
+    {
+        await ConfigureAsync(host, new InboxThreadSettings(lockToSingleConversation: false, TimeSpan.FromMinutes(30)));
+        var first = await ReceiveAsync(host, "wamid.1");
+        Assert.AreEqual(first.Conversation, (await ReceiveAsync(host, "wamid.2")).Conversation, "An active conversation keeps the thread.");
+        await StatusAsync(host, first.Conversation, ConversationStatus.Resolved);
+        host.Clock.Advance(TimeSpan.FromMinutes(29));
+        Assert.AreEqual(first.Conversation, (await ReceiveAsync(host, "wamid.3")).Conversation, "Inside the grace period.");
+        await StatusAsync(host, first.Conversation, ConversationStatus.Resolved);
+        host.Clock.Advance(TimeSpan.FromMinutes(30));
+        var second = await ReceiveAsync(host, "wamid.4");
+        Assert.AreNotEqual(first.Conversation, second.Conversation, "The grace period ends at its exact length.");
+        Assert.IsTrue(second.StartedConversation);
+        Assert.AreEqual(ConversationStatusKind.Resolved, (await ViewAsync(host, first.Conversation)).Status.Kind);
+        var replay = await ReceiveAsync(host, "wamid.4");
+        Assert.AreEqual(second.Conversation, replay.Conversation);
+        Assert.IsTrue(replay.Replayed);
+        Assert.IsTrue((await ReceiveAsync(host, "wamid.1")).Replayed, "A redelivered old message never starts a conversation.");
+    }
+
+    /// <summary>The grace period starts at resolution or the last agent message, on the server's clock; notes do not move it.</summary>
+    public static async Task GraceBoundariesAsync(ChannelHost host)
+    {
+        await ConfigureAsync(host, new InboxThreadSettings(lockToSingleConversation: false, TimeSpan.FromMinutes(30)));
+        var first = (await ReceiveAsync(host, "wamid.1")).Conversation;
+        await StatusAsync(host, first, ConversationStatus.Resolved);
+        Assert.AreEqual(host.Clock.GetUtcNow(), (await ViewAsync(host, first)).ResolvedAt);
+        host.Clock.Advance(TimeSpan.FromMinutes(20));
+        ChannelHost.Is<ConversationApplied>((await host.Conversations.AddNoteAsync(host.Agent, first, new NoteDraft("Internal"))).Value);
+        host.Clock.Advance(TimeSpan.FromMinutes(11));
+        var second = (await ReceiveAsync(host, "wamid.2", receivedAt: host.Clock.GetUtcNow().AddMinutes(-10))).Conversation;
+        Assert.AreNotEqual(first, second, "Neither the note nor the provider's earlier time extends the period.");
+
+        await StatusAsync(host, second, ConversationStatus.Resolved);
+        host.Clock.Advance(TimeSpan.FromMinutes(20));
+        ChannelHost.Is<ConversationApplied>((await ReplyAsync(host, second)).Value);
+        host.Clock.Advance(TimeSpan.FromMinutes(20));
+        Assert.AreEqual(second, (await ReceiveAsync(host, "wamid.3")).Conversation, "An answer to the agent's follow-up belongs to it.");
+        await StatusAsync(host, second, ConversationStatus.Resolved);
+        ChannelHost.Is<ConversationApplied>((await ReplyAsync(host, second)).Value);
+        host.Clock.Advance(TimeSpan.FromMinutes(30));
+        Assert.AreNotEqual(second, (await ReceiveAsync(host, "wamid.4")).Conversation);
+
+        await StatusAsync(host, second, ConversationStatus.Closed);
+        Assert.IsNotNull((await ViewAsync(host, second)).ResolvedAt, "Closing keeps the time.");
+    }
+
+    /// <summary>Quoting an agent's message returns to its conversation; the quoted id is never claimed for another one.</summary>
+    public static async Task QuotedReplyAsync(ChannelHost host, FakeChannel channel)
+    {
+        await ConfigureAsync(host, new InboxThreadSettings(lockToSingleConversation: false));
+        var old = (await ReceiveAsync(host, "wamid.1")).Conversation;
+        ChannelHost.Is<ConversationApplied>((await ReplyAsync(host, old)).Value);
+        await host.DispatchAsync();
+        var page = ChannelHost.Is<TimelinePage>((await host.Conversations.ReadTimelineAsync(host.Owner, old)).Value);
+        var sent = page.Events.Select(item => item.Event.Event.Value).OfType<MessageEvent>().Single(message => message.Direction == MessageDirection.Outgoing).ExternalId!;
+        await StatusAsync(host, old, ConversationStatus.Resolved);
+        host.Clock.Advance(TimeSpan.FromMinutes(1));
+        var current = (await ReceiveAsync(host, "wamid.2")).Conversation;
+        Assert.AreNotEqual(old, current);
+        Assert.AreEqual(current, (await ReceiveAsync(host, "wamid.3", quoted: sent)).Conversation, "Resolved: the quote does not reopen it.");
+        await StatusAsync(host, old, ConversationStatus.Open);
+        Assert.AreEqual(current, (await ReceiveAsync(host, "wamid.4")).Conversation, "The default without a quote.");
+        Assert.AreEqual(old, (await ReceiveAsync(host, "wamid.5", quoted: sent)).Conversation);
+        Assert.HasCount(1, channel.Requests);
+    }
+
+    /// <summary>A quote selects its conversation while that conversation accepts messages, even when another one is active.</summary>
+    public static async Task QuotedAsync(ChannelHost host)
+    {
+        await ConfigureAsync(host, new InboxThreadSettings(lockToSingleConversation: false));
+        var old = await ReceiveAsync(host, "wamid.old");
+        await StatusAsync(host, old.Conversation, ConversationStatus.Resolved);
+        host.Clock.Advance(TimeSpan.FromMinutes(1));
+        var current = await ReceiveAsync(host, "wamid.current");
+        Assert.AreNotEqual(old.Conversation, current.Conversation);
+        Assert.AreEqual(current.Conversation, (await ReceiveAsync(host, "wamid.q1", quoted: "wamid.old")).Conversation, "Resolved without a grace period: the quote does not reopen it.");
+        await StatusAsync(host, old.Conversation, ConversationStatus.Open);
+        host.Clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.AreEqual(old.Conversation, (await ReceiveAsync(host, "wamid.q2", quoted: "wamid.old")).Conversation);
+    }
+
+    /// <summary>Messages racing after a resolution join one new conversation.</summary>
+    public static async Task ConcurrentAsync(ChannelHost host)
+    {
+        await ConfigureAsync(host, new InboxThreadSettings(lockToSingleConversation: false));
+        var first = await ReceiveAsync(host, "wamid.0");
+        await StatusAsync(host, first.Conversation, ConversationStatus.Resolved);
+        host.Clock.Advance(TimeSpan.FromMinutes(1));
+        var results = await Task.WhenAll(Enumerable.Range(1, 8).Select(index => Task.Run(async () =>
+        {
+            await using var scope = host.Provider.CreateAsyncScope();
+            return (await scope.ServiceProvider.GetRequiredService<IInboundChannelPipeline>().ReceiveAsync(host.Worker, host.WhatsApp($"wamid.{index}"))).Value;
+        })));
+        var recorded = results.OfType<InboundRecorded>().ToList();
+        Assert.HasCount(8, recorded, string.Join(",", results.Select(result => result is InboundRejected rejected ? rejected.Reason.ToString() : "ok")));
+        Assert.HasCount(1, recorded.Select(result => result.Conversation).Distinct().ToList());
+        Assert.AreNotEqual(first.Conversation, recorded[0].Conversation);
+        Assert.AreEqual(1, recorded.Count(result => result.StartedConversation));
+    }
+
+    /// <summary>The inbox chooses what a new conversation inherits; a team deleted since is dropped, not the message or the rest.</summary>
+    public static async Task CarryOverAsync(ChannelHost host, bool teamDeleted)
+    {
+        await ConfigureAsync(host, new InboxThreadSettings(lockToSingleConversation: false, carryOver: InboxCarryOver.Assignee | InboxCarryOver.Team));
+        var teams = host.Services.GetRequiredService<ITeamStore>();
+        var team = new TeamId("tier-1");
+        Assert.IsInstanceOfType<StoreApplied<StoredTeam>>((await teams.CreateAsync(host.Scope, new Team(team, "Tier 1"))).Value);
+        var first = await ReceiveAsync(host, "wamid.1");
+        ChannelHost.Is<ConversationApplied>((await host.Conversations.SetTeamAsync(host.Owner, first.Conversation, team)).Value);
+        ChannelHost.Is<ConversationApplied>((await host.Conversations.AssignAsync(host.Owner, first.Conversation, new UserId("agent"))).Value);
+        ChannelHost.Is<ConversationApplied>((await host.Conversations.SetPriorityAsync(host.Owner, first.Conversation, ConversationPriority.High)).Value);
+        await StatusAsync(host, first.Conversation, ConversationStatus.Resolved);
+        if (teamDeleted)
+            Assert.IsInstanceOfType<StoreApplied<StoredTeam>>((await teams.DeleteAsync(host.Scope, team, 1)).Value);
+        host.Clock.Advance(TimeSpan.FromMinutes(1));
+        var next = await ViewAsync(host, (await ReceiveAsync(host, "wamid.2")).Conversation);
+        Assert.AreNotEqual(first.Conversation, next.Id);
+        Assert.AreEqual(new UserId("agent"), next.Assignee);
+        Assert.AreEqual(teamDeleted ? null : team, next.Team);
+        Assert.AreEqual(ConversationPriority.None, next.Priority, "Not chosen for this inbox.");
+    }
+
+    /// <summary>Carry-over copies from the latest conversation, also when it was closed and an older one is only resolved.</summary>
+    public static async Task CarryOverFromClosedAsync(ChannelHost host)
+    {
+        await ConfigureAsync(host, new InboxThreadSettings(lockToSingleConversation: false, carryOver: InboxCarryOver.Assignee));
+        foreach (var (assignee, status) in new[] { ("viewer", ConversationStatus.Resolved), ("agent", ConversationStatus.Closed) })
+        {
+            var id = (await ReceiveAsync(host, "wamid." + assignee)).Conversation;
+            ChannelHost.Is<ConversationApplied>((await host.Conversations.AssignAsync(host.Owner, id, new UserId(assignee))).Value);
+            await StatusAsync(host, id, status);
+            host.Clock.Advance(TimeSpan.FromMinutes(1));
+        }
+        Assert.AreEqual(new UserId("agent"), (await ViewAsync(host, (await ReceiveAsync(host, "wamid.next")).Conversation)).Assignee);
+    }
+
+    /// <summary>The 24-hour window belongs to the customer's thread, not to one conversation.</summary>
+    public static async Task SharedWindowAsync(ChannelHost host, FakeChannel channel)
+    {
+        await ConfigureAsync(host, new InboxThreadSettings(lockToSingleConversation: false));
+        var old = await ReceiveAsync(host, "wamid.1");
+        await StatusAsync(host, old.Conversation, ConversationStatus.Resolved);
+        host.Clock.Advance(TimeSpan.FromHours(30));
+        var current = await ReceiveAsync(host, "wamid.2");
+        await StatusAsync(host, old.Conversation, ConversationStatus.Open);
+        var open = ChannelHost.Is<ReplyWindowOpen>((await host.Replies.GetReplyWindowAsync(host.Agent, old.Conversation)).Value);
+        Assert.AreEqual(host.Clock.GetUtcNow().AddHours(24), open.Until);
+        ChannelHost.Is<ConversationApplied>((await ReplyAsync(host, old.Conversation)).Value);
+        await host.DispatchAsync();
+        Assert.AreEqual(host.Clock.GetUtcNow(), channel.Requests.Single().LastIncomingAt);
+        Assert.AreNotEqual(old.Conversation, current.Conversation);
+    }
+
+    /// <summary>After the customer blocks the business nothing is sent, including queued replies, until they write again.</summary>
+    public static async Task CustomerLeftAsync(ChannelHost host, FakeChannel channel)
+    {
+        var inbound = await ReceiveAsync(host, "wamid.1");
+        var queued = ChannelHost.Is<ConversationApplied>((await ReplyAsync(host, inbound.Conversation)).Value)
+            .Events.Select(item => item.Event.Value).OfType<MessageEvent>().Single().Id;
+        host.Clock.Advance(TimeSpan.FromMinutes(1));
+        var departures = host.Services.GetRequiredService<IChannelDepartureIngestor>();
+        var departure = new ChannelDeparture(host.Scope, new ChannelKind("whatsapp"), "cfg-wa", Customer, host.Clock.GetUtcNow());
+        Assert.AreEqual(ChannelDepartureRejection.Forbidden, ChannelHost.Is<ChannelDepartureRejected>((await departures.RecordAsync(host.Agent, departure)).Value).Reason);
+        Assert.AreEqual(ChannelDepartureRejection.EndpointNotFound, ChannelHost.Is<ChannelDepartureRejected>((await departures.RecordAsync(host.Worker,
+            new ChannelDeparture(host.Scope, new ChannelKind("whatsapp"), "cfg-none", Customer, host.Clock.GetUtcNow()))).Value).Reason);
+        ChannelHost.Is<ChannelDepartureRecorded>((await departures.RecordAsync(host.Worker, departure)).Value);
+
+        ChannelHost.Is<ChannelCustomerLeft>((await ReplyAsync(host, inbound.Conversation)).Value);
+        ChannelHost.Is<ChannelCustomerLeft>((await host.Replies.GetReplyWindowAsync(host.Agent, inbound.Conversation)).Value);
+        await host.DispatchAsync();
+        Assert.IsEmpty(channel.Requests);
+        var page = ChannelHost.Is<TimelinePage>((await host.Conversations.ReadTimelineAsync(host.Owner, inbound.Conversation)).Value);
+        var failed = page.Events.Select(item => item.Event.Event.Value).OfType<MessageEvent>().Single(message => message.Id == queued);
+        Assert.AreEqual(ChannelCustomerLeft.FailureCode, failed.Delivery.FailureCode);
+
+        // A late redelivery of an older message is not a return; a new one is.
+        await ReceiveAsync(host, "wamid.late", receivedAt: host.Clock.GetUtcNow().AddMinutes(-5));
+        ChannelHost.Is<ChannelCustomerLeft>((await ReplyAsync(host, inbound.Conversation)).Value);
+        // Nor is the redelivery of a known one stamped with the current time, as providers without message times cause.
+        host.Clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.IsTrue((await ReceiveAsync(host, "wamid.1")).Replayed);
+        ChannelHost.Is<ChannelCustomerLeft>((await ReplyAsync(host, inbound.Conversation)).Value);
+        await ReceiveAsync(host, "wamid.back");
+        ChannelHost.Is<ConversationApplied>((await ReplyAsync(host, inbound.Conversation)).Value);
+    }
+
+    /// <summary>A split takes over the thread, replays by request identifier, and needs reply and create grants on a single-thread channel.</summary>
+    public static async Task SplitAsync(ChannelHost host)
+    {
+        var splits = host.Services.GetRequiredService<IConversationSplitService>();
+        var source = await ReceiveAsync(host, "wamid.1");
+        Assert.AreEqual(ConversationRefusal.Forbidden, ChannelHost.Is<ConversationRefused>((await splits.SplitAsync(host.Viewer, source.Conversation, new("r1"))).Value).Reason);
+        ChannelHost.Is<ConversationNotFound>((await splits.SplitAsync(host.Agent, new ConversationId("missing"), new("r1"))).Value);
+        Assert.AreEqual(ConversationRefusal.Invalid, ChannelHost.Is<ConversationRefused>((await splits.SplitAsync(host.Agent, source.Conversation, new(" "))).Value).Reason);
+        var role = new AccessRole(new RoleId("splitter"), "Splitter", [ConversationPermissions.Create]);
+        Assert.IsInstanceOfType<StoreApplied<StoredAccessRole>>((await host.Services.GetRequiredService<IAccessRoleStore>().CreateAsync(host.Scope, role)).Value);
+        await host.GrantAsync(new UserId("agent"), role);
+
+        host.Clock.Advance(TimeSpan.FromMinutes(1));
+        var split = ChannelHost.Is<ConversationSplit>((await splits.SplitAsync(host.Agent, source.Conversation, new("r1"))).Value);
+        Assert.IsFalse(split.Replayed);
+        var again = ChannelHost.Is<ConversationSplit>((await splits.SplitAsync(host.Agent, source.Conversation, new("r1"))).Value);
+        Assert.AreEqual(split.Created, again.Created);
+        Assert.IsTrue(again.Replayed);
+        foreach (var id in new[] { source.Conversation, split.Created })
+        {
+            var timeline = ChannelHost.Is<TimelinePage>((await host.Conversations.ReadTimelineAsync(host.Owner, id)).Value);
+            Assert.AreEqual(1, timeline.Events.Select(item => item.Event.Event.Value).OfType<ExtensionEvent>().Count(item => item.Kind == IConversationSplitService.TimelineKind), "Links are written once.");
+        }
+        Assert.AreEqual(split.Created, (await ReceiveAsync(host, "wamid.2")).Conversation, "The next message goes to the new topic.");
+        ChannelHost.Is<ConversationApplied>((await ReplyAsync(host, split.Created)).Value);
+
+        // Until an agent speaks in the old one again.
+        host.Clock.Advance(TimeSpan.FromMinutes(1));
+        ChannelHost.Is<ConversationApplied>((await ReplyAsync(host, source.Conversation)).Value);
+        host.Clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.AreEqual(source.Conversation, (await ReceiveAsync(host, "wamid.3")).Conversation);
+
+        // An active conversation wins over a resolved one that could reopen (this inbox is locked).
+        host.Clock.Advance(TimeSpan.FromMinutes(1));
+        ChannelHost.Is<ConversationApplied>((await ReplyAsync(host, split.Created)).Value);
+        await StatusAsync(host, split.Created, ConversationStatus.Resolved);
+        host.Clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.AreEqual(source.Conversation, (await ReceiveAsync(host, "wamid.4")).Conversation);
+        Assert.AreEqual(ConversationStatusKind.Resolved, (await ViewAsync(host, split.Created)).Status.Kind);
+
+        var email = ChannelHost.Is<InboundRecorded>((await host.Pipeline.ReceiveAsync(host.Worker, host.Email("<m@x>"))).Value);
+        Assert.AreEqual(ConversationRefusal.Invalid, ChannelHost.Is<ConversationRefused>((await splits.SplitAsync(host.Owner, email.Conversation, new("r1"))).Value).Reason);
+    }
+
+    /// <summary>Replies to a finished conversation are redirected; the target is named only to principals who may read it.</summary>
+    public static async Task SupersededAsync(ChannelHost host)
+    {
+        await ConfigureAsync(host, new InboxThreadSettings(lockToSingleConversation: false));
+        var old = await ReceiveAsync(host, "wamid.1");
+        await StatusAsync(host, old.Conversation, ConversationStatus.Resolved);
+        host.Clock.Advance(TimeSpan.FromMinutes(1));
+        var current = await ReceiveAsync(host, "wamid.2");
+        Assert.AreEqual(current.Conversation, ChannelHost.Is<ConversationSuperseded>((await ReplyAsync(host, old.Conversation)).Value).Current);
+        var replyOnly = new AccessRole(new RoleId("reply-only"), "Reply only", [AccessPermissions.ConversationReply]);
+        Assert.IsInstanceOfType<StoreApplied<StoredAccessRole>>((await host.Services.GetRequiredService<IAccessRoleStore>().CreateAsync(host.Scope, replyOnly)).Value);
+        await host.GrantAsync(new UserId("blind"), replyOnly);
+        Assert.IsNull(ChannelHost.Is<ConversationSuperseded>((await ReplyAsync(host, old.Conversation, new UserPrincipal(host.Scope, new UserId("blind")))).Value).Current);
+        await StatusAsync(host, current.Conversation, ConversationStatus.Resolved);
+        ChannelHost.Is<ConversationApplied>((await ReplyAsync(host, old.Conversation)).Value);
+    }
+
+    /// <summary>Thread history lists only conversations of the thread the principal may read.</summary>
+    public static async Task HistoryAsync(ChannelHost host)
+    {
+        await ConfigureAsync(host, new InboxThreadSettings(lockToSingleConversation: false));
+        var ids = new List<ConversationId>();
+        for (var index = 0; index < 3; index++)
+        {
+            var recorded = await ReceiveAsync(host, $"wamid.{index}");
+            ids.Add(recorded.Conversation);
+            await StatusAsync(host, recorded.Conversation, ConversationStatus.Resolved);
+            host.Clock.Advance(TimeSpan.FromMinutes(1));
+        }
+        ChannelHost.Is<InboundRecorded>((await host.Pipeline.ReceiveAsync(host.Worker, host.WhatsApp("wamid.other", "+15550002222"))).Value);
+        ids.Reverse();
+        var first = ChannelHost.Is<ConversationListPage>((await host.Conversations.ListThreadAsync(host.Agent, ids[1], 2)).Value);
+        CollectionAssert.AreEqual(ids.Take(2).ToArray(), first.Conversations.Select(item => item.Id).ToArray());
+        var rest = ChannelHost.Is<ConversationListPage>((await host.Conversations.ListThreadAsync(host.Agent, ids[1], 2, first.NextCursor)).Value);
+        CollectionAssert.AreEqual(ids.Skip(2).ToArray(), rest.Conversations.Select(item => item.Id).ToArray());
+        Assert.IsNotInstanceOfType<ConversationListPage>((await host.Conversations.ListThreadAsync(host.Agent, ids[0], 2, first.NextCursor)).Value, "A cursor belongs to the conversation it was asked for.");
+        Assert.AreEqual(ConversationRefusal.Invalid, ChannelHost.Is<ConversationRefused>((await host.Conversations.ListAsync(host.Owner,
+            new ConversationListQuery(WhatsAppInbox, thread: new ChannelThreadRef("whatsapp", Customer)))).Value).Reason, "Would confirm a masked number.");
+        Assert.IsNotInstanceOfType<ConversationListPage>((await host.Conversations.ListThreadAsync(new UserPrincipal(host.Scope, new UserId("stranger")), ids[0])).Value);
+
+        // A principal granted one conversation's assignment sees that one only.
+        ChannelHost.Is<ConversationApplied>((await host.Conversations.AssignAsync(host.Owner, ids[2], new UserId("solo"))).Value);
+        var grant = new AccessGrant(new GrantId("solo"), AccessPartition.From(host.Scope), new UserId("solo"), BuiltInRoles.Agent.Id, new WorkspaceGrantScope(host.Scope.WorkspaceId), GrantEffect.Allow,
+            new AssigneeIsSelfCondition());
+        Assert.IsInstanceOfType<StoreApplied<StoredAccessGrant>>((await host.Services.GetRequiredService<IAccessGrantStore>().CreateAsync(grant)).Value);
+        var solo = ChannelHost.Is<ConversationListPage>((await host.Conversations.ListThreadAsync(new UserPrincipal(host.Scope, new UserId("solo")), ids[2])).Value);
+        CollectionAssert.AreEqual(new[] { ids[2] }, solo.Conversations.Select(item => item.Id).ToArray());
+    }
+}

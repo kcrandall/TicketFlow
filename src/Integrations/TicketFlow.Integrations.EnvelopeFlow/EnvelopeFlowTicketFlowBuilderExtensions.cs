@@ -38,9 +38,35 @@ public static class EnvelopeFlowTicketFlowBuilderExtensions
     public static TicketFlowBuilder AddEnvelopeFlowSmsChannel(this TicketFlowBuilder builder) => Channel(builder, EnvelopeFlowChannelKinds.Sms, provider =>
         new EnvelopeFlowSmsChannel(provider.GetRequiredService<ISmsTransport>(), provider.GetRequiredService<IEnvelopeFlowSenderDirectory>()));
 
-    /// <summary>Registers the WhatsApp channel over the host's <see cref="IWhatsAppTransport"/>.</summary>
+    /// <summary>
+    /// Registers the WhatsApp channel over the host's <see cref="IWhatsAppTransport"/>, or over several providers registered with
+    /// <see cref="EnvelopeFlowProviderBuilderExtensions.AddEnvelopeFlowWhatsAppProvider"/> and chosen per inbox by the provider name in
+    /// the endpoint address or an <see cref="IEnvelopeFlowProviderDirectory"/>.
+    /// </summary>
     public static TicketFlowBuilder AddEnvelopeFlowWhatsAppChannel(this TicketFlowBuilder builder) => Channel(builder, EnvelopeFlowChannelKinds.WhatsApp, provider =>
-        new EnvelopeFlowWhatsAppChannel(provider.GetRequiredService<IWhatsAppTransport>(), provider.GetRequiredService<IOptions<EnvelopeFlowIntegrationOptions>>()));
+        new EnvelopeFlowWhatsAppChannel(new EnvelopeFlowTransportSelector<IWhatsAppTransport>(provider, EnvelopeFlowChannelKinds.WhatsApp, allowUnkeyed: true).SelectAsync,
+            provider.GetRequiredService<IOptions<EnvelopeFlowIntegrationOptions>>()));
+
+    /// <summary>
+    /// Registers the Telegram channel (one thread per customer) over the transport registered with
+    /// <see cref="EnvelopeFlowProviderBuilderExtensions.AddEnvelopeFlowChatProvider"/> as <see cref="EnvelopeFlowProviderNames.Telegram"/>.
+    /// </summary>
+    public static TicketFlowBuilder AddEnvelopeFlowTelegramChannel(this TicketFlowBuilder builder) =>
+        AddEnvelopeFlowMessengerChannel(builder, EnvelopeFlowChannelKinds.Telegram, new ChannelCapabilities(ChannelFeatures.SingleThread, maximumBodyLength: 4000));
+
+    /// <summary>
+    /// Registers the Apple Messages for Business channel (one thread per customer) over a keyed chat transport such as
+    /// <see cref="EnvelopeFlowProviderNames.AppleMessagesBird"/>. Apple requires a messaging service provider.
+    /// </summary>
+    public static TicketFlowBuilder AddEnvelopeFlowAppleMessagesChannel(this TicketFlowBuilder builder) =>
+        AddEnvelopeFlowMessengerChannel(builder, EnvelopeFlowChannelKinds.AppleMessages, new ChannelCapabilities(ChannelFeatures.SingleThread | ChannelFeatures.DeliveryReceipts, maximumBodyLength: 4000));
+
+    /// <summary>
+    /// Registers any other messenger over keyed chat transports. Also map its provider name and identity namespace in
+    /// <see cref="EnvelopeFlowIntegrationOptions.ProviderKinds"/> and <see cref="EnvelopeFlowIntegrationOptions.ExternalUserKinds"/>.
+    /// </summary>
+    public static TicketFlowBuilder AddEnvelopeFlowMessengerChannel(this TicketFlowBuilder builder, Workspaces.ChannelKind kind, ChannelCapabilities capabilities) => Channel(builder, kind, provider =>
+        new EnvelopeFlowChatChannel(new EnvelopeFlowTransportSelector<IChatTransport>(provider, kind, allowUnkeyed: false).SelectAsync, kind, capabilities));
 
     /// <summary>Registers the Slack channel (kind <c>slack</c>, threaded) over the host's <see cref="IChatTransport"/>.</summary>
     public static TicketFlowBuilder AddEnvelopeFlowSlackChannel(this TicketFlowBuilder builder) => Channel(builder, EnvelopeFlowChannelKinds.Slack, provider =>

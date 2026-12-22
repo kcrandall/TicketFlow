@@ -7,7 +7,7 @@ namespace TicketFlow.Channels.Stores.Postgres;
 public static class PostgresChannelTicketFlowBuilderExtensions
 {
     /// <summary>
-    /// Registers <see cref="PostgresChannelStore"/> over the application-owned <paramref name="dataSource"/> for all four channel store
+    /// Registers <see cref="PostgresChannelStore"/> over the application-owned <paramref name="dataSource"/> for all five channel store
     /// contracts, using TryAdd so earlier registrations win. Schema creation is explicit: call <see cref="PostgresChannelStore.InitializeAsync"/>.
     /// </summary>
     public static TicketFlowBuilder AddPostgresChannelStores(this TicketFlowBuilder builder, NpgsqlDataSource dataSource)
@@ -20,6 +20,7 @@ public static class PostgresChannelTicketFlowBuilderExtensions
         services.TryAddSingleton<IChannelConversationStateStore>(provider => provider.GetRequiredService<PostgresChannelStore>());
         services.TryAddSingleton<IChannelThreadStore>(provider => provider.GetRequiredService<PostgresChannelStore>());
         services.TryAddSingleton<IChannelDispatchStore>(provider => provider.GetRequiredService<PostgresChannelStore>());
+        services.TryAddSingleton<IChannelThreadActivityStore>(provider => provider.GetRequiredService<PostgresChannelStore>());
         return builder;
     }
 }

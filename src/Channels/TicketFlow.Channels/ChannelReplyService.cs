@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Options;
 using TicketFlow.Access;
 using TicketFlow.Conversations;
 using TicketFlow.Core;
@@ -8,8 +9,8 @@ namespace TicketFlow.Channels;
 /// <summary>
 /// Default <see cref="IChannelReplyService"/>: existence, then <c>conversation:reply</c> authorization, then channel rules (reply
 /// window measured from the channel's last incoming time, falling back to the conversation's; attachment support), then
-/// <see cref="IConversationService.ReplyAsync"/>. Conversations whose inbox kind has no registered channel are not restricted
-/// (another component, for example live chat, delivers them).
+/// <see cref="IConversationService.ReplyAsync"/>. Conversations whose inbox kind has no registered channel only follow the
+/// single-thread rules, when <see cref="ChannelsOptions.SingleThreadKinds"/> names the kind (another component delivers them).
 /// </summary>
 public sealed class ChannelReplyService : IChannelReplyService
 {
@@ -20,10 +21,14 @@ public sealed class ChannelReplyService : IChannelReplyService
     private readonly IChannelRegistry registry;
     private readonly IAccessEvaluator evaluator;
     private readonly TimeProvider time;
+    private readonly IChannelThreadActivityStore? activity;
+    private readonly ChannelsOptions? options;
 
     public ChannelReplyService(IConversationService conversations, IConversationStore conversationStore, IChannelConversationStateStore states, IInboxStore inboxes,
-        IChannelRegistry registry, IAccessEvaluator evaluator, TimeProvider time)
+        IChannelRegistry registry, IAccessEvaluator evaluator, TimeProvider time, IChannelThreadActivityStore? activity = null, IOptions<ChannelsOptions>? options = null)
     {
+        this.activity = activity;
+        this.options = options?.Value;
         this.conversations = conversations ?? throw new ArgumentNullException(nameof(conversations));
         this.conversationStore = conversationStore ?? throw new ArgumentNullException(nameof(conversationStore));
         this.states = states ?? throw new ArgumentNullException(nameof(states));
@@ -40,7 +45,7 @@ public sealed class ChannelReplyService : IChannelReplyService
         var (stored, refusal) = await AuthorizeAsync(actor, conversation, cancellationToken).ConfigureAwait(false);
         if (stored is null)
             return refusal is null ? ConversationNotFound.Instance : refusal;
-        var channel = await ChannelAsync(stored, cancellationToken).ConfigureAwait(false);
+        var (kind, channel) = await ChannelAsync(stored, cancellationToken).ConfigureAwait(false);
         if (channel is not null)
         {
             var attachments = message.Attachments?.Count ?? 0;
@@ -50,9 +55,21 @@ public sealed class ChannelReplyService : IChannelReplyService
                     : "The channel cannot send attachments.");
             if (message.Body.Length > channel.Capabilities.MaximumBodyLength)
                 return ConversationRefused.Invalid($"The channel accepts bodies of at most {channel.Capabilities.MaximumBodyLength} characters.");
-            if (channel.Capabilities.ReplyWindow is not null
-                && await WindowAsync(stored, channel, cancellationToken).ConfigureAwait(false) is { Value: ReplyWindowClosed closed })
+        }
+        if (IsSingleThread(kind, channel) && await SupersededAsync(actor, stored, cancellationToken).ConfigureAwait(false) is { } superseded)
+            return superseded;
+        switch (await WindowAsync(stored, kind, channel, cancellationToken).ConfigureAwait(false))
+        {
+            case ReplyWindowClosed closed:
                 return closed;
+            case ChannelCustomerLeft left:
+                return left;
+            case ReplyWindowOpen:
+                break;
+            case ConversationNotFound missing:
+                return missing;
+            case ConversationRefused refused:
+                return refused;
         }
         return await conversations.ReplyAsync(actor, conversation, message, expectedRevision, cancellationToken).ConfigureAwait(false) switch
         {
@@ -68,14 +85,22 @@ public sealed class ChannelReplyService : IChannelReplyService
         var (stored, refusal) = await AuthorizeAsync(actor, conversation, cancellationToken).ConfigureAwait(false);
         if (stored is null)
             return refusal is null ? ConversationNotFound.Instance : refusal;
-        var channel = await ChannelAsync(stored, cancellationToken).ConfigureAwait(false);
-        if (channel is null)
-            return new ReplyWindowOpen(null);
-        return await WindowAsync(stored, channel, cancellationToken).ConfigureAwait(false) switch
-        {
-            ReplyWindowOpen open => open,
-            ReplyWindowClosed closed => closed,
-        };
+        var (kind, channel) = await ChannelAsync(stored, cancellationToken).ConfigureAwait(false);
+        return await WindowAsync(stored, kind, channel, cancellationToken).ConfigureAwait(false);
+    }
+
+    private bool IsSingleThread(ChannelKind kind, ITicketChannel? channel) =>
+        kind.IsInitialized && (options?.IsSingleThread(registry, kind) ?? channel?.Capabilities.Has(ChannelFeatures.SingleThread) == true);
+
+    /// <summary>A resolved or closed conversation whose customer already continues in another one; its identifier needs <c>conversation:read</c>.</summary>
+    private async Task<ConversationSuperseded?> SupersededAsync(PrincipalRef actor, StoredConversation stored, CancellationToken cancellationToken)
+    {
+        var conversation = stored.Conversation;
+        if (conversation.Status.Kind is not (ConversationStatusKind.Resolved or ConversationStatusKind.Closed) || conversation.ChannelThread is not { } thread)
+            return null;
+        if ((await conversationStore.GetThreadAsync(stored.Scope, conversation.Inbox, conversation.Contact, thread, cancellationToken).ConfigureAwait(false)).Active is not { } active)
+            return null;
+        return new(await evaluator.PermittedAsync(actor, ConversationPermissions.Read, ConversationAccess.Resource(active), cancellationToken).ConfigureAwait(false) ? active.Id : null);
     }
 
     private async Task<(StoredConversation? Stored, ConversationRefused? Refusal)> AuthorizeAsync(PrincipalRef actor, ConversationId conversation, CancellationToken cancellationToken)
@@ -92,17 +117,27 @@ public sealed class ChannelReplyService : IChannelReplyService
         return (stored, null);
     }
 
-    private async Task<ITicketChannel?> ChannelAsync(StoredConversation stored, CancellationToken cancellationToken)
+    private async Task<(ChannelKind Kind, ITicketChannel? Channel)> ChannelAsync(StoredConversation stored, CancellationToken cancellationToken)
     {
         var inbox = await inboxes.GetAsync(stored.Scope, stored.Conversation.Inbox, cancellationToken).ConfigureAwait(false);
-        return inbox is null ? null : registry.Find(inbox.Inbox.Channel.Kind);
+        return inbox is null ? default : (inbox.Inbox.Channel.Kind, registry.Find(inbox.Inbox.Channel.Kind));
     }
 
-    private async Task<ReplyWindowState> WindowAsync(StoredConversation stored, ITicketChannel channel, CancellationToken cancellationToken)
+    private async Task<ReplyWindowResult> WindowAsync(StoredConversation stored, ChannelKind kind, ITicketChannel? channel, CancellationToken cancellationToken)
     {
-        if (channel.Capabilities.ReplyWindow is null)
+        var singleThread = IsSingleThread(kind, channel);
+        if (channel?.Capabilities.ReplyWindow is null && !singleThread)
             return new ReplyWindowOpen(null);
         var state = await states.GetAsync(stored.Scope, stored.Id, cancellationToken).ConfigureAwait(false);
-        return ChannelReplyWindow.Evaluate(channel.Capabilities, state?.State.LastIncomingAt ?? stored.Conversation.LastIncomingAt, time.GetUtcNow());
+        var recent = singleThread ? await ThreadActivity.LoadAsync(activity, stored, kind, state?.State, cancellationToken).ConfigureAwait(false) : null;
+        if (recent is { CustomerLeft: true, LeftAt: { } leftAt })
+            return new ChannelCustomerLeft(leftAt);
+        if (channel is null)
+            return new ReplyWindowOpen(null);
+        return ChannelReplyWindow.Evaluate(channel.Capabilities, ThreadActivity.LastIncoming(stored, state?.State, recent), time.GetUtcNow()) switch
+        {
+            ReplyWindowOpen open => open,
+            ReplyWindowClosed closed => closed,
+        };
     }
 }

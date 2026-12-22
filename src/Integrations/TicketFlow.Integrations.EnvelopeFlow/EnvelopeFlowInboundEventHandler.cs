@@ -20,12 +20,15 @@ public sealed class EnvelopeFlowReceiptPendingException() : Exception("The deliv
 /// event's scope partition, provider and account (<see cref="EnvelopeFlowEndpointAddresses"/>), then:
 /// <list type="bullet">
 /// <item><c>Message</c> events become <see cref="InboundChannelMessage"/>s (email threads by In-Reply-To; SMS and WhatsApp by the
-/// sender number; Slack by channel and thread root ts) recorded by <see cref="IInboundChannelPipeline"/>.</item>
+/// sender number; Telegram and Apple Messages by the provider's user; Slack by channel and thread root ts) recorded by
+/// <see cref="IInboundChannelPipeline"/>.</item>
 /// <item><c>DeliveryReceipt</c> events become delivery reports (Accepted/Sent → Sent, Delivered, Read, Failed/Undelivered → Failed
 /// with the provider error or bounce class; Deferred is ignored). Conflicting concurrent updates throw so the receipt is retried. Receipts for messages not yet correlated throw
 /// <see cref="EnvelopeFlowReceiptPendingException"/> within <see cref="EnvelopeFlowIntegrationOptions.ReceiptCorrelationGrace"/> so
 /// the durable receipt is retried, and are dropped afterwards.</item>
-/// <item><c>Feedback</c> events are ignored (suppression belongs to EnvelopeFlow's feedback packages).</item>
+/// <item><c>Feedback</c> unsubscribes on <see cref="EnvelopeFlowIntegrationOptions.DepartureKinds"/> (the customer blocked the bot or
+/// closed the thread; <c>To</c> is the customer) are recorded by <see cref="IChannelDepartureIngestor"/>. Other feedback is ignored
+/// (suppression belongs to EnvelopeFlow's feedback packages).</item>
 /// </list>
 /// Delivery is at-least-once; TicketFlow's per-inbox external message id and monotonic delivery states make redelivery idempotent.
 /// Runs as the principal from <see cref="IChannelWorkerPrincipalResolver"/>. Unknown providers, endpoints and invalid messages are dropped (not
@@ -39,10 +42,12 @@ public sealed partial class EnvelopeFlowInboundEventHandler : IInboundEventHandl
     private readonly IChannelWorkerPrincipalResolver workers;
     private readonly EnvelopeFlowIntegrationOptions options;
     private readonly TimeProvider time;
+    private readonly IChannelDepartureIngestor? departures;
     private readonly ILogger logger;
 
     public EnvelopeFlowInboundEventHandler(IChannelEndpointStore endpoints, IInboundChannelPipeline pipeline, IChannelDeliveryIngestor deliveries,
-        IChannelWorkerPrincipalResolver workers, IOptions<EnvelopeFlowIntegrationOptions> options, TimeProvider time, ILogger<EnvelopeFlowInboundEventHandler>? logger = null)
+        IChannelWorkerPrincipalResolver workers, IOptions<EnvelopeFlowIntegrationOptions> options, TimeProvider time, ILogger<EnvelopeFlowInboundEventHandler>? logger = null,
+        IChannelDepartureIngestor? departures = null)
     {
         this.endpoints = endpoints ?? throw new ArgumentNullException(nameof(endpoints));
         this.pipeline = pipeline ?? throw new ArgumentNullException(nameof(pipeline));
@@ -51,6 +56,7 @@ public sealed partial class EnvelopeFlowInboundEventHandler : IInboundEventHandl
         this.options = (options ?? throw new ArgumentNullException(nameof(options))).Value;
         this.options.Validate();
         this.time = time ?? throw new ArgumentNullException(nameof(time));
+        this.departures = departures;
         this.logger = logger ?? NullLogger<EnvelopeFlowInboundEventHandler>.Instance;
     }
 
@@ -58,19 +64,23 @@ public sealed partial class EnvelopeFlowInboundEventHandler : IInboundEventHandl
     {
         ArgumentNullException.ThrowIfNull(inboundEvent);
         inboundEvent.Validate();
-        if (inboundEvent.Kind == InboundEventKind.Feedback)
+        var feedback = inboundEvent.Kind == InboundEventKind.Feedback;
+        if (feedback && (inboundEvent.FeedbackKind != InboundFeedbackKind.Unsubscribe || departures is null))
             return;
         if (!options.ProviderKinds.TryGetValue(inboundEvent.Provider, out var kind))
         {
-            LogUnmappedProvider(logger);
+            if (!feedback)
+                LogUnmappedProvider(logger);
             return;
         }
+        if (feedback && !options.DepartureKinds.Contains(kind))
+            return;
         StoredChannelEndpoint? endpoint;
         if (inboundEvent.Kind == InboundEventKind.Message)
             endpoint = await FindEndpointAsync(inboundEvent, kind, inboundEvent.To, includeAccountFallback: true, cancellationToken).ConfigureAwait(false);
         else
         {
-            // Delivery receipts check From, then To, and fall back to Account only once.
+            // Delivery receipts and departures check From, then To, and fall back to Account only once.
             endpoint = await FindEndpointAsync(inboundEvent, kind, inboundEvent.From, includeAccountFallback: false, cancellationToken).ConfigureAwait(false)
                 ?? await FindEndpointAsync(inboundEvent, kind, inboundEvent.To, includeAccountFallback: true, cancellationToken).ConfigureAwait(false);
         }
@@ -89,7 +99,32 @@ public sealed partial class EnvelopeFlowInboundEventHandler : IInboundEventHandl
                 await ReceiptAsync(actor, endpoint, kind, inboundEvent, cancellationToken).ConfigureAwait(false);
                 break;
             case InboundEventKind.Feedback:
+                await DepartureAsync(actor, endpoint, kind, inboundEvent, cancellationToken).ConfigureAwait(false);
                 break;
+        }
+    }
+
+    private async Task DepartureAsync(Core.PrincipalRef actor, StoredChannelEndpoint endpoint, ChannelKind kind, InboundEvent inboundEvent, CancellationToken cancellationToken)
+    {
+        ChannelDeparture departure;
+        try
+        {
+            departure = new ChannelDeparture(endpoint.Scope, kind, endpoint.Endpoint.ConfigurationId, inboundEvent.To!, ObservedAt(inboundEvent));
+        }
+        catch (ArgumentException)
+        {
+            LogInvalidMessage(logger, kind);
+            return;
+        }
+        switch (await departures!.RecordAsync(actor, departure, cancellationToken).ConfigureAwait(false))
+        {
+            case ChannelDepartureRecorded:
+                return;
+            case ChannelDepartureRejected { Reason: ChannelDepartureRejection.Forbidden }:
+                throw new InvalidOperationException("The channel worker principal lacks conversation:ingest.");
+            case ChannelDepartureRejected rejected:
+                LogDroppedDeparture(logger, kind, rejected.Reason);
+                return;
         }
     }
 
@@ -148,12 +183,19 @@ public sealed partial class EnvelopeFlowInboundEventHandler : IInboundEventHandl
         {
             sender = new ChannelSenderEvidence(ContactIdentityKind.WhatsApp, from, verified);
             thread = from;
+            inReplyTo = inboundEvent.InReplyTo;
         }
         else if (kind == EnvelopeFlowChannelKinds.Slack)
         {
             sender = new ChannelSenderEvidence(ContactIdentityKind.ExternalUser, from, verified, "slack");
             var channel = inboundEvent.To ?? throw new ArgumentException("A Slack channel is required.", nameof(inboundEvent));
             thread = $"{channel}:{LastSegment(inboundEvent.InReplyTo ?? inboundEvent.ProviderMessageId)}";
+        }
+        else if (options.ExternalUserKinds.TryGetValue(kind, out var identityNamespace))
+        {
+            sender = new ChannelSenderEvidence(ContactIdentityKind.ExternalUser, from, verified, identityNamespace);
+            thread = from;
+            inReplyTo = inboundEvent.InReplyTo;
         }
         else
         {
@@ -177,12 +219,18 @@ public sealed partial class EnvelopeFlowInboundEventHandler : IInboundEventHandl
             var mediaType = SanitizeMediaType(attachment.ContentType);
             attachments.Add(new AttachmentRef(reference, fileName, mediaType, 0));
         }
-        var bodyText = inboundEvent.Text is null ? null : ChannelText.SanitizeBody(inboundEvent.Text, ConversationMessageLimits.MaximumBodyBytes);
+        var text = inboundEvent.Text;
+        if (attachments.Count == 0 && inboundEvent.MediaCount > 0 && kind != EnvelopeFlowChannelKinds.Email && options.MediaPlaceholder is { } placeholder)
+            text = string.IsNullOrWhiteSpace(text) ? placeholder : $"{placeholder}\n{text}";
+        var bodyText = text is null ? null : ChannelText.SanitizeBody(text, ConversationMessageLimits.MaximumBodyBytes);
         var subject = SanitizeSingleLine(inboundEvent.Subject, InboundChannelMessage.MaximumSubjectLength);
-        return new InboundChannelMessage(endpoint.Scope, kind, endpoint.Endpoint.ConfigurationId, inboundEvent.ProviderMessageId, sender, inboundEvent.ObservedAt,
+        return new InboundChannelMessage(endpoint.Scope, kind, endpoint.Endpoint.ConfigurationId, inboundEvent.ProviderMessageId, sender, ObservedAt(inboundEvent),
             bodyText: bodyText, attachments: attachments, externalThreadId: thread, inReplyTo: inReplyTo,
             subject: subject);
     }
+
+    /// <summary>Providers whose callbacks carry no time (Twilio) report the Unix epoch; taken literally it would close every reply window.</summary>
+    private DateTimeOffset ObservedAt(InboundEvent inboundEvent) => inboundEvent.ObservedAt == DateTimeOffset.UnixEpoch ? time.GetUtcNow() : inboundEvent.ObservedAt;
 
     private async Task ReceiptAsync(Core.PrincipalRef actor, StoredChannelEndpoint endpoint, ChannelKind kind, InboundEvent inboundEvent, CancellationToken cancellationToken)
     {
@@ -282,6 +330,9 @@ public sealed partial class EnvelopeFlowInboundEventHandler : IInboundEventHandl
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Dropped an EnvelopeFlow {Channel} delivery receipt: {Reason}.")]
     private static partial void LogDroppedReceipt(ILogger logger, ChannelKind channel, DeliveryReportRejection reason);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Dropped an EnvelopeFlow {Channel} departure: {Reason}.")]
+    private static partial void LogDroppedDeparture(ILogger logger, ChannelKind channel, ChannelDepartureRejection reason);
 
     private static string LastSegment(string value)
     {

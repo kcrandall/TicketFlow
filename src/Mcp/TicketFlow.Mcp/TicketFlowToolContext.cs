@@ -51,6 +51,8 @@ public sealed partial class TicketFlowToolContext
     /// <summary>Resolves a feature service of the request scope.</summary>
     public T Service<T>() where T : notnull => Services.GetRequiredService<T>();
 
+    internal T? OptionalService<T>() where T : class => Services.GetService<T>();
+
     /// <summary>Truncates long text to <see cref="TicketFlowMcpOptions.MaximumTextLength"/>; <paramref name="truncated"/> reports whether it did.</summary>
     public string Text(string value, out bool truncated)
     {

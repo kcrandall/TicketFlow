@@ -134,5 +134,11 @@ public static class PostgresConversationMigrations
             conversation_key bytea NOT NULL REFERENCES tf_conversations(conversation_key) ON DELETE CASCADE,
             mutation_key bytea NOT NULL, after_sequence bigint NOT NULL, event_count integer NOT NULL,
             PRIMARY KEY (conversation_key, mutation_key));
+        """),
+        // No backfill, which could block a large table: conversations resolved earlier stay null and readers use their last activity.
+        new(5, "conversation-resolved-at", """
+        ALTER TABLE tf_conversations ADD COLUMN resolved_at timestamptz NULL;
+
+        CREATE INDEX tf_conversations_thread_activity ON tf_conversations (thread_key, last_activity_at DESC, conversation_id DESC) WHERE thread_key IS NOT NULL;
         """)]);
 }

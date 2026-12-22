@@ -232,8 +232,8 @@ public sealed partial class EnvelopeFlowInboundEventHandler : IInboundEventHandl
             subject: subject) { ThreadFollowsContact = kind == EnvelopeFlowChannelKinds.WhatsApp };
     }
 
-    /// <summary>The form WhatsApp gives instead of a hidden phone number: a country code, a dot and an identifier.</summary>
-    [GeneratedRegex(@"^[A-Z]{2}\.[A-Za-z0-9]{1,128}\z", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
+    /// <summary>The form WhatsApp gives instead of a hidden phone number: a country code, a dot, <c>ENT.</c> for linked business portfolios, and an identifier.</summary>
+    [GeneratedRegex(@"^[A-Z]{2}\.(?:ENT\.)?[A-Za-z0-9]{1,128}\z", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
     private static partial Regex WhatsAppUserId();
 
     /// <summary>Providers whose callbacks carry no time (Twilio) report the Unix epoch; taken literally it would close every reply window.</summary>

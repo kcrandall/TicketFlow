@@ -114,9 +114,10 @@ public sealed class AttachmentAndHiddenNumberTests
     }
 
     [TestMethod]
-    public async Task AWhatsAppCustomerWithoutANumberGetsReplies()
+    [DataRow("US.13491208655302741918")]
+    [DataRow("US.ENT.11815799212886844830")]
+    public async Task AWhatsAppCustomerWithoutANumberGetsReplies(string user)
     {
-        const string user = "US.13491208655302741918";
         await using var fixture = await EnvelopeFlowFixture.CreateAsync();
         await fixture.Handler.HandleAsync(fixture.Message("whatsapp-meta", "waba-1", "wamid.1", user));
         var conversation = await fixture.SingleConversationAsync("wa-inbox");

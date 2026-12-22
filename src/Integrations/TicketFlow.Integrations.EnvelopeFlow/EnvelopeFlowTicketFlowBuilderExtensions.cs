@@ -45,29 +45,39 @@ public static class EnvelopeFlowTicketFlowBuilderExtensions
     /// </summary>
     public static TicketFlowBuilder AddEnvelopeFlowWhatsAppChannel(this TicketFlowBuilder builder) => Channel(builder, EnvelopeFlowChannelKinds.WhatsApp, provider =>
         new EnvelopeFlowWhatsAppChannel(new EnvelopeFlowTransportSelector<IWhatsAppTransport>(provider, EnvelopeFlowChannelKinds.WhatsApp, allowUnkeyed: true).SelectAsync,
-            provider.GetRequiredService<IOptions<EnvelopeFlowIntegrationOptions>>()));
+            provider.GetRequiredService<IOptions<EnvelopeFlowIntegrationOptions>>(), provider.GetService<IChannelAttachmentSource>()));
 
     /// <summary>
     /// Registers the Telegram channel (one thread per customer) over the transport registered with
     /// <see cref="EnvelopeFlowProviderBuilderExtensions.AddEnvelopeFlowChatProvider"/> as <see cref="EnvelopeFlowProviderNames.Telegram"/>.
     /// </summary>
     public static TicketFlowBuilder AddEnvelopeFlowTelegramChannel(this TicketFlowBuilder builder) =>
-        AddEnvelopeFlowMessengerChannel(builder, EnvelopeFlowChannelKinds.Telegram, new ChannelCapabilities(ChannelFeatures.SingleThread, maximumBodyLength: 4000));
+        Messenger(builder, EnvelopeFlowChannelKinds.Telegram, files => files
+            ? new ChannelCapabilities(ChannelFeatures.SingleThread | ChannelFeatures.Attachments, maximumAttachments: 1, maximumBodyLength: 4000, maximumCaptionLength: EnvelopeFlowAttachments.MaximumCaptionLength)
+            : new ChannelCapabilities(ChannelFeatures.SingleThread, maximumBodyLength: 4000));
 
     /// <summary>
     /// Registers the Apple Messages for Business channel (one thread per customer) over a keyed chat transport such as
     /// <see cref="EnvelopeFlowProviderNames.AppleMessagesBird"/>. Apple requires a messaging service provider.
     /// </summary>
     public static TicketFlowBuilder AddEnvelopeFlowAppleMessagesChannel(this TicketFlowBuilder builder) =>
-        AddEnvelopeFlowMessengerChannel(builder, EnvelopeFlowChannelKinds.AppleMessages, new ChannelCapabilities(ChannelFeatures.SingleThread | ChannelFeatures.DeliveryReceipts, maximumBodyLength: 4000));
+        Messenger(builder, EnvelopeFlowChannelKinds.AppleMessages, files => files
+            ? new ChannelCapabilities(ChannelFeatures.SingleThread | ChannelFeatures.DeliveryReceipts | ChannelFeatures.Attachments, maximumAttachments: 10, maximumBodyLength: 4000)
+            : new ChannelCapabilities(ChannelFeatures.SingleThread | ChannelFeatures.DeliveryReceipts, maximumBodyLength: 4000));
 
     /// <summary>
     /// Registers any other messenger over keyed chat transports. Also map its provider name and identity namespace in
     /// <see cref="EnvelopeFlowIntegrationOptions.ProviderKinds"/> and <see cref="EnvelopeFlowIntegrationOptions.ExternalUserKinds"/>.
+    /// Capabilities with <see cref="ChannelFeatures.Attachments"/> need a registered <see cref="IChannelAttachmentSource"/>.
     /// </summary>
-    public static TicketFlowBuilder AddEnvelopeFlowMessengerChannel(this TicketFlowBuilder builder, Workspaces.ChannelKind kind, ChannelCapabilities capabilities) => Channel(builder, kind, provider =>
-        new EnvelopeFlowChatChannel(new EnvelopeFlowTransportSelector<IChatTransport>(provider, kind, allowUnkeyed: false).SelectAsync, kind, capabilities,
-            provider.GetRequiredService<IOptions<EnvelopeFlowIntegrationOptions>>().Value.ExternalUserKinds.TryGetValue(kind, out var identityNamespace) ? identityNamespace : null));
+    public static TicketFlowBuilder AddEnvelopeFlowMessengerChannel(this TicketFlowBuilder builder, Workspaces.ChannelKind kind, ChannelCapabilities capabilities) => Messenger(builder, kind, _ => capabilities);
+
+    private static TicketFlowBuilder Messenger(TicketFlowBuilder builder, Workspaces.ChannelKind kind, Func<bool, ChannelCapabilities> capabilities) => Channel(builder, kind, provider =>
+    {
+        var attachments = provider.GetService<IChannelAttachmentSource>();
+        return new EnvelopeFlowChatChannel(new EnvelopeFlowTransportSelector<IChatTransport>(provider, kind, allowUnkeyed: false).SelectAsync, kind, capabilities(attachments is not null),
+            provider.GetRequiredService<IOptions<EnvelopeFlowIntegrationOptions>>().Value.ExternalUserKinds.TryGetValue(kind, out var identityNamespace) ? identityNamespace : null, attachments);
+    });
 
     /// <summary>Registers the Slack channel (kind <c>slack</c>, threaded) over the host's <see cref="IChatTransport"/>.</summary>
     public static TicketFlowBuilder AddEnvelopeFlowSlackChannel(this TicketFlowBuilder builder) => Channel(builder, EnvelopeFlowChannelKinds.Slack, provider =>

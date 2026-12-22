@@ -12,7 +12,7 @@ EnvelopeFlow adapter for TicketFlow channels. References only EnvelopeFlow abstr
   `EnvelopeFlowDestinationContextResolver` for the recipient and `LastCustomerMessageAtUtc`.
 - WhatsApp, Telegram and Apple Messages run over interchangeable providers (`AddEnvelopeFlowWhatsAppProvider`,
   `AddEnvelopeFlowChatProvider`), chosen per inbox by the endpoint address or an `IEnvelopeFlowProviderDirectory`.
-- Email and SMS send attachments when the host registers an `IChannelAttachmentSource` singleton.
+- Every channel except Slack sends attachments when the host registers an `IChannelAttachmentSource` singleton.
 - Depends only on `TicketFlow.Channels.Abstractions`; workers resolve their principal through `IChannelWorkerPrincipalResolver`.
 - Survey invitations over EnvelopeFlow live in `TicketFlow.Integrations.EnvelopeFlow.Surveys`.
 

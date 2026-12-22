@@ -25,6 +25,9 @@ public static class EnvelopeFlowIdentityNamespaces
 
     /// <summary>A customer who hides their phone number: WhatsApp's business-scoped user identifier, such as <c>US.13491208655302741918</c>.</summary>
     public const string WhatsAppUser = "whatsapp-user";
+
+    /// <summary>A WhatsApp group chat, by the provider's group identifier.</summary>
+    public const string WhatsAppGroup = "whatsapp-group";
 }
 
 public sealed class EnvelopeFlowIntegrationOptions
@@ -102,6 +105,9 @@ public sealed class EnvelopeFlowIntegrationOptions
     /// <summary>Appends <c>[Ticket #&lt;conversationId&gt;]</c> to outbound email subjects and emits <c>X-TicketFlow-Conversation</c> (default true).</summary>
     public bool IncludeTicketTagInEmailSubject { get; set; } = true;
 
+    /// <summary>The name given to the contact of a new WhatsApp group (default "WhatsApp group"): messages do not carry the group's own.</summary>
+    public string WhatsAppGroupName { get; set; } = "WhatsApp group";
+
     /// <summary>
     /// Largest total size of an email reply's attachments (default 10 MiB, at most 25 MiB). Files are held in memory while sending and
     /// grow by a third in transit, so stay well below the provider's message limit.
@@ -116,6 +122,7 @@ public sealed class EnvelopeFlowIntegrationOptions
         if (ReceiptCorrelationGrace < TimeSpan.Zero || ReceiptCorrelationGrace > TimeSpan.FromDays(1)
             || ReceiptRetentionMargin < TimeSpan.Zero || ReceiptRetentionMargin > TimeSpan.FromDays(7) || string.IsNullOrWhiteSpace(DefaultEmailSubject)
             || DefaultEmailSubject.Length > 900 || DefaultEmailSubject.Any(char.IsControl) || ProviderKinds.Values.Any(kind => !kind.IsInitialized)
+            || string.IsNullOrWhiteSpace(WhatsAppGroupName) || WhatsAppGroupName.Length > 200 || WhatsAppGroupName.Any(char.IsControl)
             || MaximumEmailAttachmentBytes is < 1 or > 25 * 1024 * 1024 || WhatsAppMaximumBodyLength is < 1 or > 4096 || MediaPlaceholder is { } placeholder && (string.IsNullOrWhiteSpace(placeholder) || placeholder.Length > 200)
             || ExternalUserKinds.Any(pair => !pair.Key.IsInitialized || string.IsNullOrWhiteSpace(pair.Value)))
             throw new InvalidOperationException("EnvelopeFlow integration options are invalid.");

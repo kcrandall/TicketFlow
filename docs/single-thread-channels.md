@@ -42,7 +42,8 @@ stay two chats.
 
 ### Groups
 
-A group is one conversation. Its contact is the group, replies go to everyone in it, and each message shows the member who wrote it.
+WhatsApp gives groups only to official business accounts, with at most eight members, and through Meta or Bird. Pass `includeGroups: true` when you read their webhook; it is off by default. Other providers' group messages are
+dropped. A group is one conversation, named by `WhatsAppGroupName`. Its contact is the group, replies go to everyone in it, and each message shows the member who wrote it.
 Messages from a blocked member are dropped from the group conversation. A member's own chat stays a separate conversation.
 
 ### Routing by Apple's intent and group
@@ -54,7 +55,7 @@ grant anything.
 
 ### Sending files
 
-Register an `IChannelAttachmentSource` as a singleton: it turns a stored reference into file content (email) or a link (SMS). Channels
+Register an `IChannelAttachmentSource` as a singleton: it turns a stored reference into file content (email) or a link (the other channels). Channels
 offer attachments only when it is registered. **It must check that the file belongs to the given scope and conversation**, because API
 callers name references themselves. Links must be HTTPS and should expire.
 
@@ -86,9 +87,7 @@ HTTP: `lockToSingleConversation`, `resolvedGraceSeconds` and `carryOver` on inbo
 > The Twilio, Bird and Telegram packages and `MetaWhatsAppWebhook` are in the EnvelopeFlow repository but not yet published to NuGet.
 > The adapter itself needs only the published abstractions.
 >
-> The following also wait for that publication. TicketFlow's contracts, pipeline and console support them, but the published adapter
-> cannot pass them on: WhatsApp groups, Apple's intent and group, files on WhatsApp, Telegram and Apple Messages, and receiving the
-> number and the identifier of a WhatsApp customer together.
+> Set `EnvelopeFlowVersion` in `Directory.Packages.props` to the release that contains them.
 
 The provider in an inbox's endpoint address chooses the transport, so different inboxes can use different providers. To switch, change
 the address: contacts and conversations stay, because every WhatsApp provider reports the same phone number. To choose another way,
@@ -143,6 +142,8 @@ template.
 
 - Set `WhatsAppMaximumBodyLength` to 1600 if any WhatsApp inbox uses Twilio.
 - Files: email up to 10 MiB per reply (`MaximumEmailAttachmentBytes`), SMS up to 10 links when the provider supports MMS.
+  WhatsApp and Telegram take one file with up to 1024 characters of text, Apple Messages up to 10 files. Slack takes none.
+- Providers refuse files over their own type and size limits; the reply then shows as failed.
 - Incoming media appears as an attachment reference when the provider gives one, otherwise as `[Attachment]` (`MediaPlaceholder`).
 - Intent and group apply only to new conversations, not to one that continues.
 - Twilio sends no message time, so receive time is used.

@@ -186,7 +186,7 @@ is bounded by the same timeout; a stalled body only loses the optional external 
   Message-Ids — SMTP, Mailgun — are recorded as thread references), SMS (sender number or messaging service from
   `IEnvelopeFlowSenderDirectory`), WhatsApp (24-hour window capability, templates for `ChannelTemplate`, optional quoted reply),
   Slack (`ChatMessage.ThreadId` = bare root ts; Teams can use `EnvelopeFlowChatChannel` unthreaded). Retry advice maps to
-  retryable rejections; `Unknown` is never retried. Email and SMS send attachments when the host registers an
+  retryable rejections; `Unknown` is never retried. Every channel except Slack sends attachments when the host registers an
   `IChannelAttachmentSource` (see [single-thread-channels.md](single-thread-channels.md#sending-files)).
 - WhatsApp/chat destinations: `RecipientBinding(scope, contactId, IdentityReference("ticketflow-contact", contactId))` plus a
   `tfc1.` destination id encoding (workspace, configuration, conversation). Host binding delegates (for example
@@ -222,6 +222,6 @@ reference pruning, and parameterized SQL; undecodable rows throw. The in-memory 
 
 ## Not yet implemented
 
-- Outbound attachments on WhatsApp, Telegram and Apple Messages (waiting for an EnvelopeFlow release) and on Slack.
+- Outbound attachments on Slack.
 - Typing indicators, Teams inbound (EnvelopeFlow is outbound-only for Teams) and email `References` from EnvelopeFlow inbound.
 - A hosted worker for the outbox dispatcher and EnvelopeFlow receipt processing (E11).

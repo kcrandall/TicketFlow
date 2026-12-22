@@ -2,6 +2,7 @@
   <PropertyGroup>
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
     <CentralPackageTransitivePinningEnabled>true</CentralPackageTransitivePinningEnabled>
+    <EnvelopeFlowVersion Condition="'$(EnvelopeFlowVersion)' == ''">0.1.0-alpha.8.1</EnvelopeFlowVersion>
   </PropertyGroup>
   <ItemGroup>
     <PackageVersion Include="Npgsql" Version="11.0.0" />
@@ -39,13 +40,13 @@
     <PackageVersion Include="bunit" Version="2.15.2" />
     <!-- IdentityFlow packages are lockstep-versioned; keep every entry on the same pinned version. -->
     <PackageVersion Include="IdentityFlow.Hosting.AspNetCore.Authentication" Version="0.1.0-alpha.20260826115343" />
-    <!-- EnvelopeFlow packages are lockstep-versioned; keep every entry on the same pinned version. -->
-    <PackageVersion Include="EnvelopeFlow.Core" Version="0.1.0-alpha.8.1" />
-    <PackageVersion Include="EnvelopeFlow.Inbound.Abstractions" Version="0.1.0-alpha.8.1" />
-    <PackageVersion Include="EnvelopeFlow.Email.Abstractions" Version="0.1.0-alpha.8.1" />
-    <PackageVersion Include="EnvelopeFlow.Sms.Abstractions" Version="0.1.0-alpha.8.1" />
-    <PackageVersion Include="EnvelopeFlow.WhatsApp.Abstractions" Version="0.1.0-alpha.8.1" />
-    <PackageVersion Include="EnvelopeFlow.Chat.Abstractions" Version="0.1.0-alpha.8.1" />
+    <!-- EnvelopeFlow packages are lockstep-versioned: change EnvelopeFlowVersion above. -->
+    <PackageVersion Include="EnvelopeFlow.Core" Version="$(EnvelopeFlowVersion)" />
+    <PackageVersion Include="EnvelopeFlow.Inbound.Abstractions" Version="$(EnvelopeFlowVersion)" />
+    <PackageVersion Include="EnvelopeFlow.Email.Abstractions" Version="$(EnvelopeFlowVersion)" />
+    <PackageVersion Include="EnvelopeFlow.Sms.Abstractions" Version="$(EnvelopeFlowVersion)" />
+    <PackageVersion Include="EnvelopeFlow.WhatsApp.Abstractions" Version="$(EnvelopeFlowVersion)" />
+    <PackageVersion Include="EnvelopeFlow.Chat.Abstractions" Version="$(EnvelopeFlowVersion)" />
     <!-- WalFlow sink contract for the event broker adapter (users add the specific WalFlow.Sinks.* package at the same version). -->
     <PackageVersion Include="WalFlow.Abstractions" Version="0.1.0-alpha.alpha.20260708090623" />
     <!-- Static code quality analyzers -->

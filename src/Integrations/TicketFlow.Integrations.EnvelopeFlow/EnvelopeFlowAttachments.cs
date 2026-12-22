@@ -1,5 +1,7 @@
 using EnvelopeFlow.Email;
+using EnvelopeFlow.WhatsApp;
 using TicketFlow.Channels;
+using TicketFlow.Conversations;
 
 namespace TicketFlow.Integrations.EnvelopeFlow;
 
@@ -7,6 +9,36 @@ namespace TicketFlow.Integrations.EnvelopeFlow;
 internal static class EnvelopeFlowAttachments
 {
     public const string Unsupported = "attachments-unsupported";
+
+    /// <summary>Longest text WhatsApp and Telegram accept next to a file.</summary>
+    public const int MaximumCaptionLength = 1024;
+
+    /// <summary>
+    /// The WhatsApp message for one file. Types WhatsApp does not show inline are sent as documents, and so is audio with text, because
+    /// WhatsApp would refuse the caption.
+    /// </summary>
+    public static WhatsAppMedia Media(AttachmentRef attachment, Uri link, string body)
+    {
+        var caption = string.IsNullOrWhiteSpace(body) ? null : body;
+        var kind = attachment.MediaType.ToLowerInvariant() switch
+        {
+            "image/jpeg" or "image/png" => WhatsAppMediaKind.Image,
+            "video/mp4" or "video/3gpp" => WhatsAppMediaKind.Video,
+            "audio/aac" or "audio/amr" or "audio/mpeg" or "audio/mp4" or "audio/ogg" when caption is null => WhatsAppMediaKind.Audio,
+            _ => WhatsAppMediaKind.Document,
+        };
+        return WhatsAppMedia.FromLink(kind, link, caption, kind == WhatsAppMediaKind.Document ? FileName(attachment.FileName, 100) : null);
+    }
+
+    /// <summary>A name without path separators, shortened from the front so the extension stays.</summary>
+    public static string FileName(string name, int maximumLength)
+    {
+        var clean = name.Replace('/', '_').Replace('\\', '_');
+        if (clean.Length <= maximumLength)
+            return clean;
+        clean = clean[^maximumLength..];
+        return char.IsLowSurrogate(clean[0]) ? clean[1..] : clean;
+    }
     private const string Unavailable = "attachment-unavailable";
 
     public static async Task<(IReadOnlyList<Uri> Links, ChannelSendRejected? Rejection)> LinksAsync(IChannelAttachmentSource? source, OutboundChannelMessage message, CancellationToken cancellationToken)

@@ -89,8 +89,13 @@ internal sealed class EnvelopeFlowFixture : IAsyncDisposable
     }
 
     public InboundEvent Message(string provider, string account, string providerMessageId, string from, string? to = null, string? text = "Hello", string? inReplyTo = null,
-        string? subject = null, string? eventId = null, IReadOnlyList<InboundAttachment>? attachments = null, EnvelopeScope? scope = null) => new()
+        string? subject = null, string? eventId = null, IReadOnlyList<InboundAttachment>? attachments = null, EnvelopeScope? scope = null,
+        string? userId = null, string? name = null, string? groupId = null, InboundEntryPoint? entry = null) => new()
     {
+        FromUserId = userId,
+        FromName = name,
+        GroupId = groupId,
+        EntryPoint = entry,
         Scope = scope ?? EnvelopeScope,
         Provider = provider,
         ProviderAccountId = account,

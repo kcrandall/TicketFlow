@@ -175,6 +175,11 @@ public sealed partial class EnvelopeFlowInboundEventHandler : IInboundEventHandl
         ChannelSenderEvidence sender;
         string? thread = null;
         string? inReplyTo = null;
+        IReadOnlyList<ChannelSenderEvidence> alternates = [];
+        ChannelGroup? group = null;
+        // Only WhatsApp groups are mapped. Another provider's group message must not end up in the sender's private chat.
+        if (inboundEvent.GroupId is not null && kind != EnvelopeFlowChannelKinds.WhatsApp)
+            throw new ArgumentException("Groups are not supported on this channel.", nameof(inboundEvent));
         if (kind == EnvelopeFlowChannelKinds.Email)
         {
             sender = new ChannelSenderEvidence(ContactIdentityKind.Email, from, verified);
@@ -185,7 +190,11 @@ public sealed partial class EnvelopeFlowInboundEventHandler : IInboundEventHandl
             sender = WhatsAppUserId().IsMatch(from)
                 ? new ChannelSenderEvidence(ContactIdentityKind.ExternalUser, from, verified, EnvelopeFlowIdentityNamespaces.WhatsAppUser)
                 : new ChannelSenderEvidence(ContactIdentityKind.WhatsApp, from, verified);
-            thread = from;
+            if (inboundEvent.FromUserId is { } user && !string.Equals(user, from, StringComparison.Ordinal) && WhatsAppUserId().IsMatch(user))
+                alternates = [new ChannelSenderEvidence(ContactIdentityKind.ExternalUser, user, verified, EnvelopeFlowIdentityNamespaces.WhatsAppUser)];
+            if (inboundEvent.GroupId is { } groupId)
+                group = new ChannelGroup(new ChannelSenderEvidence(ContactIdentityKind.ExternalUser, groupId, verified, EnvelopeFlowIdentityNamespaces.WhatsAppGroup), options.WhatsAppGroupName);
+            thread = inboundEvent.GroupId ?? from;
             inReplyTo = inboundEvent.InReplyTo;
         }
         else if (kind == EnvelopeFlowChannelKinds.Slack)
@@ -229,7 +238,20 @@ public sealed partial class EnvelopeFlowInboundEventHandler : IInboundEventHandl
         var subject = SanitizeSingleLine(inboundEvent.Subject, InboundChannelMessage.MaximumSubjectLength);
         return new InboundChannelMessage(endpoint.Scope, kind, endpoint.Endpoint.ConfigurationId, inboundEvent.ProviderMessageId, sender, ObservedAt(inboundEvent),
             bodyText: bodyText, attachments: attachments, externalThreadId: thread, inReplyTo: inReplyTo,
-            subject: subject) { ThreadFollowsContact = kind == EnvelopeFlowChannelKinds.WhatsApp };
+            subject: subject, senderDisplayName: SanitizeSingleLine(inboundEvent.FromName, InboundChannelMessage.MaximumDisplayNameLength))
+        {
+            ThreadFollowsContact = kind == EnvelopeFlowChannelKinds.WhatsApp && group is null,
+            AlternateSenders = alternates,
+            Group = group,
+            EntryPoint = EntryPoint(inboundEvent.EntryPoint),
+        };
+    }
+
+    private static ChannelEntryPoint? EntryPoint(InboundEntryPoint? entry)
+    {
+        var intent = SanitizeSingleLine(entry?.Intent, ChannelEntryPoint.MaximumLength);
+        var group = SanitizeSingleLine(entry?.Group, ChannelEntryPoint.MaximumLength);
+        return intent is null && group is null ? null : new ChannelEntryPoint(intent, group);
     }
 
     /// <summary>The form WhatsApp gives instead of a hidden phone number: a country code, a dot, <c>ENT.</c> for linked business portfolios, and an identifier.</summary>

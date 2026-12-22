@@ -119,7 +119,7 @@ public static class BuiltInRoles
 
     private static readonly Permission[] AgentPermissions =
     [
-        AccessPermissions.ConversationRead, AccessPermissions.ConversationReply, AccessPermissions.ConversationAssign,
+        AccessPermissions.ConversationRead, AccessPermissions.ConversationCreate, AccessPermissions.ConversationReply, AccessPermissions.ConversationAssign,
         AccessPermissions.ConversationResolve, AccessPermissions.ConversationManage, AccessPermissions.NoteRead, AccessPermissions.NoteWrite,
         AccessPermissions.ContactRead, AccessPermissions.ContactUpdate, AccessPermissions.AgentStatusUpdate, .. StructureReadPermissions,
     ];

@@ -24,7 +24,10 @@ public sealed class ConversationServiceTests
     {
         using var fixture = await ConversationFixture.CreateAsync();
         var request = new StartConversationRequest(new InboxId("email"), new ContactId("ada"), Id: C1);
-        Assert.AreEqual("refused:Forbidden", ConversationFixture.Describe(await fixture.Conversations.StartAsync(fixture.Agent, request)));
+        Assert.AreEqual("refused:Forbidden", ConversationFixture.Describe(await fixture.Conversations.StartAsync(fixture.Viewer, request)));
+        Assert.AreEqual("refused:Forbidden", ConversationFixture.Describe(await fixture.Conversations.StartAsync(fixture.Agent, request with { InitialMessage = new IncomingMessageDraft("Refund me") })),
+            "Agents cannot write as the customer.");
+        ConversationFixture.Applied(await fixture.Conversations.StartAsync(fixture.Agent, request with { Id = new ConversationId("by-agent") }));
         Assert.AreEqual("refused:Invalid", ConversationFixture.Describe(await fixture.Conversations.StartAsync(fixture.Channel, request with { Inbox = new InboxId("closed-inbox") })));
         Assert.AreEqual("refused:Invalid", ConversationFixture.Describe(await fixture.Conversations.StartAsync(fixture.Channel, request with { Inbox = new InboxId("nope") })));
         Assert.AreEqual("refused:Invalid", ConversationFixture.Describe(await fixture.Conversations.StartAsync(fixture.Channel, request with { Contact = new ContactId("nobody") })));

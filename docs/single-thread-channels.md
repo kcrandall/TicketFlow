@@ -26,12 +26,40 @@ team or assignee that is no longer valid is dropped instead of refusing the mess
 Agents can also:
 
 - **Read earlier conversations** on the thread. Conversations they may not read are left out without a trace.
-- **Split** a new topic into its own conversation. This needs `conversation:reply` on the source and `conversation:create`. The built-in
-  Agent role does not include `conversation:create`, so grant it through a custom role. The customer's next message goes to the new
-  conversation, until an agent replies from the old one.
+- **Split** a new topic into its own conversation. This needs `conversation:reply` on the source and `conversation:create`; the
+  built-in Agent role has both. The customer's next message goes to the new conversation, until an agent replies from the old one.
 - **Not reply from a finished conversation** when the thread continued in a newer one. The console links to the newer one.
 
 When a customer blocks the bot or closes the chat, replies are refused (`customer-left`) until they write again.
+
+### Customers who hide their phone number
+
+WhatsApp then names the customer by an identifier such as `US.13491208655302741918`, recorded as an external user in the namespace
+`whatsapp-user`. Replies go to it like to a number. When the provider sends the number and the identifier together, both are added to
+the contact, so the conversation continues when one of them disappears. Give the worker principal `contact:update` for this; without
+it, messages are still recorded, but a customer who later hides their number starts as a new contact. Two phone numbers of one contact
+stay two chats.
+
+### Groups
+
+A group is one conversation. Its contact is the group, replies go to everyone in it, and each message shows the member who wrote it.
+Messages from a blocked member are dropped from the group conversation. A member's own chat stays a separate conversation.
+
+### Routing by Apple's intent and group
+
+The link a customer taps can carry an intent and a group. Define text attributes named `channel_intent` and `channel_group`, and new
+conversations get the values, for use in automation and routing rules. Undefined attributes are skipped. Rename them, or turn them off with
+`null`, in `ChannelsOptions.EntryIntentAttribute` and `EntryGroupAttribute`. Customers can change these values, so never use them to
+grant anything.
+
+### Sending files
+
+Register an `IChannelAttachmentSource` as a singleton: it turns a stored reference into file content (email) or a link (SMS). Channels
+offer attachments only when it is registered. **It must check that the file belongs to the given scope and conversation**, because API
+callers name references themselves. Links must be HTTPS and should expire.
+
+Register an `IReplyAttachmentStore` as well to get a file picker in the console. It receives the upload after the reply was authorized;
+check the type and scan the content there, and remove files that no message ends up using.
 
 ### Your own rules
 
@@ -57,6 +85,10 @@ HTTP: `lockToSingleConversation`, `resolvedGraceSeconds` and `carryOver` on inbo
 
 > The Twilio, Bird and Telegram packages and `MetaWhatsAppWebhook` are in the EnvelopeFlow repository but not yet published to NuGet.
 > The adapter itself needs only the published abstractions.
+>
+> The following also wait for that publication. TicketFlow's contracts, pipeline and console support them, but the published adapter
+> cannot pass them on: WhatsApp groups, Apple's intent and group, files on WhatsApp, Telegram and Apple Messages, and receiving the
+> number and the identifier of a WhatsApp customer together.
 
 The provider in an inbox's endpoint address chooses the transport, so different inboxes can use different providers. To switch, change
 the address: contacts and conversations stay, because every WhatsApp provider reports the same phone number. To choose another way,
@@ -110,13 +142,19 @@ template.
 ## Limits
 
 - Set `WhatsAppMaximumBodyLength` to 1600 if any WhatsApp inbox uses Twilio.
-- Outgoing attachments are not sent. Incoming media appears as an attachment reference when the provider gives one, otherwise as
-  `[Attachment]` (`MediaPlaceholder`).
-- WhatsApp groups and customers who hide their phone number are not supported.
+- Files: email up to 10 MiB per reply (`MaximumEmailAttachmentBytes`), SMS up to 10 links when the provider supports MMS.
+- Incoming media appears as an attachment reference when the provider gives one, otherwise as `[Attachment]` (`MediaPlaceholder`).
+- Intent and group apply only to new conversations, not to one that continues.
 - Twilio sends no message time, so receive time is used.
-- Apple's intent and group values are not available to routing yet.
 
 ## Upgrading
+
+**The built-in Agent and Supervisor roles now include `conversation:create`**, so agents can also start conversations through the HTTP API and
+MCP. Use a custom role to withhold it. Starting a conversation with an initial customer message now also needs `conversation:ingest`, which
+agents lack. Someone who assigns the Agent role must hold `conversation:create` too.
+
+The adapter needs EnvelopeFlow `0.1.0-alpha.8.1`, whose submission results are unions: custom transports return `EmailAccepted`,
+`SmsRejected` and so on instead of a result with a status.
 
 Run the Workspaces (5), Conversations (5) and Channels (6) migrations before starting new workers. Existing inboxes behave as before.
 `ChannelReplyResult` gained `ChannelCustomerLeft` and `ConversationSuperseded`, and `ReplyWindowResult` gained `ChannelCustomerLeft`,

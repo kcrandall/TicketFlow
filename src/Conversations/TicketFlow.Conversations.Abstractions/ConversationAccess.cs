@@ -4,9 +4,9 @@ using TicketFlow.Core;
 namespace TicketFlow.Conversations;
 
 /// <summary>
-/// Permissions used by the conversations feature. <c>conversation:read|reply|assign|resolve|manage|delete</c> and
-/// <c>note:read|write</c> are Access built-ins (so built-in roles hold them); <c>conversation:create</c>, <c>conversation:ingest</c>
-/// and <c>conversation-attribute:manage</c> are registered by <c>AddConversations()</c>.
+/// Permissions used by the conversations feature. <c>conversation:read|create|reply|assign|resolve|manage|delete</c> and
+/// <c>note:read|write</c> are Access built-ins (so built-in roles hold them); <c>conversation:ingest</c> and
+/// <c>conversation-attribute:manage</c> are registered by <c>AddConversations()</c>.
 /// </summary>
 public static class ConversationPermissions
 {
@@ -35,7 +35,7 @@ public static class ConversationPermissions
     public static Permission NoteWrite => AccessPermissions.NoteWrite;
 
     /// <summary>Start conversations.</summary>
-    public static Permission Create { get; } = new("conversation:create");
+    public static Permission Create => AccessPermissions.ConversationCreate;
 
     /// <summary>Channel ingestion: record incoming messages, delivery status updates and look up conversations by channel thread.</summary>
     public static Permission Ingest { get; } = new("conversation:ingest");
@@ -46,7 +46,6 @@ public static class ConversationPermissions
     /// <summary>The feature-owned definitions registered in the permission catalog (built-ins are already cataloged).</summary>
     public static IReadOnlyList<PermissionDefinition> Definitions { get; } =
     [
-        new(Create, false, "Start conversations."),
         new(Ingest, false, "Record channel messages and delivery status."),
         new(ManageAttributes, true, "Define conversation attributes and their sensitivity."),
     ];

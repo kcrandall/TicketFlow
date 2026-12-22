@@ -11,6 +11,12 @@ public sealed record IncomingMessageDraft(
     string? ExternalId = null,
     MessageId? Id = null)
 {
+    /// <summary>
+    /// The contact who wrote the message when it is not the conversation's contact, for example a member of a group chat. The caller
+    /// resolves it; it grants nothing and does not change who the conversation belongs to.
+    /// </summary>
+    public ContactId? Author { get; init; }
+
     public override string ToString() => "IncomingMessageDraft { <redacted> }";
 }
 
@@ -218,7 +224,7 @@ public interface IConversationService
     /// <summary>Binds a stable idempotency key to timeline mutations. Repeating the same command as the same actor replays its original result.</summary>
     IConversationService WithMutationKey(string key);
 
-    /// <summary>Requires <c>conversation:create</c> on the new conversation. The inbox must exist and be enabled; the contact must exist and not be merged.</summary>
+    /// <summary>Requires <c>conversation:create</c> on the new conversation, and <c>conversation:ingest</c> for an initial message. The inbox must exist and be enabled; the contact must exist and not be merged.</summary>
     Task<ConversationCommandResult> StartAsync(PrincipalRef actor, StartConversationRequest request, CancellationToken cancellationToken = default);
 
     /// <summary>Requires <c>conversation:ingest</c>. Idempotent by external id per inbox; reopens pending, snoozed and resolved conversations; refused when closed.</summary>

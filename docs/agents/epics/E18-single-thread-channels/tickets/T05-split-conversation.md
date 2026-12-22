@@ -38,5 +38,4 @@ it. Existing messages are not moved.
 
 ## Results
 
-`IConversationSplitService`, `POST /conversations/{id}/split` and a console action. The built-in Agent role lacks `conversation:create`, so
-agents need a custom role to split. Timeline links also need `conversation:manage`; without it the split works but is not linked.
+`IConversationSplitService`, `POST /conversations/{id}/split` and a console action. The built-in Agent role can split since T07. Timeline links also need `conversation:manage`; without it the split works but is not linked.

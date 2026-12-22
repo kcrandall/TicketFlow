@@ -21,7 +21,7 @@
 | [E15 — Event stream](E15-event-stream/PLAN.md) | Completed | Versioned public events, batched outbox projection, ordered subscriptions, webhooks, PostHog, Segment and WalFlow broker sinks |
 | [E16 — Identity linking](E16-identity-linking/PLAN.md) | Completed | Customer account linking/merging policies and staff external identity mapping |
 | [E17 — MCP server](E17-mcp-server/PLAN.md) | Completed | MCP toolsets (incl. definition write tools), conversation/article resources and prompts executing as the caller's TicketFlow principal |
-| [E18 — Single-thread channels](E18-single-thread-channels/PLAN.md) | Completed (Apple routing hints deferred) | WhatsApp, Telegram, Apple Messages and SMS: per-inbox choice of one conversation or a new one after resolve, continuous history, split, interchangeable providers |
+| [E18 — Single-thread channels](E18-single-thread-channels/PLAN.md) | In progress (T10 waits for an EnvelopeFlow release) | WhatsApp, Telegram, Apple Messages and SMS: per-inbox choice of one conversation or a new one after resolve, continuous history, split, interchangeable providers |
 
 ## Workflow
 

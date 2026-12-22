@@ -123,6 +123,104 @@ public sealed partial class SmokeTests
         Assert.AreEqual(created, (await ReceiveAsync(inbox, "ui-3", "A third topic")).Value);
     }
 
+    private static readonly FileStore Files = new();
+
+    private sealed class FileStore : IReplyAttachmentStore
+    {
+        public List<(string Name, string Type, string Content)> Stored { get; } = [];
+        public long MaximumBytes => 1000;
+
+        public async Task<AttachmentRef?> StoreAsync(ReplyAttachmentUpload upload, CancellationToken cancellationToken = default)
+        {
+            if (upload.FileName.EndsWith(".exe", StringComparison.Ordinal))
+                return null;
+            using var reader = new StreamReader(upload.Content);
+            Stored.Add((upload.FileName, upload.MediaType, await reader.ReadToEndAsync(cancellationToken)));
+            return new AttachmentRef("ui/" + upload.FileName, upload.FileName, upload.MediaType, upload.SizeBytes);
+        }
+    }
+
+    private sealed class TelegramWithFiles : ITicketChannel
+    {
+        public ChannelKind Kind => Telegram;
+        public ChannelCapabilities Capabilities { get; } = new(ChannelFeatures.SingleThread | ChannelFeatures.Attachments, maximumAttachments: 1);
+        public IReadOnlyList<ContactIdentityKind> RecipientKinds { get; } = [ContactIdentityKind.ExternalUser];
+        public Task<ChannelSendResult> SendAsync(OutboundChannelMessage message, CancellationToken cancellationToken = default) => Task.FromResult<ChannelSendResult>(new ChannelSendAccepted(Guid.NewGuid().ToString("N")));
+    }
+
+    private static async Task EndpointAsync(InboxId inbox)
+    {
+        await using var scope = app.Services.CreateAsyncScope();
+        await scope.ServiceProvider.GetRequiredService<IChannelEndpointStore>().CreateAsync(scope.ServiceProvider.GetRequiredService<SampleSettings>().Scope,
+            new ChannelEndpoint(Telegram, inbox.Value, inbox, "telegram:" + inbox.Value));
+    }
+
+    [TestMethod]
+    public async Task RepliesCarryFilesOnlyWhenTheReplyIsAllowed()
+    {
+        var inbox = await TelegramInboxAsync("ui-files");
+        await EndpointAsync(inbox);
+        var path = "/support/conversations/" + (await ReceiveAsync(inbox, "files-1", "Please send the invoice")).Value;
+        var client = Client("admin");
+        var (token, cookie, revision) = await FormAsync(client, path);
+        StringAssert.Contains(await client.GetStringAsync(path), "type=\"file\" name=\"files\"", StringComparison.Ordinal);
+        Assert.IsFalse((await client.GetStringAsync("/support/conversations/c-1002")).Contains("name=\"files\"", StringComparison.Ordinal), "That channel takes no files.");
+
+        async Task<HttpResponseMessage> SendAsync(HttpClient sender, string antiforgery, string jar, string kind, params (string Name, string Content)[] files)
+        {
+            using var form = new MultipartFormDataContent();
+            foreach (var (key, value) in new[] { ("__RequestVerificationToken", antiforgery), ("_action", "conversation.send"), ("_return", path), ("_revision", revision), ("kind", kind), ("body", ""),
+                ("_tenant", "sample"), ("_project", "support"), ("_environment", "development"), ("_app", "web"), ("_workspace", "acme") })
+                form.Add(new StringContent(value), key);
+            foreach (var (name, content) in files)
+                form.Add(new StringContent(content, new System.Net.Http.Headers.MediaTypeHeaderValue("text/plain")), "files", name);
+            using var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = form };
+            request.Headers.Add("Cookie", jar);
+            return await sender.SendAsync(request);
+        }
+
+        Assert.AreEqual(HttpStatusCode.UnprocessableEntity, (await SendAsync(client, token, cookie, "reply")).StatusCode, "Neither text nor file.");
+        Assert.AreEqual(HttpStatusCode.UnprocessableEntity, (await SendAsync(client, token, cookie, "note", ("a.txt", "a"))).StatusCode);
+        Assert.AreEqual(HttpStatusCode.UnprocessableEntity, (await SendAsync(client, token, cookie, "reply", ("a.txt", new string('x', 1001)))).StatusCode);
+        Assert.AreEqual(HttpStatusCode.UnprocessableEntity, (await SendAsync(client, token, cookie, "reply", ("a.exe", "a"))).StatusCode);
+        var viewer = Client("viewer");
+        var foreign = await FormAsync(viewer, path);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await SendAsync(viewer, foreign.Token, foreign.Cookie, "reply", ("a.txt", "a"))).StatusCode);
+        Assert.AreEqual(HttpStatusCode.UnprocessableEntity, (await SendAsync(client, token, cookie, "reply", ("a.txt", "a"), ("b.txt", "b"))).StatusCode, "The channel takes one file.");
+        var current = revision;
+        revision = "999";
+        Assert.AreEqual(HttpStatusCode.Conflict, (await SendAsync(client, token, cookie, "reply", ("a.txt", "a"))).StatusCode);
+        revision = current;
+        Assert.IsEmpty(Files.Stored, "Nothing is stored for a refused reply.");
+
+        Assert.AreEqual(HttpStatusCode.Redirect, (await SendAsync(client, token, cookie, "reply", ("C:\\docs\\invoice.txt", "Total 5"))).StatusCode);
+        Assert.AreEqual(("invoice.txt", "text/plain", "Total 5"), Files.Stored.Single());
+        StringAssert.Contains(await client.GetStringAsync(path), "invoice.txt", StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    public async Task GroupMessagesShowTheirAuthors()
+    {
+        var inbox = await TelegramInboxAsync("ui-group");
+        await EndpointAsync(inbox);
+        ConversationId conversation = default;
+        foreach (var member in new[] { "Marguerite", "Leopold" })
+        {
+            await using var scope = app.Services.CreateAsyncScope();
+            var settings = scope.ServiceProvider.GetRequiredService<SampleSettings>();
+            var result = await scope.ServiceProvider.GetRequiredService<IInboundChannelPipeline>().ReceiveAsync(new UserPrincipal(settings.Scope, new UserId("admin")),
+                new InboundChannelMessage(settings.Scope, Telegram, inbox.Value, "group-" + member, new ChannelSenderEvidence(ContactIdentityKind.ExternalUser, member, verified: true, "telegram"),
+                    TimeProvider.System.GetUtcNow(), "Hello all", externalThreadId: "ui-group-chat", senderDisplayName: member)
+                {
+                    Group = new ChannelGroup(new ChannelSenderEvidence(ContactIdentityKind.ExternalUser, "ui-group-chat", verified: true, "telegram-group"), "Kitchen project"),
+                });
+            conversation = ((InboundRecorded)result.Value!).Conversation;
+        }
+        var html = await Client("admin").GetStringAsync("/support/conversations/" + conversation.Value);
+        foreach (var name in new[] { "Kitchen project", "<strong>Marguerite</strong>", "<strong>Leopold</strong>" })
+            StringAssert.Contains(html, name, StringComparison.Ordinal);
+    }
+
     [GeneratedRegex("<option value=\"new\" selected", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
     private static partial Regex SelectedNew();
 }

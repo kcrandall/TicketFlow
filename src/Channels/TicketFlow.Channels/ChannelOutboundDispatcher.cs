@@ -442,7 +442,7 @@ public sealed partial class ChannelOutboundDispatcher : IConversationOutboxHandl
             return null;
         if (retrying && state?.Contact is { } original && original != contact.Contact.Id)
             return null;
-        if (state is not null && channel.RecipientKinds.Contains(state.Recipient.Kind))
+        if (state is not null && channel.DeliversTo(state.Recipient))
         {
             if (retrying && !contact.Contact.Identities.Any(identity => ChannelRecipient.From(identity.Address) == state.Recipient))
                 return null;
@@ -455,7 +455,7 @@ public sealed partial class ChannelOutboundDispatcher : IConversationOutboxHandl
             for (var i = 0; i < contact.Contact.Identities.Count; i++)
             {
                 var item = contact.Contact.Identities[i];
-                if (item.Address.Kind != kind)
+                if (item.Address.Kind != kind || !channel.DeliversTo(ChannelRecipient.From(item.Address)))
                     continue;
                 if (item.Verification.IsVerified)
                     return ChannelRecipient.From(item.Address);

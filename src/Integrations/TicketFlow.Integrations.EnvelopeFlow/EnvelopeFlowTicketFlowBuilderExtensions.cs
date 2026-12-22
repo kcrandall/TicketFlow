@@ -32,11 +32,11 @@ public static class EnvelopeFlowTicketFlowBuilderExtensions
     /// <summary>Registers the email channel over the host's <see cref="IEmailTransport"/>; requires an <see cref="IEnvelopeFlowSenderDirectory"/>.</summary>
     public static TicketFlowBuilder AddEnvelopeFlowEmailChannel(this TicketFlowBuilder builder) => Channel(builder, EnvelopeFlowChannelKinds.Email, provider =>
         new EnvelopeFlowEmailChannel(provider.GetRequiredService<IEmailTransport>(), provider.GetRequiredService<IEnvelopeFlowSenderDirectory>(),
-            provider.GetRequiredService<IOptions<EnvelopeFlowIntegrationOptions>>()));
+            provider.GetRequiredService<IOptions<EnvelopeFlowIntegrationOptions>>(), provider.GetService<IChannelAttachmentSource>()));
 
     /// <summary>Registers the SMS channel over the host's <see cref="ISmsTransport"/>; requires an <see cref="IEnvelopeFlowSenderDirectory"/>.</summary>
     public static TicketFlowBuilder AddEnvelopeFlowSmsChannel(this TicketFlowBuilder builder) => Channel(builder, EnvelopeFlowChannelKinds.Sms, provider =>
-        new EnvelopeFlowSmsChannel(provider.GetRequiredService<ISmsTransport>(), provider.GetRequiredService<IEnvelopeFlowSenderDirectory>()));
+        new EnvelopeFlowSmsChannel(provider.GetRequiredService<ISmsTransport>(), provider.GetRequiredService<IEnvelopeFlowSenderDirectory>(), provider.GetService<IChannelAttachmentSource>()));
 
     /// <summary>
     /// Registers the WhatsApp channel over the host's <see cref="IWhatsAppTransport"/>, or over several providers registered with
@@ -66,11 +66,12 @@ public static class EnvelopeFlowTicketFlowBuilderExtensions
     /// <see cref="EnvelopeFlowIntegrationOptions.ProviderKinds"/> and <see cref="EnvelopeFlowIntegrationOptions.ExternalUserKinds"/>.
     /// </summary>
     public static TicketFlowBuilder AddEnvelopeFlowMessengerChannel(this TicketFlowBuilder builder, Workspaces.ChannelKind kind, ChannelCapabilities capabilities) => Channel(builder, kind, provider =>
-        new EnvelopeFlowChatChannel(new EnvelopeFlowTransportSelector<IChatTransport>(provider, kind, allowUnkeyed: false).SelectAsync, kind, capabilities));
+        new EnvelopeFlowChatChannel(new EnvelopeFlowTransportSelector<IChatTransport>(provider, kind, allowUnkeyed: false).SelectAsync, kind, capabilities,
+            provider.GetRequiredService<IOptions<EnvelopeFlowIntegrationOptions>>().Value.ExternalUserKinds.TryGetValue(kind, out var identityNamespace) ? identityNamespace : null));
 
     /// <summary>Registers the Slack channel (kind <c>slack</c>, threaded) over the host's <see cref="IChatTransport"/>.</summary>
     public static TicketFlowBuilder AddEnvelopeFlowSlackChannel(this TicketFlowBuilder builder) => Channel(builder, EnvelopeFlowChannelKinds.Slack, provider =>
-        new EnvelopeFlowChatChannel(provider.GetRequiredService<IChatTransport>(), EnvelopeFlowChannelKinds.Slack, threaded: true));
+        new EnvelopeFlowChatChannel(provider.GetRequiredService<IChatTransport>(), EnvelopeFlowChannelKinds.Slack, threaded: true, EnvelopeFlowIdentityNamespaces.Slack));
 
     /// <summary>Registers one channel per kind: repeated calls are no-ops (TryAdd semantics), so the registry never sees duplicates.</summary>
     private static TicketFlowBuilder Channel(TicketFlowBuilder builder, Workspaces.ChannelKind kind, Func<IServiceProvider, ITicketChannel> factory)

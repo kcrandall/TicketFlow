@@ -102,15 +102,23 @@ public abstract class UiPageBase : ComponentBase
 
     protected string ContactName(ContactId contact) => contactNames.TryGetValue(contact, out var name) ? name : "Contact " + Short(contact.Value);
 
-    /// <summary>Loads contact display names through the authorized contact service (masked or forbidden contacts keep a placeholder).</summary>
-    protected async Task LoadContactsAsync(IEnumerable<ContactId> contacts)
+    /// <summary>
+    /// Loads contact display names through the authorized contact service (masked or forbidden contacts keep a placeholder). Returns the
+    /// contacts it found.
+    /// </summary>
+    protected async Task<IReadOnlySet<ContactId>> LoadContactsAsync(IEnumerable<ContactId> contacts)
     {
+        var found = new HashSet<ContactId>();
         if (Service<IContactService>() is not { } service)
-            return;
+            return found;
         // One batched, authorized read for every contact on the page (IContactService.GetManyAsync).
         foreach (var chunk in contacts.Distinct().Where(contact => !contactNames.ContainsKey(contact)).Chunk(IContactService.MaximumBatch))
             foreach (var view in await service.GetManyAsync(Actor, chunk, Aborted))
+            {
                 contactNames[view.Id] = UiText.ContactName(view);
+                found.Add(view.Id);
+            }
+        return found;
     }
 
     /// <summary>Set when a page's fresh, per-request authorization (for example an Access listing) refused the viewer.</summary>

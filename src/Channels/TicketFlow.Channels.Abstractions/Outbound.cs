@@ -214,6 +214,13 @@ public interface ITicketChannel
     /// <summary>Identity kinds the channel delivers to, in preference order (used when no recipient was recorded from inbound traffic).</summary>
     IReadOnlyList<ContactIdentityKind> RecipientKinds { get; }
 
+    /// <summary>Whether the channel can deliver to an address. Override it to tell namespaces of <see cref="ContactIdentityKind.ExternalUser"/> apart.</summary>
+    bool DeliversTo(ChannelRecipient recipient)
+    {
+        ArgumentNullException.ThrowIfNull(recipient);
+        return RecipientKinds.Contains(recipient.Kind);
+    }
+
     Task<ChannelSendResult> SendAsync(OutboundChannelMessage message, CancellationToken cancellationToken = default);
 }
 

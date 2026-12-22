@@ -233,9 +233,8 @@ public sealed class EnvelopeFlowRoundTripTests
     public async Task EmailRejectionsMapToRetryAdvice()
     {
         await using var fixture = await EnvelopeFlowFixture.CreateAsync();
-        fixture.Email.Results.Enqueue(new global::EnvelopeFlow.Email.EmailSubmissionResult(global::EnvelopeFlow.Email.EmailSubmissionStatus.Rejected, global::EnvelopeFlow.Email.EmailRetryAdvice.Retry,
-            global::EnvelopeFlow.Email.EmailFailureCode.TransportUnavailable));
-        fixture.Email.Results.Enqueue(new global::EnvelopeFlow.Email.EmailSubmissionResult(global::EnvelopeFlow.Email.EmailSubmissionStatus.Unknown));
+        fixture.Email.Results.Enqueue(new global::EnvelopeFlow.Email.EmailRejected(global::EnvelopeFlow.Email.EmailFailureCode.TransportUnavailable, global::EnvelopeFlow.Email.EmailRetryAdvice.Retry));
+        fixture.Email.Results.Enqueue(new global::EnvelopeFlow.Email.EmailUnknown());
         await fixture.Handler.HandleAsync(fixture.Message("mailgun", "acct", "<m1@x>", "ada@example.com", subject: "Hi"));
         var conversation = await fixture.SingleConversationAsync("email-inbox");
         var reply = await fixture.ReplyAsync(conversation);

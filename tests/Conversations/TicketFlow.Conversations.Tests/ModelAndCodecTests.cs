@@ -184,7 +184,8 @@ public sealed class ModelAndCodecTests
         Assert.IsTrue(BuiltInRoles.Agent.Includes(ConversationPermissions.Manage));
         Assert.IsTrue(BuiltInRoles.LightAgent.Includes(ConversationPermissions.NoteWrite));
         Assert.IsFalse(BuiltInRoles.LightAgent.Includes(ConversationPermissions.Reply));
-        Assert.IsFalse(BuiltInRoles.Agent.Includes(ConversationPermissions.Create));
+        Assert.IsTrue(BuiltInRoles.Agent.Includes(ConversationPermissions.Create));
+        Assert.IsFalse(BuiltInRoles.LightAgent.Includes(ConversationPermissions.Create));
         var catalog = PermissionCatalog.Create(ConversationPermissions.Definitions);
         Assert.IsTrue(catalog.Contains(ConversationPermissions.Manage));
         Assert.IsTrue(catalog.Find(ConversationPermissions.ManageAttributes)!.IsSensitive);

@@ -14,7 +14,171 @@ public static class SingleThreadScenarios
     private const string Customer = "+15550001111";
 
     public static FakeChannel Channel() => new(new ChannelKind("whatsapp"),
-        new ChannelCapabilities(ChannelFeatures.SingleThread | ChannelFeatures.ReplyWindow | ChannelFeatures.Templates, TimeSpan.FromHours(24)), ContactIdentityKind.WhatsApp);
+        new ChannelCapabilities(ChannelFeatures.SingleThread | ChannelFeatures.ReplyWindow | ChannelFeatures.Templates | ChannelFeatures.Attachments, TimeSpan.FromHours(24),
+            maximumAttachments: 1, maximumCaptionLength: 20), ContactIdentityKind.WhatsApp, ContactIdentityKind.ExternalUser);
+
+    private const string UserId = "US.13491208655302741918";
+
+    private static ChannelSenderEvidence Number(string number = Customer) => new(ContactIdentityKind.WhatsApp, number, verified: true);
+    private static ChannelSenderEvidence User(string id = UserId) => new(ContactIdentityKind.ExternalUser, id, verified: true, "whatsapp-user");
+
+    private static async Task<InboundResult> SendAsync(ChannelHost host, string id, ChannelSenderEvidence sender, ChannelSenderEvidence? alternate = null, ChannelGroup? group = null, ChannelEntryPoint? entry = null,
+        string? name = null) =>
+        await host.Pipeline.ReceiveAsync(host.Worker, new InboundChannelMessage(host.Scope, new ChannelKind("whatsapp"), "cfg-wa", id, sender, host.Clock.GetUtcNow(), bodyText: "Hi " + id,
+            externalThreadId: group?.Identity.Value ?? sender.Value, senderDisplayName: name)
+        {
+            AlternateSenders = alternate is null ? [] : [alternate], Group = group, EntryPoint = entry, ThreadFollowsContact = true,
+        });
+
+    private static async Task<InboundRecorded> RecordAsync(ChannelHost host, string id, ChannelSenderEvidence sender, ChannelSenderEvidence? alternate = null, ChannelGroup? group = null, ChannelEntryPoint? entry = null,
+        string? name = null) => ChannelHost.Is<InboundRecorded>((await SendAsync(host, id, sender, alternate, group, entry, name)).Value);
+
+    private static async Task AllowLinkingAsync(ChannelHost host)
+    {
+        var role = new AccessRole(new RoleId("linker"), "Linker", [ContactPermissions.Update]);
+        Assert.IsInstanceOfType<StoreApplied<StoredAccessRole>>((await host.Services.GetRequiredService<IAccessRoleStore>().CreateAsync(host.Scope, role)).Value);
+        await host.GrantAsync(new ApiClientId("channels"), role);
+    }
+
+    private static async Task<ContactView> ContactAsync(ChannelHost host, ConversationId id) =>
+        ChannelHost.Is<TicketValue<ContactView>>((await host.Contacts.GetAsync(host.Owner, (await ViewAsync(host, id)).Contact)).Value).Value;
+
+    /// <summary>A customer whose number disappears, or appears, stays in the same conversation, and replies use the latest address.</summary>
+    public static async Task HiddenNumberAsync(ChannelHost host, FakeChannel channel)
+    {
+        await AllowLinkingAsync(host);
+        var first = await RecordAsync(host, "wamid.1", Number(), alternate: User());
+        Assert.HasCount(2, (await ContactAsync(host, first.Conversation)).Identities);
+        var hidden = await RecordAsync(host, "wamid.2", User());
+        Assert.AreEqual(first.Conversation, hidden.Conversation, "The number is hidden from now on.");
+        Assert.IsTrue((await RecordAsync(host, "wamid.2", User())).Replayed);
+        ChannelHost.Is<ConversationApplied>((await ReplyAsync(host, first.Conversation)).Value);
+        await host.DispatchAsync();
+        Assert.AreEqual(UserId, channel.Requests.Single().Recipient.Value);
+        Assert.AreEqual(first.Conversation, (await RecordAsync(host, "wamid.3", Number(), alternate: User())).Conversation, "The number is back.");
+        ChannelHost.Is<ConversationApplied>((await ReplyAsync(host, first.Conversation)).Value);
+        await host.DispatchAsync();
+        Assert.AreEqual(Customer, channel.Requests[^1].Recipient.Value);
+
+        var other = await RecordAsync(host, "wamid.4", User("US.2"));
+        Assert.AreNotEqual(first.Conversation, other.Conversation);
+        Assert.AreEqual(other.Conversation, (await RecordAsync(host, "wamid.5", Number("+15550002222"), alternate: User("US.2"))).Conversation, "A hidden number revealed later.");
+        Assert.AreNotEqual(other.Conversation, (await RecordAsync(host, "wamid.6", Number("+15550003333"), alternate: User("US.2"))).Conversation, "Two numbers of one contact are two chats.");
+
+        await RecordAsync(host, "wamid.7", User());
+        Assert.AreNotEqual(first.Conversation, (await RecordAsync(host, "wamid.8", Number("+15550004444"), alternate: User())).Conversation, "Also right after the first number was hidden.");
+    }
+
+    private static async Task BlockAsync(ChannelHost host, ContactView contact) =>
+        ChannelHost.Is<TicketValue<ContactView>>((await host.Contacts.UpdateAsync(host.Owner, contact.Id, contact.Revision, [new SetContactBlocked(true)])).Value);
+
+    /// <summary>Hiding the number, or pairing it with another contact's, does not lift a block.</summary>
+    public static async Task BlockedAddressesAsync(ChannelHost host)
+    {
+        await AllowLinkingAsync(host);
+        async Task RefusedAsync(string id, ChannelSenderEvidence sender, ChannelSenderEvidence? alternate = null) =>
+            Assert.AreEqual(InboundRejection.ContactBlocked, ChannelHost.Is<InboundRejected>((await SendAsync(host, id, sender, alternate)).Value).Reason);
+        await BlockAsync(host, await ContactAsync(host, (await RecordAsync(host, "wamid.1", Number())).Conversation));
+        await RefusedAsync("wamid.2", Number(), alternate: User());
+        await RefusedAsync("wamid.3", User());
+        await RecordAsync(host, "wamid.4", Number("+15550002222"));
+        await RefusedAsync("wamid.5", Number("+15550002222"), alternate: User());
+        await RecordAsync(host, "wamid.6", Number("+15550002222"));
+    }
+
+    /// <summary>A match that rests on an unproven address never proves another one.</summary>
+    public static async Task ClaimedMatchAsync(ChannelHost host)
+    {
+        await AllowLinkingAsync(host);
+        var claimed = new ChannelSenderEvidence(ContactIdentityKind.WhatsApp, Customer, verified: false);
+        var known = await RecordAsync(host, "wamid.1", claimed);
+        await RecordAsync(host, "wamid.2", Number(), alternate: User());
+        Assert.HasCount(1, (await ContactAsync(host, known.Conversation)).Identities);
+
+        var owner = await RecordAsync(host, "wamid.3", Number("+15550002222"));
+        await RecordAsync(host, "wamid.4", User("US.2"), alternate: new ChannelSenderEvidence(ContactIdentityKind.WhatsApp, "+15550002222", verified: false));
+        Assert.HasCount(1, (await ContactAsync(host, owner.Conversation)).Identities, "An unproven address does not add a proven one.");
+    }
+
+    /// <summary>An identifier of another messenger is neither a recorded nor a fallback recipient.</summary>
+    public static async Task ForeignNamespaceAsync(ChannelHost host, FakeChannel channel)
+    {
+        channel.ExternalNamespace = "whatsapp-user";
+        ChannelSenderEvidence Telegram(string id) => new(ContactIdentityKind.ExternalUser, id, verified: true, "telegram");
+        ChannelHost.Is<ConversationApplied>((await ReplyAsync(host, (await RecordAsync(host, "wamid.1", Telegram("42"))).Conversation)).Value);
+        await host.DispatchAsync();
+        Assert.IsEmpty(channel.Requests);
+        ChannelHost.Is<ConversationApplied>((await ReplyAsync(host, (await RecordAsync(host, "wamid.2", Telegram("43"), alternate: User())).Conversation)).Value);
+        await host.DispatchAsync();
+        Assert.AreEqual(UserId, channel.Requests.Single().Recipient.Value);
+    }
+
+    /// <summary>Without <c>contact:update</c>, or when two contacts own the addresses, the message is still recorded for the main address.</summary>
+    public static async Task ConflictingAddressesAsync(ChannelHost host)
+    {
+        var known = await RecordAsync(host, "wamid.1", Number(), alternate: User());
+        Assert.HasCount(2, (await ContactAsync(host, known.Conversation)).Identities);
+        var number = await RecordAsync(host, "wamid.2", Number("+15550002222"));
+        Assert.AreEqual(number.Conversation, (await RecordAsync(host, "wamid.3", Number("+15550002222"), alternate: User("US.2"))).Conversation);
+        Assert.HasCount(1, (await ContactAsync(host, number.Conversation)).Identities, "The worker may not change contacts.");
+        await AllowLinkingAsync(host);
+        Assert.AreEqual(number.Conversation, (await RecordAsync(host, "wamid.4", Number("+15550002222"), alternate: User())).Conversation, "The number decides when both addresses are taken.");
+        Assert.HasCount(1, (await ContactAsync(host, number.Conversation)).Identities);
+    }
+
+    /// <summary>A group is one conversation with the group; its members are the authors, and a blocked member is silenced alone.</summary>
+    public static async Task GroupAsync(ChannelHost host, FakeChannel channel)
+    {
+        var group = new ChannelGroup(new ChannelSenderEvidence(ContactIdentityKind.ExternalUser, "group-1", verified: true, "whatsapp-group"), "Order 42");
+        var direct = await RecordAsync(host, "wamid.0", Number(), name: "Ada");
+        var first = await RecordAsync(host, "wamid.1", Number(), group: group, name: "Ada");
+        var second = await RecordAsync(host, "wamid.2", Number("+15550002222"), group: group, name: "Grace");
+        Assert.AreEqual(first.Conversation, second.Conversation);
+        Assert.AreNotEqual(direct.Conversation, first.Conversation, "A member's own chat stays private.");
+        Assert.AreEqual("Order 42", (await ContactAsync(host, first.Conversation)).Profile.DisplayName);
+        var page = ChannelHost.Is<TimelinePage>((await host.Conversations.ReadTimelineAsync(host.Owner, first.Conversation)).Value);
+        var authors = page.Events.Select(item => item.Event.Event.Value).OfType<MessageEvent>().Select(message => ((ContactParty)message.Sender.Value!).Contact).ToList();
+        var ada = (await ContactAsync(host, direct.Conversation)).Id;
+        Assert.AreEqual(ada, authors[0]);
+        Assert.AreNotEqual(ada, authors[1]);
+        ChannelHost.Is<ConversationApplied>((await ReplyAsync(host, first.Conversation)).Value);
+        await host.DispatchAsync();
+        Assert.AreEqual("group-1", channel.Requests.Single().Recipient.Value);
+
+        await BlockAsync(host, await ContactAsync(host, direct.Conversation));
+        Assert.AreEqual(InboundRejection.ContactBlocked, ChannelHost.Is<InboundRejected>((await SendAsync(host, "wamid.3", Number(), group: group)).Value).Reason);
+        Assert.AreEqual(first.Conversation, (await RecordAsync(host, "wamid.4", Number("+15550002222"), group: group)).Conversation);
+    }
+
+    /// <summary>Entry hints become attributes of a new conversation when the workspace defined them; otherwise they cost nothing.</summary>
+    public static async Task EntryPointAsync(ChannelHost host)
+    {
+        var entry = new ChannelEntryPoint("billing", "vip");
+        Assert.IsEmpty((await ViewAsync(host, (await RecordAsync(host, "wamid.1", Number(), entry: entry)).Conversation)).Attributes);
+        var definitions = host.Services.GetRequiredService<IConversationAttributeDefinitionStore>();
+        Assert.IsInstanceOfType<ConversationAttributeDefinitionApplied>((await definitions.CreateAsync(host.Scope, new ConversationAttributeDefinition("channel_intent", ConversationAttributeType.Text))).Value);
+        Assert.IsInstanceOfType<ConversationAttributeDefinitionApplied>((await definitions.CreateAsync(host.Scope, new ConversationAttributeDefinition("channel_group", ConversationAttributeType.Number))).Value);
+        async Task<string> AttributesAsync(string id, string number) => string.Join(' ', (await ViewAsync(host, (await RecordAsync(host, id, Number(number), entry: entry)).Conversation)).Attributes
+            .Select(attribute => $"{attribute.Key}={((ConversationTextValue)attribute.Value!.Value.Value!).Value}"));
+        Assert.AreEqual("channel_intent=billing", await AttributesAsync("wamid.2", "+15550002222"), "The group attribute has another type.");
+        Assert.IsInstanceOfType<ConversationAttributeDefinitionApplied>((await definitions.DeleteAsync(host.Scope, "channel_group", 1)).Value);
+        Assert.IsInstanceOfType<ConversationAttributeDefinitionApplied>((await definitions.CreateAsync(host.Scope, new ConversationAttributeDefinition("channel_group", ConversationAttributeType.Text))).Value);
+        Assert.AreEqual("channel_group=vip channel_intent=billing", await AttributesAsync("wamid.3", "+15550003333"));
+    }
+
+    /// <summary>Attachment and caption limits are refused before anything is recorded; the file reaches the channel.</summary>
+    public static async Task AttachmentLimitsAsync(ChannelHost host, FakeChannel channel)
+    {
+        var id = (await ReceiveAsync(host, "wamid.1")).Conversation;
+        AttachmentRef File(string name) => new("files/" + name, name, "image/png", 10);
+        async Task<ConversationRefusal> RefusedAsync(OutgoingMessageDraft draft) => ChannelHost.Is<ConversationRefused>((await host.Replies.ReplyAsync(host.Agent, id, draft)).Value).Reason;
+        Assert.AreEqual(ConversationRefusal.Invalid, await RefusedAsync(new("Two", Attachments: [File("a"), File("b")])));
+        Assert.AreEqual(ConversationRefusal.Invalid, await RefusedAsync(new(new string('x', 21), Attachments: [File("a")])));
+        ChannelHost.Is<ConversationApplied>((await host.Replies.ReplyAsync(host.Agent, id, new(new string('x', 21)))).Value);
+        ChannelHost.Is<ConversationApplied>((await host.Replies.ReplyAsync(host.Agent, id, new("", Attachments: [File("a")]))).Value);
+        await host.DispatchAsync();
+        Assert.AreEqual("files/a", channel.Requests[^1].Attachments.Single().StorageRef);
+    }
 
     public static async Task ConfigureAsync(ChannelHost host, InboxThreadSettings settings)
     {
@@ -248,9 +412,11 @@ public static class SingleThreadScenarios
         Assert.AreEqual(ConversationRefusal.Forbidden, ChannelHost.Is<ConversationRefused>((await splits.SplitAsync(host.Viewer, source.Conversation, new("r1"))).Value).Reason);
         ChannelHost.Is<ConversationNotFound>((await splits.SplitAsync(host.Agent, new ConversationId("missing"), new("r1"))).Value);
         Assert.AreEqual(ConversationRefusal.Invalid, ChannelHost.Is<ConversationRefused>((await splits.SplitAsync(host.Agent, source.Conversation, new(" "))).Value).Reason);
-        var role = new AccessRole(new RoleId("splitter"), "Splitter", [ConversationPermissions.Create]);
+        var role = new AccessRole(new RoleId("replier"), "Replier", [ConversationPermissions.Read, ConversationPermissions.Reply]);
         Assert.IsInstanceOfType<StoreApplied<StoredAccessRole>>((await host.Services.GetRequiredService<IAccessRoleStore>().CreateAsync(host.Scope, role)).Value);
-        await host.GrantAsync(new UserId("agent"), role);
+        await host.GrantAsync(new UserId("replier"), role);
+        Assert.AreEqual(ConversationRefusal.Forbidden, ChannelHost.Is<ConversationRefused>((await splits.SplitAsync(new UserPrincipal(host.Scope, new UserId("replier")), source.Conversation, new("r1"))).Value).Reason,
+            "Replying is not enough to start a conversation.");
 
         host.Clock.Advance(TimeSpan.FromMinutes(1));
         var split = ChannelHost.Is<ConversationSplit>((await splits.SplitAsync(host.Agent, source.Conversation, new("r1"))).Value);

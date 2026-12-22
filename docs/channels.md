@@ -10,7 +10,7 @@ enforced. Seven packages ship in E6:
 | `TicketFlow.Channels` | `InboundChannelPipeline`, `ChannelOutboundDispatcher`, `ChannelDeliveryIngestor`, `ChannelReplyService`, `ChannelEndpointService`, `ChannelRegistry`, `InMemoryChannelStore`, DI (`AddChannels`, `AddInMemoryChannelStores`). |
 | `TicketFlow.Channels.Stores.Postgres` | `PostgresChannelStore` (all four store contracts), `PostgresChannelMigrations` (`ticketflow.channels`), `AddPostgresChannelStores`. |
 | `TicketFlow.Channels.Api` | The generic API channel: application-called inbound (`ApiChannelInbound`), HMAC-signed outbound webhooks (`ApiChannel`, `ApiWebhookSignature`, `ApiWebhookReplayGuard`), SSRF policy (`ApiWebhookDestinationPolicy`, `ApiWebhookHttp`), `AddApiChannel`. |
-| `TicketFlow.Integrations.EnvelopeFlow` | EnvelopeFlow adapter: `EnvelopeFlowInboundEventHandler` (`IInboundEventHandler`), email/SMS/WhatsApp/Slack channels, destination encoding for provider binding delegates. References only `TicketFlow.Channels.Abstractions` and EnvelopeFlow abstraction packages at the pinned central version `0.1.0-alpha.3.1` (nuget.org). |
+| `TicketFlow.Integrations.EnvelopeFlow` | EnvelopeFlow adapter: `EnvelopeFlowInboundEventHandler` (`IInboundEventHandler`), email/SMS/WhatsApp/Slack channels, destination encoding for provider binding delegates. References only `TicketFlow.Channels.Abstractions` and EnvelopeFlow abstraction packages at the pinned central version `0.1.0-alpha.8.1` (nuget.org). |
 | `TicketFlow.Integrations.EnvelopeFlow.Surveys` | `EnvelopeFlowSurveyInvitationSender` and `AddEnvelopeFlowSurveySender`, kept separate so the adapter does not force a Surveys dependency. |
 | `TicketFlow.Integrations.Surveys` | `ConversationResolvedSurveyHandler`: an outbox handler that turns resolved conversations into E12 `ConversationResolvedNotification`s (`AddConversationSurveys`). |
 
@@ -40,24 +40,26 @@ await scope.ServiceProvider.GetRequiredService<ConversationOutboxDispatcher>().R
 Channel work runs as a grant-holding principal, never as an automation or system principal (Access denies those). Workers obtain
 it from `IChannelWorkerPrincipalResolver` (Channels.Abstractions); the default resolver reads `ChannelsOptions.WorkerPrincipal`
 (an API client per scope) and grant it a custom role with `conversation:create`,
-`conversation:ingest`, `contact:read` and `contact:create`. The inbound pipeline runs as the principal that calls it (adapters use
+`conversation:ingest`, `contact:read` and `contact:create`, plus `contact:update` to add a customer's further addresses to their
+contact. The inbound pipeline runs as the principal that calls it (adapters use
 the worker); the dispatcher uses the worker only for delivery updates. A misconfigured worker surfaces as outbox retries
 (delivery updates are retried; accepted submissions are never resent).
 
 ## Channel contract
 
 - `ITicketChannel`: `Kind` (the inbox `ChannelBinding.Kind`), `Capabilities`, `RecipientKinds` (identity kinds it delivers to, in
-  preference order) and `SendAsync(OutboundChannelMessage)`. Channels must not throw for submission outcomes; an exception means
+  preference order), `DeliversTo(ChannelRecipient)` (override it to tell external-user namespaces apart) and `SendAsync(OutboundChannelMessage)`. Channels must not throw for submission outcomes; an exception means
   nothing was submitted.
 - `ChannelCapabilities`: `ChannelFeatures` flags (`Attachments`, `RichContent`, `ReplyWindow`, `Threading`, `Typing`,
   `DeliveryReceipts`, `ReadReceipts`, `Templates`), the reply window (exactly with the flag, 1 minute–30 days), maximum attachments
-  (exactly with the flag) and maximum body length.
+  (exactly with the flag), maximum body length and maximum text length next to an attachment (`MaximumCaptionLength`).
 - `ChannelSendResult = ChannelSendAccepted(externalMessageId, threadReference) | ChannelSendRejected(code, retryable, retryAfter) |
   ChannelSendUnknown(code)`. Codes are failure-code tokens (`ChannelText.FailureCode` normalizes provider codes).
 - `InboundChannelMessage`: trusted scope (from routing configuration, never callback fields), channel kind and binding
   configuration id, external message id (≤ 1024; the idempotency key per inbox), external thread id, In-Reply-To and ≤ 32
   References, `ChannelSenderEvidence(kind, value, verified, namespace)`, text and/or HTML body, ≤ 32 attachment refs (never bytes),
-  subject, sender display name and received-at. Everything is bounded and `ToString` redacts content.
+  subject, sender display name and received-at. Optional: `AlternateSenders` (≤ 4 further identities of the sender), `Group`,
+  `EntryPoint` (intent and group hints) and `ThreadFollowsContact`. Everything is bounded and `ToString` redacts content.
 - `ChannelDeliveryReport(scope, channel, configurationId, externalMessageId, Sent|Delivered|Read|Failed, occurredAt, failureCode)`.
 
 ## Endpoints
@@ -84,7 +86,9 @@ precedes the store write (exact duplicates remain atomically refused by the stor
 3. Redelivery: if the external id is already recorded in the inbox, `conversation:ingest` is checked on its conversation and the
    original message is returned as `Replayed` (no contact resolution). A replay never changes the recorded recipient.
 4. Contacts resolve-or-create (`IContactService.ResolveAsync`) with verified or claimed evidence (source = channel kind) and
-   `ChannelsOptions.ClaimedIdentityMatching` (default `WhenUnique`); ambiguous evidence and blocked contacts are rejected.
+   `ChannelsOptions.ClaimedIdentityMatching` (default `WhenUnique`); ambiguous evidence and blocked contacts are rejected. When the
+   sender's further identities make the match ambiguous, the main address decides alone. In a group, the group is the contact and the
+   sender becomes the message's author.
 5. Correlation: first the reference chain (normalized In-Reply-To, then References newest first) against stored references of
    the inbox, then the channel thread looked up per contact in channel state (`IChannelConversationStateStore.FindByThreadAsync`,
    so a shared Slack thread with alternating speakers keeps one conversation per contact), then E5 `FindByThreadAsync` for
@@ -182,7 +186,8 @@ is bounded by the same timeout; a stalled body only loses the optional external 
   Message-Ids — SMTP, Mailgun — are recorded as thread references), SMS (sender number or messaging service from
   `IEnvelopeFlowSenderDirectory`), WhatsApp (24-hour window capability, templates for `ChannelTemplate`, optional quoted reply),
   Slack (`ChatMessage.ThreadId` = bare root ts; Teams can use `EnvelopeFlowChatChannel` unthreaded). Retry advice maps to
-  retryable rejections; `Unknown` is never retried. Outbound attachments are not sent yet (TicketFlow stores references only).
+  retryable rejections; `Unknown` is never retried. Email and SMS send attachments when the host registers an
+  `IChannelAttachmentSource` (see [single-thread-channels.md](single-thread-channels.md#sending-files)).
 - WhatsApp/chat destinations: `RecipientBinding(scope, contactId, IdentityReference("ticketflow-contact", contactId))` plus a
   `tfc1.` destination id encoding (workspace, configuration, conversation). Host binding delegates (for example
   `MetaWhatsAppTransport`'s) call `EnvelopeFlowDestinationContextResolver.ResolveAsync(owner, destinationId)` to get the recipient,
@@ -217,7 +222,6 @@ reference pruning, and parameterized SQL; undecodable rows throw. The in-memory 
 
 ## Not yet implemented
 
-- IMAP mailbox channel (`TicketFlow.Channels.Mailbox`, ticket E6 T07): MailKit polling, MIME parsing, UID checkpoints.
-- Outbound attachments for EnvelopeFlow channels (needs an application attachment content seam).
+- Outbound attachments on WhatsApp, Telegram and Apple Messages (waiting for an EnvelopeFlow release) and on Slack.
 - Typing indicators, Teams inbound (EnvelopeFlow is outbound-only for Teams) and email `References` from EnvelopeFlow inbound.
 - A hosted worker for the outbox dispatcher and EnvelopeFlow receipt processing (E11).

@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Http;
 using TicketFlow.Assist;
 using TicketFlow.Automation;
 using TicketFlow.Channels;
@@ -76,20 +77,61 @@ public static partial class UiActions
     {
         if (context.Session.Service<IConversationService>() is not { } service)
             return UiOutcome.NotFound();
-        var body = context.Raw("body") is { } raw && raw.Trim().Length > 0 ? raw.Trim() : throw new UiInputException("Write a message before sending.");
+        var files = context.Form.Files.Where(file => file.Length > 0 || file.FileName.Length > 0).ToList();
+        var body = context.Raw("body")?.Trim() ?? "";
+        if (body.Length == 0 && files.Count == 0)
+            throw new UiInputException("Write a message before sending.");
         var id = ConversationFromPath(context);
         var note = string.Equals(context.Text("kind"), "note", StringComparison.Ordinal);
+        if (note && files.Count > 0)
+            throw new UiInputException("Files go to the customer. Attach them to a reply, not to a private note.");
         var revision = context.RequireRevision();
+        var replies = context.Session.Service<IChannelReplyService>();
+        IReadOnlyList<AttachmentRef>? attachments = null;
+        if (files.Count > 0)
+        {
+            (attachments, var refusal) = await StoreFilesAsync(context, replies, id, body.Length, revision, files);
+            if (refusal is not null)
+                return refusal;
+        }
         var result = note
             ? await service.AddNoteAsync(context.Actor, id, new NoteDraft(body), revision, context.Aborted)
-            : context.Session.Service<IChannelReplyService>() is { } replies
-                ? (await replies.ReplyAsync(context.Actor, id, new OutgoingMessageDraft(body), revision, context.Aborted)).ToCommandResult()
+            : replies is not null
+                ? (await replies.ReplyAsync(context.Actor, id, new OutgoingMessageDraft(body, Attachments: attachments), revision, context.Aborted)).ToCommandResult()
                 : await service.ReplyAsync(context.Actor, id, new OutgoingMessageDraft(body), revision, context.Aborted);
         var outcome = UiOutcomes.From(result, note ? "Note added" : "Reply sent");
         if (result.Value is ConversationApplied applied && context.Flag("resolve"))
             outcome = UiOutcomes.From(await service.ChangeStatusAsync(context.Actor, id, ConversationStatus.Resolved, applied.Revision, context.Aborted),
                 note ? "Note added and conversation resolved" : "Reply sent and conversation resolved");
         return outcome;
+    }
+
+    /// <summary>Hands the files to the application's store, but only once the reply passed the checks that sending repeats.</summary>
+    private static async Task<(IReadOnlyList<AttachmentRef>? Attachments, UiOutcome? Refusal)> StoreFilesAsync(UiActionContext context, IChannelReplyService? replies, ConversationId id,
+        int bodyLength, long revision, List<IFormFile> files)
+    {
+        if (replies is null || context.Session.Service<IReplyAttachmentStore>() is not { } store)
+            throw new UiInputException("Files cannot be attached here.");
+        if (files.Count > ConversationMessageLimits.MaximumAttachments)
+            throw new UiInputException($"Attach at most {ConversationMessageLimits.MaximumAttachments} files.");
+        if (files.Any(file => file.Length == 0))
+            throw new UiInputException("One of the files is empty.");
+        if (files.Any(file => file.Length > store.MaximumBytes))
+            throw new UiInputException($"Files may be at most {store.MaximumBytes / (1024d * 1024d):0.#} MB.");
+        if (await replies.CheckReplyAsync(context.Actor, id, bodyLength, files.Count, revision, context.Aborted) is { } refusal)
+            return (null, UiOutcomes.From(refusal.ToCommandResult(), ""));
+        var attachments = new List<AttachmentRef>(files.Count);
+        foreach (var file in files)
+        {
+            // Some browsers send a whole path.
+            var name = file.FileName[(file.FileName.LastIndexOfAny(['/', '\\']) + 1)..];
+            await using var content = file.OpenReadStream();
+            var upload = new ReplyAttachmentUpload(context.Actor, id, name, string.IsNullOrWhiteSpace(file.ContentType) ? "application/octet-stream" : file.ContentType, file.Length, content);
+            if (await store.StoreAsync(upload, context.Aborted) is not { } stored)
+                return (null, UiOutcome.Invalid("One of the files was not accepted. Try another file type."));
+            attachments.Add(stored);
+        }
+        return (attachments, null);
     }
 
     private static async Task<UiActionResult> MacroAsync(UiActionContext context)

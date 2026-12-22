@@ -1,6 +1,6 @@
 # E18 — Single-thread channels
 
-Status: **Completed**, except routing hints from Apple (T06)
+Status: **In progress**: T10 waits for an EnvelopeFlow release
 
 WhatsApp, SMS and Apple Messages for Business give each customer one endless thread. Support work still needs separate conversations
 with their own status, SLA, assignee and survey. This epic lets an inbox choose how that thread is divided, and lets agents read it
@@ -55,7 +55,7 @@ reporting event is produced.
 - The setting belongs to Workspaces, the capability to Channels.Abstractions, and the decision to the inbound pipeline.
 - Thread ids and addresses remain correlation evidence, never authentication.
 - History across conversations goes through Access queries. Conversations the agent cannot read are not shown or counted.
-- Provider transports belong in EnvelopeFlow (its epic E63). WhatsApp connects directly to Meta, or through Twilio or Bird; Telegram and
+- Provider transports belong in EnvelopeFlow (its epic E64). WhatsApp connects directly to Meta, or through Twilio or Bird; Telegram and
   Apple Messages (through Bird) use the chat contract. Apple requires a messaging service provider, so there is no direct connection.
 - The flag's behavior and name follow Chatwoot at the user's request. No Chatwoot code or schema is copied.
 - Existing migrations are not edited; new ones are appended.
@@ -76,7 +76,11 @@ solution, and parallel post-ticket reviews. T06 can be deferred without blocking
 | [T03 — Conversation selection and concurrency](tickets/T03-conversation-selection.md) | Completed | E18 T01, T02 |
 | [T04 — Console settings and continuous history](tickets/T04-console-and-history.md) | Completed | E18 T01, T03, E11 |
 | [T05 — Split a conversation](tickets/T05-split-conversation.md) | Completed | E18 T03, T04 |
-| [T06 — Apple Messages for Business readiness](tickets/T06-apple-messages-readiness.md) | Completed, except routing hints | E18 T03; an EnvelopeFlow Apple provider for the adapter |
+| [T06 — Apple Messages for Business readiness](tickets/T06-apple-messages-readiness.md) | Completed | E18 T03; an EnvelopeFlow Apple provider for the adapter |
+| [T07 — Agents can split](tickets/T07-agents-can-split.md) | Completed | E18 T05, E2 |
+| [T08 — Hidden numbers, groups and entry hints](tickets/T08-hidden-numbers-groups-and-entry-hints.md) | Completed | E18 T03, T06 |
+| [T09 — Send files](tickets/T09-send-files.md) | Completed | E6, E11 |
+| [T10 — Pass on the new EnvelopeFlow fields](tickets/T10-new-envelopeflow-fields.md) | Implemented on branch `envelopeflow-next`; needs a published EnvelopeFlow | E18 T08, T09; EnvelopeFlow E64 T04 |
 
 ## Verification record
 
@@ -89,3 +93,10 @@ solution, and parallel post-ticket reviews. T06 can be deferred without blocking
   migration no longer rewrites rows; list cursors do not reveal a masked number; a known but unregistered provider stops the message
   instead of using another transport; redelivery does not reopen a reply window; inbox updates need only `inbox:manage`.
 - Not tested against live WhatsApp, Twilio, Bird, Telegram or Apple services. The new EnvelopeFlow packages are not published.
+
+T07–T09, 2026-12-22, Release, PostgreSQL 18.1:
+
+- `dotnet build TicketFlow.slnx -c Release`: no warnings or errors. All 57 test projects pass.
+- Two parallel reviews (security and correctness; tests, performance and API). Fixed: a blocked customer could return by hiding their
+  number; starting a conversation let agents write as the customer; an unproven match could prove another address; two phone numbers
+  could share a thread; the console stored files for replies that were then refused; missing tests.

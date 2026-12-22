@@ -33,6 +33,46 @@ public sealed record ChannelSenderEvidence
 }
 
 /// <summary>
+/// A group chat on a channel. Its <see cref="Identity"/> becomes the conversation's contact, so replies go to the group; the sender
+/// is recorded as the author of the message.
+/// </summary>
+public sealed record ChannelGroup
+{
+    public ChannelGroup(ChannelSenderEvidence identity, string? name = null)
+    {
+        Identity = identity ?? throw new ArgumentNullException(nameof(identity));
+        Name = name is null ? null : ChannelText.RequireText(name, InboundChannelMessage.MaximumDisplayNameLength, nameof(name));
+    }
+
+    public ChannelSenderEvidence Identity { get; }
+    public string? Name { get; }
+
+    public override string ToString() => "ChannelGroup { <redacted> }";
+}
+
+/// <summary>
+/// The link or button the customer started from, such as Apple's intent and group. The customer can change both, so use them only as
+/// routing hints.
+/// </summary>
+public sealed record ChannelEntryPoint
+{
+    public const int MaximumLength = 256;
+
+    public ChannelEntryPoint(string? intent = null, string? group = null)
+    {
+        Intent = ChannelText.OptionalText(intent, MaximumLength, nameof(intent));
+        Group = ChannelText.OptionalText(group, MaximumLength, nameof(group));
+        if (Intent is null && Group is null)
+            throw new ArgumentException("An entry point needs an intent or a group.", nameof(intent));
+    }
+
+    public string? Intent { get; }
+    public string? Group { get; }
+
+    public override string ToString() => "ChannelEntryPoint { <redacted> }";
+}
+
+/// <summary>
 /// One normalized incoming channel message. <see cref="Scope"/> is trusted routing data (resolved by the host or adapter from
 /// configuration, never from provider callback fields); <see cref="Channel"/> and <see cref="ConfigurationId"/> name the inbox's
 /// <see cref="ChannelBinding"/>. <see cref="ExternalMessageId"/> is the provider message id (the inbound idempotency key per inbox).
@@ -99,8 +139,41 @@ public sealed record InboundChannelMessage
     public string? BodyText { get; }
     public string? BodyHtml { get; }
     public IReadOnlyList<AttachmentRef> Attachments { get; }
-    public string? ExternalThreadId { get; }
+    public string? ExternalThreadId { get; private init; }
     public string? InReplyTo { get; }
+
+    /// <summary>
+    /// Further identities the provider gave for the same sender, for example a WhatsApp user identifier next to the phone number. They
+    /// help to find the contact and are added to it, so the customer stays recognizable when one of them disappears.
+    /// </summary>
+    public IReadOnlyList<ChannelSenderEvidence> AlternateSenders
+    {
+        get;
+        init
+        {
+            ChannelSenderEvidence[] senders = [.. value ?? []];
+            if (senders.Length > MaximumAlternateSenders || senders.Contains(null))
+                throw new ArgumentException($"At most {MaximumAlternateSenders} alternate senders are allowed.", nameof(value));
+            field = senders;
+        }
+    } = [];
+
+    public const int MaximumAlternateSenders = 4;
+
+    /// <summary>The group chat the message was written in, if any.</summary>
+    public ChannelGroup? Group { get; init; }
+
+    public ChannelEntryPoint? EntryPoint { get; init; }
+
+    /// <summary>
+    /// The thread key is an address of the sender that can change, so a sender who shows up under another kind of address continues
+    /// their existing thread. Applies to single-thread channels.
+    /// </summary>
+    public bool ThreadFollowsContact { get; init; }
+
+    /// <summary>The same message on another thread key.</summary>
+    public InboundChannelMessage WithExternalThreadId(string externalThreadId) =>
+        this with { ExternalThreadId = ChannelText.RequireText(externalThreadId, ChannelThreadRef.MaximumThreadIdLength, nameof(externalThreadId)) };
 
     /// <summary>Referenced message ids, oldest first (email <c>References</c>).</summary>
     public IReadOnlyList<string> References { get; }

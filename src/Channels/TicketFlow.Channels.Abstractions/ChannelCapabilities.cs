@@ -47,7 +47,8 @@ public sealed record ChannelCapabilities
 {
     public static readonly TimeSpan MaximumReplyWindow = TimeSpan.FromDays(30);
 
-    public ChannelCapabilities(ChannelFeatures features, TimeSpan? replyWindow = null, int maximumAttachments = 0, int maximumBodyLength = ConversationMessageLimits.MaximumBodyBytes)
+    public ChannelCapabilities(ChannelFeatures features, TimeSpan? replyWindow = null, int maximumAttachments = 0, int maximumBodyLength = ConversationMessageLimits.MaximumBodyBytes,
+        int? maximumCaptionLength = null)
     {
         const ChannelFeatures all = ChannelFeatures.Attachments | ChannelFeatures.RichContent | ChannelFeatures.ReplyWindow | ChannelFeatures.Threading
             | ChannelFeatures.Typing | ChannelFeatures.DeliveryReceipts | ChannelFeatures.ReadReceipts | ChannelFeatures.Templates
@@ -63,6 +64,9 @@ public sealed record ChannelCapabilities
             throw new ArgumentException($"Attachment channels allow 1-{ConversationMessageLimits.MaximumAttachments} attachments; others none.", nameof(maximumAttachments));
         if (maximumBodyLength is < 1 or > ConversationMessageLimits.MaximumBodyBytes)
             throw new ArgumentOutOfRangeException(nameof(maximumBodyLength));
+        if (maximumCaptionLength is { } caption && (caption < 0 || caption > maximumBodyLength || maximumAttachments == 0))
+            throw new ArgumentException("A caption limit needs attachments and cannot exceed the body limit.", nameof(maximumCaptionLength));
+        MaximumCaptionLength = maximumCaptionLength ?? maximumBodyLength;
         Features = features;
         ReplyWindow = replyWindow;
         MaximumAttachments = maximumAttachments;
@@ -75,6 +79,9 @@ public sealed record ChannelCapabilities
 
     /// <summary>Maximum body length in UTF-16 code units accepted by the channel.</summary>
     public int MaximumBodyLength { get; }
+
+    /// <summary>Maximum body length of a message with attachments (WhatsApp and Telegram send the text as a caption).</summary>
+    public int MaximumCaptionLength { get; }
 
     public bool Has(ChannelFeatures feature) => (Features & feature) == feature;
 }

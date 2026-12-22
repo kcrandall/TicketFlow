@@ -2,7 +2,7 @@
 
 Epic: [E18 — Single-thread channels](../PLAN.md)
 
-Status: **Completed**, except routing hints
+Status: **Completed**
 
 ## Goal
 
@@ -37,4 +37,4 @@ Signature checks, media and provider credentials stay in EnvelopeFlow.
 
 `ChannelDeparture`, `ChannelCustomerLeft`, the `apple-messages` channel and its Bird provider. Confirmed: Apple requires a messaging service
 provider, customer identifiers are opaque and only the customer can open a conversation. Source: Bird's published API description.
-Not done: intent and group values for routing and automation. The published EnvelopeFlow event has no field for them.
+Intent and group values followed in T08; receiving them from EnvelopeFlow is T10.

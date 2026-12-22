@@ -16,6 +16,12 @@ public sealed class FakeChannel(ChannelKind kind, ChannelCapabilities capabiliti
     public IReadOnlyList<OutboundChannelMessage> Requests => requests;
     public string? RecoveryScope { get; set; }
 
+    /// <summary>When set, external users of other namespaces are not deliverable.</summary>
+    public string? ExternalNamespace { get; set; }
+
+    public bool DeliversTo(ChannelRecipient recipient) => RecipientKinds.Contains(recipient.Kind)
+        && (ExternalNamespace is null || recipient.Kind != ContactIdentityKind.ExternalUser || string.Equals(recipient.Namespace, ExternalNamespace, StringComparison.Ordinal));
+
     public FakeChannel ThenAsync(Func<OutboundChannelMessage, Task<ChannelSendResult>> submit)
     {
         results.Enqueue(submit);

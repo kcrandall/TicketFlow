@@ -30,7 +30,7 @@ public sealed class MessengerProviderTests
         public Task<WhatsAppSubmissionResult> SendAsync(WhatsAppSendRequest request, CancellationToken cancellationToken = default)
         {
             Sent.Add(request);
-            return Task.FromResult(new WhatsAppSubmissionResult(WhatsAppSubmissionStatus.Accepted, $"{prefix}{Sent.Count}"));
+            return Task.FromResult<WhatsAppSubmissionResult>(new WhatsAppAccepted($"{prefix}{Sent.Count}"));
         }
     }
 
@@ -41,7 +41,7 @@ public sealed class MessengerProviderTests
         public Task<ChatSubmissionResult> SendAsync(ChatSendRequest request, CancellationToken cancellationToken = default)
         {
             Sent.Add(request);
-            return Task.FromResult(new ChatSubmissionResult(ChatSubmissionStatus.Accepted, $"{prefix}{Sent.Count}"));
+            return Task.FromResult(new ChatSubmissionResult(new ChatAccepted($"{prefix}{Sent.Count}")));
         }
     }
 

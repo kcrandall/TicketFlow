@@ -80,7 +80,10 @@ public sealed partial class ConversationService : IConversationService
         {
             return ConversationRefused.Invalid("The conversation request is invalid or exceeds conversation limits.");
         }
-        if (!await PermittedAsync(actor, ConversationPermissions.Create, ConversationAccess.Resource(scope, conversation), cancellationToken).ConfigureAwait(false))
+        // An initial message is recorded as written by the customer, which creating alone does not allow.
+        var resource = ConversationAccess.Resource(scope, conversation);
+        if (!await PermittedAsync(actor, ConversationPermissions.Create, resource, cancellationToken).ConfigureAwait(false)
+            || initial is not null && !await PermittedAsync(actor, ConversationPermissions.Ingest, resource, cancellationToken).ConfigureAwait(false))
             return ConversationRefused.Forbidden;
 
         var inboxTask = inboxes.GetAsync(scope, conversation.Inbox, cancellationToken);
@@ -657,7 +660,7 @@ public sealed partial class ConversationService : IConversationService
     }
 
     private MessageEvent Incoming(IncomingMessageDraft draft, ContactId contact, DateTimeOffset now) =>
-        new(draft.Id ?? options.MessageIdFactory(), MessageDirection.Incoming, new ContactParty(contact), draft.Body, draft.ContentType, draft.Attachments,
+        new(draft.Id ?? options.MessageIdFactory(), MessageDirection.Incoming, new ContactParty(draft.Author ?? contact), draft.Body, draft.ContentType, draft.Attachments,
             draft.ExternalId, new MessageDelivery(MessageDeliveryState.Received, now));
 
     private static TimelineEvent Timeline(ConversationId id, long sequence, DateTimeOffset now, PrincipalRef actor, ConversationEvent item) =>

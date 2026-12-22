@@ -103,6 +103,20 @@ public interface IChannelReplyService
 {
     Task<ChannelReplyResult> ReplyAsync(PrincipalRef actor, ConversationId conversation, OutgoingMessageDraft message, long? expectedRevision = null, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// The refusal <see cref="ReplyAsync"/> would give now for a reply of this size, or <see langword="null"/>. Call it before storing
+    /// files for the reply; <see cref="ReplyAsync"/> checks again. The default checks only authorization and the reply window.
+    /// </summary>
+    async Task<ChannelReplyResult?> CheckReplyAsync(PrincipalRef actor, ConversationId conversation, int bodyLength, int attachments, long? expectedRevision = null, CancellationToken cancellationToken = default) =>
+        await GetReplyWindowAsync(actor, conversation, cancellationToken).ConfigureAwait(false) switch
+        {
+            ReplyWindowOpen => null,
+            ReplyWindowClosed closed => closed,
+            ChannelCustomerLeft left => left,
+            ConversationNotFound missing => missing,
+            ConversationRefused refused => refused,
+        };
+
     /// <summary>For composers: whether a free-form reply is currently possible and until when.</summary>
     Task<ReplyWindowResult> GetReplyWindowAsync(PrincipalRef actor, ConversationId conversation, CancellationToken cancellationToken = default);
 }

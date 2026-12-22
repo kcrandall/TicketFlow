@@ -15,6 +15,30 @@ public sealed class PostgresSingleThreadTests
     }
 
     [TestMethod]
+    public Task HiddenNumber() => RunAsync((host, channel) => SingleThreadScenarios.HiddenNumberAsync(host, channel));
+
+    [TestMethod]
+    public Task ConflictingAddresses() => RunAsync((host, _) => SingleThreadScenarios.ConflictingAddressesAsync(host));
+
+    [TestMethod]
+    public Task Group() => RunAsync((host, channel) => SingleThreadScenarios.GroupAsync(host, channel));
+
+    [TestMethod]
+    public Task EntryPoint() => RunAsync((host, _) => SingleThreadScenarios.EntryPointAsync(host));
+
+    [TestMethod]
+    public Task AttachmentLimits() => RunAsync((host, channel) => SingleThreadScenarios.AttachmentLimitsAsync(host, channel));
+
+    [TestMethod]
+    public Task BlockedAddresses() => RunAsync((host, _) => SingleThreadScenarios.BlockedAddressesAsync(host));
+
+    [TestMethod]
+    public Task ClaimedMatch() => RunAsync((host, _) => SingleThreadScenarios.ClaimedMatchAsync(host));
+
+    [TestMethod]
+    public Task ForeignNamespace() => RunAsync((host, channel) => SingleThreadScenarios.ForeignNamespaceAsync(host, channel));
+
+    [TestMethod]
     public Task Locked() => RunAsync((host, _) => SingleThreadScenarios.LockedAsync(host));
 
     [TestMethod]

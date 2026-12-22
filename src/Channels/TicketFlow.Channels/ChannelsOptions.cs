@@ -1,4 +1,5 @@
 using TicketFlow.Contacts;
+using TicketFlow.Conversations;
 using TicketFlow.Core;
 using TicketFlow.Workspaces;
 
@@ -42,6 +43,17 @@ public sealed class ChannelsOptions
     /// </summary>
     public ISet<ChannelKind> SingleThreadKinds { get; } = new HashSet<ChannelKind>();
 
+    /// <summary>
+    /// Text attributes that receive <see cref="ChannelEntryPoint.Intent"/> and <see cref="ChannelEntryPoint.Group"/> when a message starts
+    /// a conversation, so assignment rules and automation can use them (default <c>channel_intent</c> and <c>channel_group</c>;
+    /// <see langword="null"/> disables). Nothing is written until the workspace defines the attribute. Customers can change the values:
+    /// never base access conditions on them.
+    /// </summary>
+    public string? EntryIntentAttribute { get; set; } = "channel_intent";
+
+    /// <inheritdoc cref="EntryIntentAttribute"/>
+    public string? EntryGroupAttribute { get; set; } = "channel_group";
+
     /// <summary>Whether the inbox thread settings apply to <paramref name="kind"/>.</summary>
     public bool IsSingleThread(IChannelRegistry? registry, ChannelKind kind) =>
         SingleThreadKinds.Contains(kind) || registry?.Find(kind)?.Capabilities.Has(ChannelFeatures.SingleThread) == true;
@@ -49,6 +61,9 @@ public sealed class ChannelsOptions
     internal void Validate()
     {
         if (MaximumSendAttempts is < 1 or > 50 || !Enum.IsDefined(ClaimedIdentityMatching) || MaximumReplyReferences is < 1 or > 32
+            || EntryIntentAttribute is not null && !ConversationAttributeDefinition.IsValidKey(EntryIntentAttribute)
+            || EntryGroupAttribute is not null && !ConversationAttributeDefinition.IsValidKey(EntryGroupAttribute)
+            || EntryIntentAttribute is not null && string.Equals(EntryIntentAttribute, EntryGroupAttribute, StringComparison.Ordinal)
             || DefaultCallingCode is { } code && (code.Length is < 1 or > 3 || !code.All(char.IsAsciiDigit)))
             throw new InvalidOperationException("Channel options are invalid.");
     }

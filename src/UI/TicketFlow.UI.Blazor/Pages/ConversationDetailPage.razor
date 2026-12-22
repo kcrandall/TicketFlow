@@ -129,7 +129,7 @@ else
                     {
                         case MessageEvent message:
                             var outgoing = message.Direction == MessageDirection.Outgoing;
-                            var author = message.Sender.Value is ContactParty ? name : ActorName(item.Event.Actor);
+                            var author = message.Sender.Value is ContactParty party ? CustomerName(party.Contact, name) : ActorName(item.Event.Actor);
                             <div class="tf-msg @(outgoing ? "tf-msg--out" : "tf-msg--in")">
                                 <BbAvatar Size="AvatarSize.Small" Class="tf-avatar-xs"><BbAvatarFallback>@TicketFlowUISession.Initials(author)</BbAvatarFallback></BbAvatar>
                                 <div class="tf-msg__body">
@@ -187,7 +187,7 @@ else
             }
             @if ((CanReply || Session.Can(AccessPermissions.NoteWrite)) && conversation.Status.Kind != ConversationStatusKind.Closed)
             {
-                <TfForm Action="conversation.send" Revision="conversation.Revision" Class="tf-composer" Id="tf-composer">
+                <TfForm Action="conversation.send" Revision="conversation.Revision" Class="tf-composer" Id="tf-composer" enctype="@(maximumFiles > 0 ? "multipart/form-data" : null)">
                     <div class="tf-composer__bar">
                         <div class="tf-composer__tabs" role="radiogroup" aria-label="Message type">
                             @if (CanReply)
@@ -213,6 +213,13 @@ else
                         }
                     </div>
                     <textarea name="body" class="tf-textarea" placeholder="Write a reply… Shift+Enter for a new line" aria-label="Message" maxlength="20000">@(draft ?? Session.FormValue("body", null))</textarea>
+                    @if (maximumFiles > 0)
+                    {
+                        <div class="tf-composer__bar">
+                            <label class="tf-small tf-muted" for="tf-files"><LucideIcon Name="paperclip" Size="14" />@(maximumFiles == 1 ? "Attach a file to the reply" : $"Attach up to {maximumFiles} files to the reply")</label>
+                            <input id="tf-files" type="file" name="files" multiple="@(maximumFiles > 1)" />
+                        </div>
+                    }
                     <div class="tf-composer__bar">
                         @if (assistAvailable)
                         {
@@ -464,6 +471,13 @@ else
     private const int MaximumHistory = 10;
     private const int MaximumHistoryEvents = 100;
 
+    /// <summary>Files a reply may carry; zero when the channel takes none or the application stores none.</summary>
+    private int maximumFiles;
+
+    /// <summary>In a group chat the author differs from the conversation's contact. Unreadable or merged authors keep the contact's name.</summary>
+    private string CustomerName(ContactId author, string fallback) => authors.Contains(author) ? ContactName(author) : fallback;
+    private IReadOnlySet<ContactId> authors = new HashSet<ContactId>();
+
     private bool CanReply => continuedIn is null && Session.Can(AccessPermissions.ConversationReply);
     private ContactView? contact;
     private List<string> agents = [];
@@ -536,6 +550,13 @@ else
             contact = found.Value;
             SeedContact(contact);
         }
+
+        List<ContactId> speakers = [.. segments.SelectMany(segment => segment.Events).Select(item => item.Event.Event.Value).OfType<MessageEvent>()
+            .Select(message => message.Sender.Value).OfType<ContactParty>().Select(party => party.Contact).Where(author => author != loaded.Contact).Distinct()];
+        if (speakers.Count > 0)
+            authors = await LoadContactsAsync(speakers);
+        if (CanReply && Session.Has<IReplyAttachmentStore>())
+            maximumFiles = Service<IChannelRegistry>()?.Find(new ChannelKind(InboxChannel(loaded.Inbox)))?.Capabilities.MaximumAttachments ?? 0;
 
         var people = new HashSet<string>(StringComparer.Ordinal);
         if (availabilityTask is not null && await availabilityTask is TicketValue<IReadOnlyList<StoredAgentProfile>> profiles)

@@ -34,6 +34,7 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
     private readonly IChannelRegistry? registry;
     private readonly ISingleThreadPolicy policy;
     private readonly IChannelThreadActivityStore? activity;
+    private readonly IConversationAttributeDefinitionStore? definitions;
 
     public InboundChannelPipeline(
         IChannelEndpointStore endpoints,
@@ -49,8 +50,10 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
         ILogger<InboundChannelPipeline>? logger = null,
         IChannelRegistry? registry = null,
         ISingleThreadPolicy? policy = null,
-        IChannelThreadActivityStore? activity = null)
+        IChannelThreadActivityStore? activity = null,
+        IConversationAttributeDefinitionStore? definitions = null)
     {
+        this.definitions = definitions;
         this.registry = registry;
         this.policy = policy ?? new InboxSingleThreadPolicy();
         this.activity = activity;
@@ -94,14 +97,10 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
             return InboundRejected.Of(InboundRejection.InboxDisabled, "The inbox is disabled.");
         var inboxId = inbox.Inbox.Id;
 
-        var normalized = ContactIdentityAddress.Normalize(message.Sender.Kind, message.Sender.Value, message.Sender.Namespace, options.DefaultCallingCode);
-        if (normalized is ContactAddressInvalid invalidAddress)
-            return InboundRejected.Of(InboundRejection.InvalidSender, $"The sender address is invalid ({invalidAddress.Error}).");
-        var address = normalized switch
-        {
-            ContactIdentityAddress value => value,
-            ContactAddressInvalid => throw new UnreachableException(),
-        };
+        // A group is the conversation's contact and receives the replies; its members are only authors.
+        var normalized = Normalize(message.Group?.Identity ?? message.Sender);
+        if (normalized is not ContactIdentityAddress address)
+            return InboundRejected.Of(InboundRejection.InvalidSender, $"The sender address is invalid ({(normalized.Value as ContactAddressInvalid)?.Error}).");
         var recipient = ChannelRecipient.From(address);
 
         IncomingMessageDraft draft;
@@ -121,38 +120,24 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
                 return InboundRejected.Of(InboundRejection.Forbidden);
             // Providers without message times report the redelivery's own time: the customer did not write again.
             var recorded = await states.GetAsync(scope, existing.Conversation, cancellationToken).ConfigureAwait(false);
+            if (message.ExternalThreadId is not null && owner.Conversation.ChannelThread is { } known)
+                message = message.WithExternalThreadId(known.ExternalThreadId);
             var observedAt = (recorded?.State.LastIncomingAt ?? owner.Conversation.LastIncomingAt) is { } last && last < receivedAt ? last : receivedAt;
             await RecordStateAsync(scope, inboxId, existing.Conversation, existing.Message, message, observedAt, recipient, contact: null, replay: true, cancellationToken).ConfigureAwait(false);
             return new InboundRecorded(existing.Conversation, existing.Message, false, true);
         }
 
-        var source = VerificationSource(message.Channel);
-        var evidence = new ContactIdentityEvidence(address, message.Sender.Verified
-            ? new IdentityVerified(source, receivedAt)
-            : new IdentityClaimed(source, receivedAt));
-        var resolved = await contacts.ResolveAsync(actor, new ContactResolveRequest([evidence], Profile(message), options.ClaimedIdentityMatching), cancellationToken).ConfigureAwait(false);
-        ContactView contact;
-        switch (resolved)
+        var (contact, rejection) = await ContactAsync(actor, inboxId, address, message, message.Group is not null, receivedAt, cancellationToken).ConfigureAwait(false);
+        if (contact is null)
+            return rejection!;
+        if (message.Group is not null)
         {
-            case ContactMatched matched:
-                contact = matched.Contact;
-                break;
-            case ContactCreated created:
-                contact = created.Contact;
-                break;
-            case ContactAmbiguous:
-                return InboundRejected.Of(InboundRejection.ContactAmbiguous, "The sender matches several contacts.");
-            case ContactRefused refused:
-                return refused.Reason == ContactRefusal.Forbidden
-                    ? InboundRejected.Of(InboundRejection.Forbidden)
-                    : InboundRejected.Of(InboundRejection.Invalid, "The contact could not be resolved.");
-            default:
-                throw new UnreachableException();
-        }
-        if (contact.Blocked)
-        {
-            LogDroppedBlockedContact(logger, inboxId);
-            return InboundRejected.Of(InboundRejection.ContactBlocked, "The contact is blocked.");
+            if (Normalize(message.Sender) is not ContactIdentityAddress member)
+                return InboundRejected.Of(InboundRejection.InvalidSender, "The group member's address is invalid.");
+            (var author, rejection) = await ContactAsync(actor, inboxId, member, message, group: false, receivedAt, cancellationToken).ConfigureAwait(false);
+            if (author is null)
+                return rejection!;
+            draft = draft with { Author = author.Id };
         }
 
         ChannelThreadRef? thread = null;
@@ -168,7 +153,20 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
             }
         }
         if (thread is not null && options.IsSingleThread(registry, message.Channel))
-            return await ReceiveSingleThreadAsync(actor, inbox.Inbox, contact.Id, thread, draft, message, receivedAt, recipient, cancellationToken).ConfigureAwait(false);
+        {
+            ConversationThreadSnapshot? snapshot = null;
+            if (message.ThreadFollowsContact && message.Group is null)
+            {
+                snapshot = await conversationStore.GetThreadAsync(scope, inboxId, contact.Id, thread, cancellationToken).ConfigureAwait(false);
+                if (snapshot is { Active: null, Resolved: null } && await FollowAsync(scope, inboxId, contact.Id, thread, recipient, cancellationToken).ConfigureAwait(false) is { } followed)
+                {
+                    thread = followed;
+                    message = message.WithExternalThreadId(thread.ExternalThreadId);
+                    snapshot = null;
+                }
+            }
+            return await ReceiveSingleThreadAsync(actor, inbox.Inbox, contact.Id, thread, draft, message, receivedAt, recipient, snapshot, cancellationToken).ConfigureAwait(false);
+        }
 
         if (await CorrelateAsync(actor, scope, inboxId, contact.Id, message, cancellationToken).ConfigureAwait(false) is { } conversationId)
         {
@@ -188,7 +186,8 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
             }
         }
 
-        var start = await conversations.StartAsync(actor, new StartConversationRequest(inboxId, contact.Id, thread, InitialMessage: draft), cancellationToken).ConfigureAwait(false);
+        var start = await conversations.StartAsync(actor, new StartConversationRequest(inboxId, contact.Id, thread, InitialMessage: draft,
+            Attributes: await EntryAttributesAsync(message, cancellationToken).ConfigureAwait(false)), cancellationToken).ConfigureAwait(false);
         return start switch
         {
             ConversationApplied applied => await RecordedAsync(scope, inboxId, applied, started: !applied.Replayed, message, receivedAt, recipient, contact.Id, cancellationToken).ConfigureAwait(false),
@@ -198,6 +197,125 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
         };
     }
 
+    private ContactAddressNormalization Normalize(ChannelSenderEvidence sender) =>
+        ContactIdentityAddress.Normalize(sender.Kind, sender.Value, sender.Namespace, options.DefaultCallingCode);
+
+    /// <summary>
+    /// Finds or creates the contact behind an address. The sender's other addresses help, but never cost the message: when together
+    /// they match several contacts, the main address decides alone.
+    /// </summary>
+    private async Task<(ContactView? Contact, InboundRejected? Rejection)> ContactAsync(PrincipalRef actor, InboxId inbox, ContactIdentityAddress address, InboundChannelMessage message, bool group,
+        DateTimeOffset receivedAt, CancellationToken cancellationToken)
+    {
+        var source = VerificationSource(message.Channel);
+        ContactIdentityEvidence Evidence(ContactIdentityAddress value, bool verified) => new(value, verified ? new IdentityVerified(source, receivedAt) : new IdentityClaimed(source, receivedAt));
+        List<ContactIdentityEvidence> evidence = [Evidence(address, group ? message.Group!.Identity.Verified : message.Sender.Verified)];
+        if (!group)
+            foreach (var alternate in message.AlternateSenders)
+                if (Normalize(alternate) is ContactIdentityAddress other && evidence.TrueForAll(item => item.Address != other))
+                    evidence.Add(Evidence(other, alternate.Verified));
+        var profile = Profile(group ? message.Group!.Name : message.SenderDisplayName);
+        var resolved = await contacts.ResolveAsync(actor, new ContactResolveRequest(evidence, profile, options.ClaimedIdentityMatching), cancellationToken).ConfigureAwait(false);
+        if (evidence.Count > 1 && resolved is ContactAmbiguous { Candidates: var candidates } && await BlockedOwnerAsync(actor, candidates, evidence, cancellationToken).ConfigureAwait(false))
+            return Blocked();
+        if (evidence.Count > 1 && resolved is ContactAmbiguous or ContactRefused)
+            resolved = await contacts.ResolveAsync(actor, new ContactResolveRequest([evidence[0]], profile, options.ClaimedIdentityMatching), cancellationToken).ConfigureAwait(false);
+        ContactView contact;
+        var link = false;
+        switch (resolved)
+        {
+            case ContactMatched matched:
+                contact = matched.Contact;
+                // Verified ownership may only follow from verified evidence on both sides.
+                link = evidence.Count > 1 && matched.Strength == ContactMatchStrength.Verified && evidence.TrueForAll(item => item.Verification.IsVerified);
+                break;
+            case ContactCreated created:
+                contact = created.Contact;
+                break;
+            case ContactAmbiguous:
+                return (null, InboundRejected.Of(InboundRejection.ContactAmbiguous, "The sender matches several contacts."));
+            case ContactRefused refused:
+                return (null, refused.Reason == ContactRefusal.Forbidden
+                    ? InboundRejected.Of(InboundRejection.Forbidden)
+                    : InboundRejected.Of(InboundRejection.Invalid, "The contact could not be resolved."));
+            default:
+                throw new UnreachableException();
+        }
+        // Blocked contacts are linked too, or they would return under the address that is not yet known.
+        if (link)
+            await LinkAsync(actor, contact, evidence, cancellationToken).ConfigureAwait(false);
+        return contact.Blocked ? Blocked() : (contact, null);
+
+        (ContactView?, InboundRejected?) Blocked()
+        {
+            LogDroppedBlockedContact(logger, inbox);
+            return (null, InboundRejected.Of(InboundRejection.ContactBlocked, "The contact is blocked."));
+        }
+    }
+
+    /// <summary>Whether a blocked contact is the verified owner of one of the sender's verified addresses.</summary>
+    private async Task<bool> BlockedOwnerAsync(PrincipalRef actor, IReadOnlyList<ContactId> candidates, List<ContactIdentityEvidence> evidence, CancellationToken cancellationToken) =>
+        (await contacts.GetManyAsync(actor, candidates.Take(IContactService.MaximumBatch), cancellationToken).ConfigureAwait(false))
+            .Any(contact => contact.Blocked && contact.Identities.Any(identity => identity.Verification.IsVerified && evidence.Exists(item => item.Verification.IsVerified && Holds(identity, item.Address))));
+
+    /// <summary>A masked value counts as held: the caller cannot see otherwise.</summary>
+    private static bool Holds(ContactIdentityView identity, ContactIdentityAddress address) => identity.Kind == address.Kind
+        && (identity.Masked || string.Equals(identity.Value, address.Value, StringComparison.Ordinal) && string.Equals(identity.Namespace, address.Namespace, StringComparison.Ordinal));
+
+    /// <summary>Adds the addresses the contact lacks. Best effort: without <c>contact:update</c>, or when another contact owns one, the message is still recorded.</summary>
+    private async Task LinkAsync(PrincipalRef actor, ContactView contact, List<ContactIdentityEvidence> evidence, CancellationToken cancellationToken)
+    {
+        List<ContactEdit> missing = [];
+        foreach (var item in evidence)
+            if (!contact.Identities.Any(identity => Holds(identity, item.Address)))
+                missing.Add(new AddContactIdentity(item.ToIdentity()));
+        if (missing.Count > 0 && (await contacts.UpdateAsync(actor, contact.Id, contact.Revision, missing, cancellationToken).ConfigureAwait(false)).Value is ContactRefused refused)
+            LogIdentityNotLinked(logger, contact.Id, refused.Reason);
+    }
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "A further channel address was not added to contact {Contact}: {Reason}.")]
+    private static partial void LogIdentityNotLinked(ILogger logger, ContactId contact, ContactRefusal reason);
+
+    private const int MaximumFollowedConversations = 10;
+
+    /// <summary>
+    /// The thread a sender continues when their address changed kind: a known thread stays (<see langword="null"/>); otherwise the
+    /// contact's newest thread on this channel that began under, and was last used by, an address of another kind (or was last used by
+    /// this same address). Two phone numbers remain two threads. Trusted reads: only the thread key is used, and the conversation
+    /// services authorize what follows.
+    /// </summary>
+    private async Task<ChannelThreadRef?> FollowAsync(TicketScope scope, InboxId inbox, ContactId contact, ChannelThreadRef thread, ChannelRecipient recipient, CancellationToken cancellationToken)
+    {
+        if (await LatestAsync(scope, inbox, contact, thread, cancellationToken).ConfigureAwait(false) is not null)
+            return null;
+        bool IsNumber(string key) => ContactIdentityAddress.Normalize(ContactIdentityKind.Phone, key, null, options.DefaultCallingCode) is ContactIdentityAddress;
+        var number = recipient.Kind != ContactIdentityKind.ExternalUser;
+        var recent = await conversationStore.ListAsync(scope, new ConversationListQuery(inbox, contact: contact, limit: MaximumFollowedConversations), AllowAllFilter.Instance, cancellationToken).ConfigureAwait(false);
+        foreach (var candidate in recent.Conversations)
+            if (candidate.Conversation.ChannelThread is { } other && string.Equals(other.Channel, thread.Channel, StringComparison.Ordinal) && IsNumber(other.ExternalThreadId) != number
+                && await states.GetAsync(scope, candidate.Id, cancellationToken).ConfigureAwait(false) is { State.Recipient: var last }
+                && (last == recipient || last.Kind != recipient.Kind))
+                return other;
+        return null;
+    }
+
+    /// <summary>Entry-point hints as attributes of a new conversation. Undefined or differently typed attributes are left out rather than refusing the message.</summary>
+    private async Task<IReadOnlyDictionary<string, ConversationAttributeValue>?> EntryAttributesAsync(InboundChannelMessage message, CancellationToken cancellationToken)
+    {
+        if (message.EntryPoint is not { } entry || definitions is null)
+            return null;
+        Dictionary<string, ConversationAttributeValue>? attributes = null;
+        foreach (var (key, text) in ((string?, string?)[])[(options.EntryIntentAttribute, entry.Intent), (options.EntryGroupAttribute, entry.Group)])
+        {
+            if (key is null || text is null)
+                continue;
+            ConversationAttributeValue value = new ConversationTextValue(text);
+            if (await definitions.GetAsync(message.Scope, key, cancellationToken).ConfigureAwait(false) is { } stored && stored.Definition.Accepts(value))
+                (attributes ??= new(StringComparer.Ordinal))[key] = value;
+        }
+        return attributes;
+    }
+
     private const int MaximumSelectionAttempts = 8;
 
     /// <summary>
@@ -205,13 +323,15 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
     /// conversation the policy saw, so messages racing after a resolution join one new conversation instead of each starting one.
     /// </summary>
     private async Task<InboundResult> ReceiveSingleThreadAsync(PrincipalRef actor, Inbox inbox, ContactId contact, ChannelThreadRef thread, IncomingMessageDraft draft,
-        InboundChannelMessage message, DateTimeOffset receivedAt, ChannelRecipient recipient, CancellationToken cancellationToken)
+        InboundChannelMessage message, DateTimeOffset receivedAt, ChannelRecipient recipient, ConversationThreadSnapshot? known, CancellationToken cancellationToken)
     {
         var scope = message.Scope;
         var carryAllowed = ~InboxCarryOver.None;
+        IReadOnlyDictionary<string, ConversationAttributeValue>? attributes = null;
         for (var attempt = 0; attempt < MaximumSelectionAttempts; attempt++)
         {
-            var snapshot = await conversationStore.GetThreadAsync(scope, inbox.Id, contact, thread, cancellationToken).ConfigureAwait(false);
+            var snapshot = known ?? await conversationStore.GetThreadAsync(scope, inbox.Id, contact, thread, cancellationToken).ConfigureAwait(false);
+            known = null;
             var quoted = await ReferencedAsync(scope, inbox.Id, contact, message, cancellationToken).ConfigureAwait(false);
             var decision = await policy.DecideAsync(new SingleThreadContext(scope, inbox, contact, message, snapshot.Active, snapshot.Resolved, quoted, time.GetUtcNow()), cancellationToken).ConfigureAwait(false);
             switch (decision)
@@ -236,9 +356,11 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
                     var carry = (start.CarryOver ?? inbox.Threading.CarryOver) & carryAllowed;
                     var previous = carry == InboxCarryOver.None ? null
                         : snapshot.Active ?? await LatestAsync(scope, inbox.Id, contact, thread, cancellationToken).ConfigureAwait(false);
+                    attributes ??= await EntryAttributesAsync(message, cancellationToken).ConfigureAwait(false);
                     var request = SingleThreadStart.Request(inbox.Id, contact, thread, previous?.Conversation, carry) with
                     {
                         InitialMessage = draft,
+                        Attributes = attributes,
                         ThreadFence = new ConversationThreadFence(snapshot.Active?.Id),
                     };
                     switch (await conversations.StartAsync(actor, request, cancellationToken).ConfigureAwait(false))
@@ -477,13 +599,13 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
         return new IncomingMessageDraft(body, type, message.Attachments, message.ExternalMessageId);
     }
 
-    private static ContactProfile? Profile(InboundChannelMessage message)
+    private static ContactProfile? Profile(string? displayName)
     {
-        if (message.SenderDisplayName is null)
+        if (displayName is null)
             return null;
         try
         {
-            return new ContactProfile(displayName: message.SenderDisplayName.Trim());
+            return new ContactProfile(displayName: displayName.Trim());
         }
         catch (ArgumentException)
         {

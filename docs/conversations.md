@@ -77,7 +77,7 @@ ConversationNotFound | ConversationConflict(currentRevision) | ConversationRefus
 
 | Command | Permission | Behavior |
 | --- | --- | --- |
-| `StartAsync` | `conversation:create` | Authorized on the would-be conversation before reference checks; inbox must exist and be enabled, contact must exist and not be merged, team must exist, attributes must match definitions. Optional initial incoming message (idempotent by external id). |
+| `StartAsync` | `conversation:create` | Authorized on the would-be conversation before reference checks; inbox must exist and be enabled, contact must exist and not be merged, team must exist, attributes must match definitions. Optional initial incoming message (idempotent by external id; also needs `conversation:ingest`). |
 | `AppendIncomingAsync` | `conversation:ingest` | Idempotent per (scope, inbox, external id): a duplicate returns `Replayed` with the existing event, also under concurrency (unique index). Reopens pending, snoozed and resolved conversations (`StatusChanged`); refused when closed. |
 | `ReplyAsync` | `conversation:reply` | Outgoing message in `Pending` plus an outbox change listing it for channel dispatch (`ConversationChange.OutgoingMessages`). Sets `FirstReplyAt`, clears `WaitingSince`. |
 | `AddNoteAsync` | `note:write` | LightAgent can note but not reply. |

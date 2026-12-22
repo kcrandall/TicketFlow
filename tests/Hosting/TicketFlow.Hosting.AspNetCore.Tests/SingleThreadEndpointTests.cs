@@ -57,11 +57,11 @@ public sealed class SingleThreadEndpointTests
         var late = await agent.SendAsync(Request(HttpMethod.Post, $"{Api}/conversations/one/replies", new { body = "Too late" }));
         Assert.AreEqual(HttpStatusCode.Conflict, late.StatusCode);
         Assert.AreEqual("reply-window-closed", (await JsonAsync(late)).GetProperty("code").GetString());
-        Assert.AreEqual(HttpStatusCode.Forbidden, (await agent.SendAsync(Request(HttpMethod.Post, $"{Api}/conversations/one/split", new { requestId = "r1" }))).StatusCode, "Splitting creates a conversation.");
-        var split = await owner.SendAsync(Request(HttpMethod.Post, $"{Api}/conversations/one/split", new { requestId = "r1", assigneeId = "agent" }));
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Client("stranger").SendAsync(Request(HttpMethod.Post, $"{Api}/conversations/one/split", new { requestId = "r1" }))).StatusCode);
+        var split = await agent.SendAsync(Request(HttpMethod.Post, $"{Api}/conversations/one/split", new { requestId = "r1", assigneeId = "agent" }));
         Assert.AreEqual(HttpStatusCode.OK, split.StatusCode, await split.Content.ReadAsStringAsync());
         var body = await JsonAsync(split);
-        var replay = await JsonAsync(await owner.SendAsync(Request(HttpMethod.Post, $"{Api}/conversations/one/split", new { requestId = "r1", assigneeId = "agent" })));
+        var replay = await JsonAsync(await agent.SendAsync(Request(HttpMethod.Post, $"{Api}/conversations/one/split", new { requestId = "r1", assigneeId = "agent" })));
         Assert.IsFalse(body.GetProperty("replayed").GetBoolean());
         Assert.IsTrue(replay.GetProperty("replayed").GetBoolean());
         var created = replay.EnumerateObject().Single(property => property.Value.ValueKind == JsonValueKind.String && property.Value.GetString() != "one").Value.GetString();

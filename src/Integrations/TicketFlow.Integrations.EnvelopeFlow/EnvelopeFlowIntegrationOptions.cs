@@ -16,6 +16,17 @@ public static class EnvelopeFlowChannelKinds
     public static ChannelKind AppleMessages { get; } = new("apple-messages");
 }
 
+/// <summary>Namespaces of <see cref="Contacts.ContactIdentityKind.ExternalUser"/> identities the adapter records.</summary>
+public static class EnvelopeFlowIdentityNamespaces
+{
+    public const string Slack = "slack";
+    public const string Telegram = "telegram";
+    public const string AppleMessages = "apple-messages";
+
+    /// <summary>A customer who hides their phone number: WhatsApp's business-scoped user identifier, such as <c>US.13491208655302741918</c>.</summary>
+    public const string WhatsAppUser = "whatsapp-user";
+}
+
 public sealed class EnvelopeFlowIntegrationOptions
 {
     /// <summary>EnvelopeFlow provider names mapped to TicketFlow channel kinds (defaults cover the published providers).</summary>
@@ -53,8 +64,8 @@ public sealed class EnvelopeFlowIntegrationOptions
     /// </summary>
     public IDictionary<ChannelKind, string> ExternalUserKinds { get; } = new Dictionary<ChannelKind, string>
     {
-        [EnvelopeFlowChannelKinds.Telegram] = "telegram",
-        [EnvelopeFlowChannelKinds.AppleMessages] = "apple-messages",
+        [EnvelopeFlowChannelKinds.Telegram] = EnvelopeFlowIdentityNamespaces.Telegram,
+        [EnvelopeFlowChannelKinds.AppleMessages] = EnvelopeFlowIdentityNamespaces.AppleMessages,
     };
 
     /// <summary>
@@ -91,6 +102,12 @@ public sealed class EnvelopeFlowIntegrationOptions
     /// <summary>Appends <c>[Ticket #&lt;conversationId&gt;]</c> to outbound email subjects and emits <c>X-TicketFlow-Conversation</c> (default true).</summary>
     public bool IncludeTicketTagInEmailSubject { get; set; } = true;
 
+    /// <summary>
+    /// Largest total size of an email reply's attachments (default 10 MiB, at most 25 MiB). Files are held in memory while sending and
+    /// grow by a third in transit, so stay well below the provider's message limit.
+    /// </summary>
+    public int MaximumEmailAttachmentBytes { get; set; } = 10 * 1024 * 1024;
+
     /// <summary>Quote the customer's last WhatsApp message in replies (default false).</summary>
     public bool QuoteWhatsAppReplies { get; set; }
 
@@ -99,7 +116,7 @@ public sealed class EnvelopeFlowIntegrationOptions
         if (ReceiptCorrelationGrace < TimeSpan.Zero || ReceiptCorrelationGrace > TimeSpan.FromDays(1)
             || ReceiptRetentionMargin < TimeSpan.Zero || ReceiptRetentionMargin > TimeSpan.FromDays(7) || string.IsNullOrWhiteSpace(DefaultEmailSubject)
             || DefaultEmailSubject.Length > 900 || DefaultEmailSubject.Any(char.IsControl) || ProviderKinds.Values.Any(kind => !kind.IsInitialized)
-            || WhatsAppMaximumBodyLength is < 1 or > 4096 || MediaPlaceholder is { } placeholder && (string.IsNullOrWhiteSpace(placeholder) || placeholder.Length > 200)
+            || MaximumEmailAttachmentBytes is < 1 or > 25 * 1024 * 1024 || WhatsAppMaximumBodyLength is < 1 or > 4096 || MediaPlaceholder is { } placeholder && (string.IsNullOrWhiteSpace(placeholder) || placeholder.Length > 200)
             || ExternalUserKinds.Any(pair => !pair.Key.IsInitialized || string.IsNullOrWhiteSpace(pair.Value)))
             throw new InvalidOperationException("EnvelopeFlow integration options are invalid.");
     }

@@ -2,7 +2,7 @@
 
 Audit of EnvelopeFlow's public surface for `TicketFlow.Integrations.EnvelopeFlow` (epic E6; E7 live chat does not use EnvelopeFlow). Audited at EnvelopeFlow `main` on 2026-11-22.
 
-- Minimum version: **`0.1.0-alpha.3.1`**. All EnvelopeFlow packages share one lockstep version, so pin a single `EnvelopeFlowVersion` property.
+- Minimum version: **`0.1.0-alpha.8.1`** (its submission results are unions). All EnvelopeFlow packages share one lockstep version, so pin a single `EnvelopeFlowVersion` property.
 - Alphas make no API-compatibility promise. List current versions with `curl -s https://api.nuget.org/v3-flatcontainer/envelopeflow.core/index.json`.
 - EnvelopeFlow targets `net11.0`.
 

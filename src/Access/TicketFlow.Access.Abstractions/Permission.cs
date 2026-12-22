@@ -106,6 +106,7 @@ public sealed record PermissionDefinition
 public static class AccessPermissions
 {
     public static Permission ConversationRead { get; } = new("conversation:read");
+    public static Permission ConversationCreate { get; } = new("conversation:create");
     public static Permission ConversationReply { get; } = new("conversation:reply");
     public static Permission ConversationAssign { get; } = new("conversation:assign");
     public static Permission ConversationResolve { get; } = new("conversation:resolve");
@@ -150,6 +151,7 @@ public static class AccessPermissions
         new(ContactReveal, true, "Reveal masked contact fields."),
         new(ContactUpdate, false, "Update contacts."),
         new(ConversationAssign, false, "Assign conversations."),
+        new(ConversationCreate, false, "Start conversations."),
         new(ConversationDelete, true, "Delete conversations."),
         new(ConversationManage, false, "Change conversation priority, labels, attributes and participants."),
         new(ConversationRead, false, "Read conversations."),

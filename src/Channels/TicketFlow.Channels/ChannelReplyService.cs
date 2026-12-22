@@ -42,40 +42,50 @@ public sealed class ChannelReplyService : IChannelReplyService
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(message);
-        var (stored, refusal) = await AuthorizeAsync(actor, conversation, cancellationToken).ConfigureAwait(false);
-        if (stored is null)
-            return refusal is null ? ConversationNotFound.Instance : refusal;
-        var (kind, channel) = await ChannelAsync(stored, cancellationToken).ConfigureAwait(false);
-        if (channel is not null)
-        {
-            var attachments = message.Attachments?.Count ?? 0;
-            if (attachments > channel.Capabilities.MaximumAttachments)
-                return ConversationRefused.Invalid(channel.Capabilities.Has(ChannelFeatures.Attachments)
-                    ? $"The channel sends at most {channel.Capabilities.MaximumAttachments} attachments."
-                    : "The channel cannot send attachments.");
-            if (message.Body.Length > channel.Capabilities.MaximumBodyLength)
-                return ConversationRefused.Invalid($"The channel accepts bodies of at most {channel.Capabilities.MaximumBodyLength} characters.");
-        }
-        if (IsSingleThread(kind, channel) && await SupersededAsync(actor, stored, cancellationToken).ConfigureAwait(false) is { } superseded)
-            return superseded;
-        switch (await WindowAsync(stored, kind, channel, cancellationToken).ConfigureAwait(false))
-        {
-            case ReplyWindowClosed closed:
-                return closed;
-            case ChannelCustomerLeft left:
-                return left;
-            case ReplyWindowOpen:
-                break;
-            case ConversationNotFound missing:
-                return missing;
-            case ConversationRefused refused:
-                return refused;
-        }
+        // The revision is fenced by the write itself.
+        if (await RefusalAsync(actor, conversation, message.Body?.Length ?? 0, message.Attachments?.Count ?? 0, null, cancellationToken).ConfigureAwait(false) is { } refused)
+            return refused;
         return await conversations.ReplyAsync(actor, conversation, message, expectedRevision, cancellationToken).ConfigureAwait(false) switch
         {
             ConversationApplied applied => applied,
             ConversationNotFound notFound => notFound,
             ConversationConflict conflict => conflict,
+            ConversationRefused refusal => refusal,
+        };
+    }
+
+    public Task<ChannelReplyResult?> CheckReplyAsync(PrincipalRef actor, ConversationId conversation, int bodyLength, int attachments, long? expectedRevision = null, CancellationToken cancellationToken = default) =>
+        RefusalAsync(actor, conversation, bodyLength, attachments, expectedRevision, cancellationToken);
+
+    private async Task<ChannelReplyResult?> RefusalAsync(PrincipalRef actor, ConversationId conversation, int bodyLength, int attachments, long? expectedRevision, CancellationToken cancellationToken)
+    {
+        var (stored, refusal) = await AuthorizeAsync(actor, conversation, cancellationToken).ConfigureAwait(false);
+        if (stored is null)
+            return refusal is null ? ConversationNotFound.Instance : refusal;
+        if (expectedRevision is { } expected && expected != stored.Revision)
+            return new ConversationConflict(stored.Revision);
+        var (kind, channel) = await ChannelAsync(stored, cancellationToken).ConfigureAwait(false);
+        if (channel is not null)
+        {
+            if (attachments > channel.Capabilities.MaximumAttachments)
+                return ConversationRefused.Invalid(channel.Capabilities.Has(ChannelFeatures.Attachments)
+                    ? $"The channel sends at most {channel.Capabilities.MaximumAttachments} attachments."
+                    : "The channel cannot send attachments.");
+            if (bodyLength > channel.Capabilities.MaximumBodyLength)
+                return ConversationRefused.Invalid($"The channel accepts bodies of at most {channel.Capabilities.MaximumBodyLength} characters.");
+            if (attachments > 0 && bodyLength > channel.Capabilities.MaximumCaptionLength)
+                return ConversationRefused.Invalid($"The channel accepts at most {channel.Capabilities.MaximumCaptionLength} characters with an attachment.");
+        }
+        if (IsSingleThread(kind, channel) && await SupersededAsync(actor, stored, cancellationToken).ConfigureAwait(false) is { } superseded)
+            return superseded;
+        if (stored.Conversation.Status.Kind == ConversationStatusKind.Closed)
+            return ConversationRefused.Closed;
+        return await WindowAsync(stored, kind, channel, cancellationToken).ConfigureAwait(false) switch
+        {
+            ReplyWindowClosed closed => closed,
+            ChannelCustomerLeft left => left,
+            ReplyWindowOpen => null,
+            ConversationNotFound missing => missing,
             ConversationRefused refused => refused,
         };
     }

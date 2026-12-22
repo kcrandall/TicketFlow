@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Text;
+using System.Text.RegularExpressions;
 using EnvelopeFlow.Inbound;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -181,13 +182,15 @@ public sealed partial class EnvelopeFlowInboundEventHandler : IInboundEventHandl
         }
         else if (kind == EnvelopeFlowChannelKinds.WhatsApp)
         {
-            sender = new ChannelSenderEvidence(ContactIdentityKind.WhatsApp, from, verified);
+            sender = WhatsAppUserId().IsMatch(from)
+                ? new ChannelSenderEvidence(ContactIdentityKind.ExternalUser, from, verified, EnvelopeFlowIdentityNamespaces.WhatsAppUser)
+                : new ChannelSenderEvidence(ContactIdentityKind.WhatsApp, from, verified);
             thread = from;
             inReplyTo = inboundEvent.InReplyTo;
         }
         else if (kind == EnvelopeFlowChannelKinds.Slack)
         {
-            sender = new ChannelSenderEvidence(ContactIdentityKind.ExternalUser, from, verified, "slack");
+            sender = new ChannelSenderEvidence(ContactIdentityKind.ExternalUser, from, verified, EnvelopeFlowIdentityNamespaces.Slack);
             var channel = inboundEvent.To ?? throw new ArgumentException("A Slack channel is required.", nameof(inboundEvent));
             thread = $"{channel}:{LastSegment(inboundEvent.InReplyTo ?? inboundEvent.ProviderMessageId)}";
         }
@@ -226,8 +229,12 @@ public sealed partial class EnvelopeFlowInboundEventHandler : IInboundEventHandl
         var subject = SanitizeSingleLine(inboundEvent.Subject, InboundChannelMessage.MaximumSubjectLength);
         return new InboundChannelMessage(endpoint.Scope, kind, endpoint.Endpoint.ConfigurationId, inboundEvent.ProviderMessageId, sender, ObservedAt(inboundEvent),
             bodyText: bodyText, attachments: attachments, externalThreadId: thread, inReplyTo: inReplyTo,
-            subject: subject);
+            subject: subject) { ThreadFollowsContact = kind == EnvelopeFlowChannelKinds.WhatsApp };
     }
+
+    /// <summary>The form WhatsApp gives instead of a hidden phone number: a country code, a dot and an identifier.</summary>
+    [GeneratedRegex(@"^[A-Z]{2}\.[A-Za-z0-9]{1,128}\z", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
+    private static partial Regex WhatsAppUserId();
 
     /// <summary>Providers whose callbacks carry no time (Twilio) report the Unix epoch; taken literally it would close every reply window.</summary>
     private DateTimeOffset ObservedAt(InboundEvent inboundEvent) => inboundEvent.ObservedAt == DateTimeOffset.UnixEpoch ? time.GetUtcNow() : inboundEvent.ObservedAt;

@@ -124,7 +124,8 @@ public sealed class SelfToolTests
             host.Caller.User = "teamagent";
             var visible = (await host.Client.ListToolsAsync()).Select(tool => tool.Name).ToList();
             CollectionAssert.Contains(visible, "conversations_reply", "HideUnpermitted keeps tools usable under team/inbox grants.");
-            CollectionAssert.DoesNotContain(visible, "conversations_start", "Agents do not hold conversation:create anywhere.");
+            CollectionAssert.Contains(visible, "conversations_start", "Agents hold conversation:create on their team.");
+            CollectionAssert.DoesNotContain(visible, "conversations_delete", "Agents do not hold conversation:delete anywhere.");
 
             Assert.IsFalse((await host.CallAsync("conversations_reply", new() { ["conversationId"] = host.TeamConversation.Value, ["body"] = "On it" }, user: "teamagent")).IsError);
             Assert.AreEqual("forbidden", McpTestHost.Code((await host.CallAsync("conversations_reply", new() { ["conversationId"] = host.Conversation.Value, ["body"] = "x" },

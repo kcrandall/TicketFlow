@@ -37,6 +37,7 @@ internal sealed class FakeSmsTransport : ISmsTransport
 internal sealed class FakeWhatsAppTransport(Func<WhatsAppDestination, CancellationToken, Task<EnvelopeFlowDestinationContext?>> resolve, TimeProvider time) : IWhatsAppTransport
 {
     public List<(WhatsAppSendRequest Request, EnvelopeFlowDestinationContext Context)> Sent { get; } = [];
+    public Queue<WhatsAppSubmissionResult> Results { get; } = new();
 
     public void Validate(WhatsAppSendRequest request) => request.Validate();
 
@@ -47,21 +48,24 @@ internal sealed class FakeWhatsAppTransport(Func<WhatsAppDestination, Cancellati
             return new WhatsAppRejected("binding_not_found");
         if (request.Message.Template is null && (context.LastIncomingAt is not { } last || time.GetUtcNow() - last >= TimeSpan.FromHours(24)))
             return new WhatsAppRejected("customer_service_window_closed");
+        Validate(request);
         Sent.Add((request, context));
-        return new WhatsAppAccepted($"wamid.out{Sent.Count}");
+        return Results.Count > 0 ? Results.Dequeue() : new WhatsAppAccepted($"wamid.out{Sent.Count}");
     }
 }
 
 internal sealed class FakeChatTransport : IChatTransport
 {
     public List<ChatSendRequest> Sent { get; } = [];
+    public Queue<ChatSubmissionResult> Results { get; } = new();
 
     public void Validate(ChatSendRequest request) => request.Validate();
 
     public Task<ChatSubmissionResult> SendAsync(ChatSendRequest request, CancellationToken cancellationToken = default)
     {
+        Validate(request);
         Sent.Add(request);
-        return Task.FromResult(new ChatSubmissionResult(new ChatAccepted($"T1:C1:17000000{Sent.Count:D2}.000900")));
+        return Task.FromResult(Results.Count > 0 ? Results.Dequeue() : new ChatSubmissionResult(new ChatAccepted($"T1:C1:17000000{Sent.Count:D2}.000900")));
     }
 }
 

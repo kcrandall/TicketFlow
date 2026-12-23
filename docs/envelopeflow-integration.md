@@ -2,7 +2,7 @@
 
 Audit of EnvelopeFlow's public surface for `TicketFlow.Integrations.EnvelopeFlow` (epic E6; E7 live chat does not use EnvelopeFlow). Audited at EnvelopeFlow `main` on 2026-11-22.
 
-- Minimum version: **`0.1.0-alpha.8.1`** (its submission results are unions). All EnvelopeFlow packages share one lockstep version, so pin a single `EnvelopeFlowVersion` property.
+- Minimum version: the release after `0.1.0-alpha.8.1`, for group, user-identifier and entry-point fields and for files. All EnvelopeFlow packages share one lockstep version, so pin a single `EnvelopeFlowVersion` property.
 - Alphas make no API-compatibility promise. List current versions with `curl -s https://api.nuget.org/v3-flatcontainer/envelopeflow.core/index.json`.
 - EnvelopeFlow targets `net11.0`.
 
@@ -36,7 +36,7 @@ Do not take a dependency on `EnvelopeFlow.Conversations*`. Its threading model w
 
 EnvelopeFlow supplies verifiers but no HTTP routes. TicketFlow (or the host) owns each webhook endpoint. On each request:
 
-1. Read at most 131,072 raw bytes.
+1. Read at most 131,072 raw bytes. Meta batches can be larger: use `MetaWhatsAppWebhook.MaximumBytes` when your EnvelopeFlow version has it.
 2. Resolve credentials and the trusted `EnvelopeScope` from route configuration, never from callback fields.
 3. Call the provider verifier. It returns the closed `InboundVerificationResult`: either `VerifiedInboundEvent(Event)` or `RejectedInboundEvent(FailureCode)`.
 4. Pass the event to `InboundProcessor.AcceptDurablyAsync(event)` (needs a durable `IInboundReceiptStore`) or `HandleDirectAsync`.
@@ -47,7 +47,7 @@ EnvelopeFlow supplies verifiers but no HTTP routes. TicketFlow (or the host) own
 | --- | --- |
 | Email (inbound route) | `MailgunWebhookTranslator.TranslateMessage` (`EnvelopeFlow.Inbound`). It needs mTLS-authenticated Mailgun and gives the plain body only; raw MIME and attachments are not parsed. Other inbound mail goes through TicketFlow's own mailbox channel. |
 | SMS | `TwilioWebhookTranslator.Translate` (`EnvelopeFlow.Inbound`), `TelnyxMessageVerifier.Verify`, `AzureSmsMessageTranslator.Translate` |
-| WhatsApp | `MetaWhatsAppMessageVerifier.Verify` (messages); `MetaWhatsAppReceiptVerifier.Verify` for statuses (see section 3) |
+| WhatsApp | `MetaWhatsAppMessageVerifier.Verify` (messages); `MetaWhatsAppReceiptVerifier.Verify` for statuses (see section 3). Newer EnvelopeFlow versions read whole batches of both with `MetaWhatsAppWebhook.Read` |
 | Slack | `SlackCallbackTranslator.VerifyMessage` (messages), `VerifyAction` (button/menu interactions) |
 | Teams | Outbound only (Workflows webhook). There is no inbound path. |
 
@@ -57,10 +57,12 @@ EnvelopeFlow supplies verifiers but no HTTP routes. TicketFlow (or the host) own
 - `ProviderMessageId`: the stable provider message id. Formats:
   - email: the Message-Id, exactly as Mailgun sent it (usually `<…>`)
   - Twilio: `SM…`/`MM…`
-  - WhatsApp: `wamid.…`
+  - WhatsApp: `wamid.…` from Meta, `wam_…` from Bird, `SM…`/`MM…` from Twilio
   - Slack: `T…:C…:ts`
 - `EventId`: the receipt id. It differs from `ProviderMessageId` for Mailgun (a hash of message-id and recipient) and Slack (`Ev…`).
 - `InReplyTo`: thread correlation. Email gives the `In-Reply-To` header, WhatsApp the quoted `context.id`, and Slack the parent as `T…:C…:thread_ts`.
+- WhatsApp also gives `FromUserId` (the customer's identifier, also when `From` is the number), `FromName` and `GroupId` (then `From` is the member who wrote).
+- `EntryPoint`: the intent and group of an Apple Messages link; customers can change them.
 - `Subject` (email), `Text`, `ObservedAt` (Unix epoch when Twilio/Mailgun give no time), `Interaction` (button or menu selection; untrusted input).
 - `From` / `To`: sender address evidence, authenticated only to the extent the provider is. That means E.164 for SMS and WhatsApp, a Slack user id `U…`/`W…` with the trusted channel id in `To`, and the Mailgun `sender` (envelope) for email. Treat email `From` as a claim, not an identity proof. Contact matching and verification stay in TicketFlow.
 - `MediaCount`, plus the opt-in `Attachments` described next.
@@ -88,7 +90,7 @@ EnvelopeFlow never downloads anything. Fetch through an allow-listed, size-limit
 | --- | --- |
 | Email | Strip `<>` from `InReplyTo` and look it up among stored outbound/inbound Message-Ids. Fall back to the subject/contact heuristics in TicketFlow. `References` is **not** exposed (gap 2). |
 | SMS | No thread. Use (`ProviderAccountId`, `To`, `From`) and the open-conversation policy. |
-| WhatsApp | Use (`ProviderAccountId`, `From`). `InReplyTo` only marks a quoted reply. |
+| WhatsApp | Use (`ProviderAccountId`, `GroupId ?? From`). `InReplyTo` only marks a quoted reply. |
 | Slack | The thread root `ts` is the last `:` segment of `InReplyTo`. When `InReplyTo` is null, use the last segment of `ProviderMessageId` (the message starts a thread). Key: (`ProviderAccountId`, `To`, root ts). |
 
 ## 2. Sending agent replies on the same channel/thread
@@ -97,7 +99,7 @@ EnvelopeFlow never downloads anything. Fetch through an allow-listed, size-limit
 | --- | --- | --- |
 | Email | `IEmailTransport.SendAsync(EmailMessage)` | Add `EmailHeader("In-Reply-To", "<id>")` and `EmailHeader("References", "<id1> <id2> …")` to `EmailMessage.Headers`. Both are allowed; `Message-Id` is reserved. Keep a `Re:` subject. Set `SubmissionContext` to a stable key for API-provider idempotency. |
 | SMS | `ISmsTransport.SendAsync(SmsMessage { To = event.From, From = event.To, Text })` | None. `SmsCapabilities` reports replies, media and receipts. |
-| WhatsApp | `IWhatsAppTransport.SendAsync(WhatsAppSendRequest(WhatsAppDestination, WhatsAppMessage))` | `WhatsAppMessage.ReplyToMessageId = "wamid.…"` (optional quote). Text, media, interactive or template. |
+| WhatsApp | `IWhatsAppTransport.SendAsync(WhatsAppSendRequest(WhatsAppDestination, WhatsAppMessage))` | `WhatsAppMessage.ReplyToMessageId` = the provider's own message id, `wamid.…` or `wam_…` (optional quote; not on Twilio). Text, media, interactive or template. |
 | Slack | `IChatTransport.SendAsync(ChatSendRequest(ChatDestination, new ChatMessage(text, ThreadId: rootTs)))` | `ThreadId` is the bare Slack `ts` (`^\d+\.\d+$`), *not* the `T:C:ts` id |
 | Teams | Same chat contract | `ThreadId` must be null (Workflows cannot thread) |
 

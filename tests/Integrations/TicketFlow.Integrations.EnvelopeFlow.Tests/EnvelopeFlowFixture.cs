@@ -34,7 +34,7 @@ internal sealed class EnvelopeFlowFixture : IAsyncDisposable
     public FakeEmailTransport Email { get; }
     public FakeSmsTransport Sms { get; }
     public FakeChatTransport Chat { get; }
-    public FakeWhatsAppTransport WhatsApp => whatsAppHolder.Transport!;
+    public FakeWhatsAppTransport WhatsApp => whatsAppHolder.Transport ?? (FakeWhatsAppTransport)Host.Services.GetRequiredService<IWhatsAppTransport>();
     public EnvelopeScope EnvelopeScope => EnvelopeFlowScopes.ToEnvelopeScope(Host.Scope);
     public IInboundEventHandler Handler => Host.Services.GetRequiredService<IInboundEventHandler>();
 

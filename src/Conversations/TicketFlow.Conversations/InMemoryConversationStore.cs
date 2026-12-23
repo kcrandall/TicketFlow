@@ -368,7 +368,11 @@ public sealed class InMemoryConversationStore : IConversationStore, IConversatio
 
         static DateTimeOffset LastSpoke(StoredConversation item) =>
             item.Conversation.LastOutgoingAt is { } outgoing && outgoing > item.Conversation.CreatedAt ? outgoing : item.Conversation.CreatedAt;
-        static DateTimeOffset ResolvedOrder(StoredConversation item) => item.Conversation.ResolvedAt ?? item.Conversation.LastActivityAt;
+        static DateTimeOffset ResolvedOrder(StoredConversation item)
+        {
+            var resolved = item.Conversation.ResolvedAt ?? item.Conversation.LastActivityAt;
+            return item.Conversation.LastOutgoingAt is { } outgoing && outgoing > resolved ? outgoing : resolved;
+        }
         static bool Later(StoredConversation a, StoredConversation b, DateTimeOffset left, DateTimeOffset right) =>
             left > right || left == right && string.CompareOrdinal(a.Id.Value, b.Id.Value) > 0;
     }

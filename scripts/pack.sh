@@ -33,6 +33,12 @@ while (($#)); do
     *) echo "Unknown argument: $1" >&2; exit 1 ;;
   esac
 done
+for name in EnvelopeFlowVersion RestoreAdditionalProjectSources; do
+  if [[ -n "${!name:-}" ]]; then
+    echo "Unset ${name}: packages must be built against the published dependencies." >&2
+    exit 1
+  fi
+done
 VERSION="$(bash "${SCRIPT_DIR}/resolve-version.sh" --version "${VERSION}" --prerelease "${CHANNEL}")"
 python3 "${SCRIPT_DIR}/release.py" validate-projects
 mkdir -p -- "${OUTPUT}"

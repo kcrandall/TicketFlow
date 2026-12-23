@@ -29,6 +29,7 @@ public sealed class MessengerProviderTests
 
         public Task<WhatsAppSubmissionResult> SendAsync(WhatsAppSendRequest request, CancellationToken cancellationToken = default)
         {
+            Validate(request);
             Sent.Add(request);
             return Task.FromResult<WhatsAppSubmissionResult>(new WhatsAppAccepted($"{prefix}{Sent.Count}"));
         }
@@ -40,6 +41,7 @@ public sealed class MessengerProviderTests
         public void Validate(ChatSendRequest request) => request.Validate();
         public Task<ChatSubmissionResult> SendAsync(ChatSendRequest request, CancellationToken cancellationToken = default)
         {
+            Validate(request);
             Sent.Add(request);
             return Task.FromResult(new ChatSubmissionResult(new ChatAccepted($"{prefix}{Sent.Count}")));
         }
@@ -81,7 +83,7 @@ public sealed class MessengerProviderTests
             return setup;
         }
 
-        private async Task InboxAsync(string kind, string configuration, string address)
+        public async Task InboxAsync(string kind, string configuration, string address)
         {
             var inbox = new InboxId("i-" + configuration);
             await Host.Services.GetRequiredService<IInboxStore>().CreateAsync(Host.Scope, new Inbox(inbox, inbox.Value, new ChannelBinding(new ChannelKind(kind), configuration),
@@ -293,6 +295,40 @@ public sealed class MessengerProviderTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ABirdGroupReceiptWithoutASenderReachesTheReply(bool accountInbox)
+    {
+        var bird = new RecordingWhatsApp("wam_out");
+        await using var setup = await Setup.CreateAsync((builder, _) => builder.AddEnvelopeFlowWhatsAppProvider(EnvelopeFlowProviderNames.WhatsAppBird, _ => bird), options => options.QuoteWhatsAppReplies = true);
+        foreach (var index in new[] { 1, 2, 3 })
+            await setup.InboxAsync("whatsapp", $"cfg-bird{index}", $"whatsapp-bird:ws_1:+1999555000{index}");
+        await setup.InboxAsync("whatsapp", "cfg-narrow", "whatsapp-twilio:ws_1:+19995550009");
+        InboundEvent Bird(string id, string account = "ws_1", InboundDeliveryState? state = null) => new()
+        {
+            Scope = EnvelopeFlowScopes.ToEnvelopeScope(setup.Host.Scope), Provider = "whatsapp-bird", ProviderAccountId = account, EventId = "evt_" + id, ProviderMessageId = id, ObservedAt = setup.Host.Clock.GetUtcNow(),
+            Kind = state is null ? InboundEventKind.Message : InboundEventKind.DeliveryReceipt, From = state is null ? Customer : null, To = state is null ? "+19995550002" : "wag_1", GroupId = state is null ? "wag_1" : null,
+            Text = state is null ? "Hello" : null, DeliveryState = state,
+        };
+        if (accountInbox)
+            await setup.InboxAsync("whatsapp", "cfg-bird", "whatsapp-bird:ws_1");
+        await setup.HandleAsync(Bird("wam_in"));
+        var conversation = (await setup.ListAsync("i-cfg-bird2")).Single().Id;
+        var reply = await setup.ReplyAsync(conversation);
+        Assert.AreEqual("wam_in", bird.Sent.Single().Message.ReplyToMessageId);
+        await setup.HandleAsync(Bird("wam_out1", state: InboundDeliveryState.Delivered));
+        Assert.AreEqual(MessageDeliveryState.Delivered, (await setup.MessagesAsync(conversation)).Single(message => message.Id == reply).Delivery.State);
+        await Assert.ThrowsExactlyAsync<EnvelopeFlowReceiptPendingException>(() => setup.HandleAsync(Bird("wam_unknown", state: InboundDeliveryState.Delivered)));
+        await setup.HandleAsync(Bird("wam_other", "ws_2", InboundDeliveryState.Delivered));
+        // Other providers name the sender when it matters; mail or codes the application sends itself must not be searched for and retried.
+        await setup.HandleAsync(new InboundEvent
+        {
+            Scope = EnvelopeFlowScopes.ToEnvelopeScope(setup.Host.Scope), Provider = "whatsapp-twilio", ProviderAccountId = "ws_1", EventId = "evt_t", ProviderMessageId = "SMother", ObservedAt = setup.Host.Clock.GetUtcNow(),
+            Kind = InboundEventKind.DeliveryReceipt, To = Customer, DeliveryState = InboundDeliveryState.Delivered,
+        });
+    }
+
+    [TestMethod]
     public async Task QuotesAreDroppedForAProviderThatCannotCarryThem()
     {
         await using var setup = await Setup.CreateAsync(options: options => options.QuoteWhatsAppReplies = true);
@@ -319,6 +355,13 @@ public sealed class MessengerProviderTests
     {
         static EnvelopeFlowWhatsAppChannel Channel(int length) => new(new RecordingWhatsApp("x"), Microsoft.Extensions.Options.Options.Create(new EnvelopeFlowIntegrationOptions { WhatsAppMaximumBodyLength = length }));
         Assert.AreEqual(1600, Channel(1600).Capabilities.MaximumBodyLength);
+        foreach (var invalid in new Action<EnvelopeFlowIntegrationOptions>[] { options => options.WhatsAppGroupName = " ", options => options.WhatsAppGroupName = "a\nb", options => options.WhatsAppGroupName = new string('x', 201),
+            options => options.MaximumEmailAttachmentBytes = 0, options => options.MaximumEmailAttachmentBytes = 25 * 1024 * 1024 + 1 })
+        {
+            var options = new EnvelopeFlowIntegrationOptions();
+            invalid(options);
+            Assert.ThrowsExactly<InvalidOperationException>(() => new EnvelopeFlowWhatsAppChannel(new RecordingWhatsApp("x"), Microsoft.Extensions.Options.Options.Create(options)));
+        }
         Assert.ThrowsExactly<InvalidOperationException>(() => Channel(5000));
     }
 }

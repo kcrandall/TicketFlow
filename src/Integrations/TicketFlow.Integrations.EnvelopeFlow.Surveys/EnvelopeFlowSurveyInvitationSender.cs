@@ -34,7 +34,8 @@ public sealed class EnvelopeFlowSurveyInvitationSender(
     IInboxStore inboxes,
     IChannelRegistry registry,
     IOptions<EnvelopeFlowSurveyOptions> options,
-    TimeProvider time) : ISurveyInvitationSender
+    TimeProvider time,
+    IChannelThreadActivityStore? activity = null) : ISurveyInvitationSender
 {
     private readonly IChannelConversationStateStore states = states ?? throw new ArgumentNullException(nameof(states));
     private readonly IConversationStore conversations = conversations ?? throw new ArgumentNullException(nameof(conversations));
@@ -59,6 +60,15 @@ public sealed class EnvelopeFlowSurveyInvitationSender(
 
         var link = linkFactory(message);
         var lastIncoming = state.State.LastIncomingAt ?? stored.Conversation.LastIncomingAt;
+        // As for replies: the window belongs to the customer's whole thread, and nothing is sent to someone who left it.
+        if (activity is not null && channel.Capabilities.Has(ChannelFeatures.SingleThread) && state.State.ExternalThreadId is { } threadId
+            && await activity.GetActivityAsync(message.Scope, stored.Conversation.Inbox, channel.Kind, threadId, cancellationToken).ConfigureAwait(false) is { } recent)
+        {
+            if (recent.CustomerLeft)
+                throw new InvalidOperationException("The customer left the channel.");
+            if (recent.LastIncomingAt is { } newest && (lastIncoming is not { } own || newest > own))
+                lastIncoming = newest;
+        }
         ChannelTemplate? template = null;
         if (ChannelReplyWindow.Evaluate(channel.Capabilities, lastIncoming, time.GetUtcNow()) is { Value: ReplyWindowClosed })
         {

@@ -2,6 +2,7 @@ using System.Net;
 using System.Text;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+using TicketFlow.Channels;
 using TicketFlow.Channels.Api;
 using TicketFlow.Conversations;
 using TicketFlow.Core;
@@ -65,6 +66,28 @@ public sealed class MacroAndCannedResponseTests
 
         Assert.AreEqual(TicketFailureKind.Forbidden, Assert.IsInstanceOfType<TicketFailure>((await MacrosAsync(fixture, service => service.RunAsync(fixture.Viewer, macro.Id, C1))).Value, "Viewers lack macro:run.").Kind);
         Assert.AreEqual(TicketFailureKind.NotFound, Assert.IsInstanceOfType<TicketFailure>((await MacrosAsync(fixture, service => service.RunAsync(fixture.Agent, macro.Id, new ConversationId("missing")))).Value).Kind);
+    }
+
+    private sealed class ClosedWindow : IChannelReplyService
+    {
+        public Task<ChannelReplyResult> ReplyAsync(PrincipalRef actor, ConversationId conversation, OutgoingMessageDraft message, long? expectedRevision = null, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+        public Task<ReplyWindowResult> GetReplyWindowAsync(PrincipalRef actor, ConversationId conversation, CancellationToken cancellationToken = default) =>
+            Task.FromResult<ReplyWindowResult>(new ReplyWindowClosed(null));
+    }
+
+    [TestMethod]
+    public async Task AMacroWhoseReplyTheChannelRefusesStopsBeforeResolving()
+    {
+        using var fixture = await AutomationFixture.CreateAsync(configure: services => services.AddScoped<IChannelReplyService, ClosedWindow>());
+        await SeedAsync(fixture);
+        var macro = new Macro(new MacroId("close"), "Close politely", MacroVisibility.Shared, null, [new SendReplyAction(new CannedResponseId("thanks")), new SetStatusAction(ConversationStatusKind.Resolved)]);
+        Assert.IsInstanceOfType<TicketValue<StoredMacro>>((await MacrosAsync(fixture, service => service.CreateAsync(fixture.Owner, macro))).Value);
+        var run = Assert.IsInstanceOfType<TicketValue<MacroRunResult>>((await MacrosAsync(fixture, service => service.RunAsync(fixture.Agent, macro.Id, C1))).Value).Value;
+        Assert.IsFalse(run.Completed);
+        Assert.AreEqual(AutomationActionRefusal.Rejected, ((AutomationActionRefused)run.Outcomes.Single().Value!).Reason);
+        Assert.AreEqual(ConversationStatusKind.Open, (await fixture.ConversationAsync("c1")).Status.Kind);
+        Assert.IsFalse((await fixture.TimelineAsync("c1")).Any(item => item.Event.Value is MessageEvent { Direction: MessageDirection.Outgoing }));
     }
 
     [TestMethod]

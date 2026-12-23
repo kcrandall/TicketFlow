@@ -56,12 +56,12 @@ class ReleaseTests(unittest.TestCase):
                 with self.subTest(content=content), self.assertRaises(ValueError):
                     release.read_projects(manifest, root)
 
-    def write_packages(self, directory, version="0.1.0-alpha.1", author="Kyle Crandall", dependency_version=None):
+    def write_packages(self, directory, version="0.1.0-alpha.1", author="Kyle Crandall", dependency_version=None, dependency_id="TicketFlow.Core"):
         for extension in ("nupkg", "snupkg"):
             path = directory / f"TicketFlow.Core.{version}.{extension}"
             dependencies = ""
             if dependency_version:
-                dependencies = f'<dependencies><group targetFramework="net11.0"><dependency id="TicketFlow.Core" version="{dependency_version}" /></group></dependencies>'
+                dependencies = f'<dependencies><group targetFramework="net11.0"><dependency id="{dependency_id}" version="{dependency_version}" /></group></dependencies>'
             metadata = f'<package><metadata><id>TicketFlow.Core</id><version>{version}</version><authors>{author}</authors><license type="expression">MIT</license><repository type="git" url="https://github.com/kcrandall/TicketFlow" /><readme>README.md</readme>{dependencies}</metadata></package>'
             with zipfile.ZipFile(path, "w") as archive:
                 archive.writestr("TicketFlow.Core.nuspec", metadata)
@@ -106,6 +106,21 @@ class ReleaseTests(unittest.TestCase):
             self.write_packages(directory, dependency_version="0.2.0")
             with self.assertRaisesRegex(ValueError, "Internal dependency version differs"):
                 release.validate_packages(directory, "0.1.0-alpha.1")
+
+    def test_unpublished_envelopeflow_dependency_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.object(release, "read_projects", return_value=[("TicketFlow.Core", "src/TicketFlow.Core/TicketFlow.Core.csproj")]), redirect_stdout(io.StringIO()):
+            directory = Path(temporary)
+            self.write_packages(directory, dependency_version=release.envelopeflow_version(), dependency_id="EnvelopeFlow.Core")
+            release.validate_packages(directory, "0.1.0-alpha.1")
+            self.write_packages(directory, dependency_version="0.1.0-local.1", dependency_id="EnvelopeFlow.Core")
+            with self.assertRaisesRegex(ValueError, "EnvelopeFlow dependency differs"):
+                release.validate_packages(directory, "0.1.0-alpha.1")
+
+    def test_pack_rejects_local_dependency_overrides(self):
+        for name in ("EnvelopeFlowVersion", "RestoreAdditionalProjectSources"):
+            result = subprocess.run([BASH, str(release.ROOT / "scripts/pack.sh")], env={**os.environ, name: "local"}, capture_output=True, text=True)
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn(f"Unset {name}", result.stderr)
 
     def test_pack_rejects_missing_option_value(self):
         for option in ("--version", "--output", "--prerelease", "--configuration"):

@@ -10,7 +10,7 @@ enforced. Seven packages ship in E6:
 | `TicketFlow.Channels` | `InboundChannelPipeline`, `ChannelOutboundDispatcher`, `ChannelDeliveryIngestor`, `ChannelReplyService`, `ChannelEndpointService`, `ChannelRegistry`, `InMemoryChannelStore`, DI (`AddChannels`, `AddInMemoryChannelStores`). |
 | `TicketFlow.Channels.Stores.Postgres` | `PostgresChannelStore` (all four store contracts), `PostgresChannelMigrations` (`ticketflow.channels`), `AddPostgresChannelStores`. |
 | `TicketFlow.Channels.Api` | The generic API channel: application-called inbound (`ApiChannelInbound`), HMAC-signed outbound webhooks (`ApiChannel`, `ApiWebhookSignature`, `ApiWebhookReplayGuard`), SSRF policy (`ApiWebhookDestinationPolicy`, `ApiWebhookHttp`), `AddApiChannel`. |
-| `TicketFlow.Integrations.EnvelopeFlow` | EnvelopeFlow adapter: `EnvelopeFlowInboundEventHandler` (`IInboundEventHandler`), email/SMS/WhatsApp/Slack channels, destination encoding for provider binding delegates. References only `TicketFlow.Channels.Abstractions` and EnvelopeFlow abstraction packages at the pinned central version `0.1.0-alpha.8.1` (nuget.org). |
+| `TicketFlow.Integrations.EnvelopeFlow` | EnvelopeFlow adapter: `EnvelopeFlowInboundEventHandler` (`IInboundEventHandler`), email/SMS/WhatsApp/Slack channels, destination encoding for provider binding delegates. References only `TicketFlow.Channels.Abstractions` and EnvelopeFlow abstraction packages at the pinned central version (`EnvelopeFlowVersion`). |
 | `TicketFlow.Integrations.EnvelopeFlow.Surveys` | `EnvelopeFlowSurveyInvitationSender` and `AddEnvelopeFlowSurveySender`, kept separate so the adapter does not force a Surveys dependency. |
 | `TicketFlow.Integrations.Surveys` | `ConversationResolvedSurveyHandler`: an outbox handler that turns resolved conversations into E12 `ConversationResolvedNotification`s (`AddConversationSurveys`). |
 
@@ -173,7 +173,7 @@ is bounded by the same timeout; a stalled body only loses the optional external 
   to a kind (`ProviderKinds`), finds the endpoint by `{provider}:{account}:{local}` (message `To`, receipt `From`/`To`) then
   `{provider}:{account}` within the event's scope partition and runs as the worker principal.
   - Messages: email threads by In-Reply-To (`References` is not exposed by EnvelopeFlow — gap 2 in
-    [envelopeflow-integration.md](envelopeflow-integration.md)); SMS and WhatsApp thread by the sender number; Slack by
+    [envelopeflow-integration.md](envelopeflow-integration.md)); SMS and WhatsApp thread by the sender number, WhatsApp groups by the group; Slack by
     `{channel}:{root ts}` (root from `InReplyTo` or the message id). WhatsApp and Slack senders are recorded as verified
     identities (`VerifiedSenderKinds`), email and SMS as claimed. Attachment references become `envelopeflow:{provider}:{ref}`
     attachment refs (never downloaded).
@@ -185,8 +185,9 @@ is bounded by the same timeout; a stalled body only loses the optional external 
 - Channels: email (`In-Reply-To`, `References`, `Re:` subject, `EmailSubmissionContext` = idempotency key; provider ids that are
   Message-Ids — SMTP, Mailgun — are recorded as thread references), SMS (sender number or messaging service from
   `IEnvelopeFlowSenderDirectory`), WhatsApp (24-hour window capability, templates for `ChannelTemplate`, optional quoted reply),
-  Slack (`ChatMessage.ThreadId` = bare root ts; Teams can use `EnvelopeFlowChatChannel` unthreaded). Retry advice maps to
-  retryable rejections; `Unknown` is never retried. Every channel except Slack sends attachments when the host registers an
+  Slack (`ChatMessage.ThreadId` = bare root ts; Teams can use `EnvelopeFlowChatChannel` unthreaded). Email and SMS retry
+  advice maps to retryable rejections, chat and WhatsApp retry only `rate_limited`; `Unknown` is never retried. Email, SMS,
+  WhatsApp, Telegram and Apple Messages send attachments when the host registers an
   `IChannelAttachmentSource` (see [single-thread-channels.md](single-thread-channels.md#sending-files)).
 - WhatsApp/chat destinations: `RecipientBinding(scope, contactId, IdentityReference("ticketflow-contact", contactId))` plus a
   `tfc1.` destination id encoding (workspace, configuration, conversation). Host binding delegates (for example

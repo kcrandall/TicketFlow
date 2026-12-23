@@ -163,6 +163,16 @@ public sealed class PostgresConversationStoreTests
         var reopened = (await database.Store.GetAsync(scope, created.Id))!;
         Assert.AreEqual(ConversationStatusKind.Open, reopened.Conversation.Status.Kind);
         Assert.IsNull(reopened.Conversation.ResolvedAt);
+        // Resolved by such a worker again after the customer had written: the old time would end the grace period too early.
+        await database.ScalarAsync("UPDATE tf_conversations SET status = 4, resolved_at = now() - interval '2 hours', last_incoming_at = now() - interval '1 hour'");
+        Assert.IsNull((await database.Store.GetAsync(scope, created.Id))!.Conversation.ResolvedAt);
+        // The order agrees with what is read: last activity counts instead of the old time.
+        var thread = new ChannelThreadRef("whatsapp", "+1555");
+        var stale = await ConversationStoreContract.CreateAsync(database.Store, scope, ConversationStoreContract.NewConversation("stale", thread: thread));
+        var other = await ConversationStoreContract.CreateAsync(database.Store, scope, ConversationStoreContract.NewConversation("other", thread: thread));
+        await database.ScalarAsync($"UPDATE tf_conversations SET status = 4, last_outgoing_at = NULL, resolved_at = now() - interval '1 hour', last_activity_at = now() - interval '1 hour' WHERE conversation_id = '{other.Id.Value}'");
+        await database.ScalarAsync($"UPDATE tf_conversations SET status = 4, last_outgoing_at = NULL, resolved_at = now() - interval '9 hours', last_incoming_at = now() - interval '2 hours', last_activity_at = now() WHERE conversation_id = '{stale.Id.Value}'");
+        Assert.AreEqual(stale.Id, (await database.Store.GetThreadAsync(scope, stale.Conversation.Inbox, stale.Conversation.Contact, thread)).Resolved!.Id);
     }
 
     [TestMethod]

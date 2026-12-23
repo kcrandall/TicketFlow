@@ -282,6 +282,61 @@ public sealed class EnvelopeFlowRoundTripTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task SurveyInvitationsFollowTheCustomersWholeThread(bool left)
+    {
+        await using var fixture = await EnvelopeFlowFixture.CreateAsync(options => options.LinkFactory = message => new Uri($"https://support.acme.example/s/{message.Token.Value}"));
+        await SingleThreadScenarios.ConfigureAsync(fixture.Host, new TicketFlow.Workspaces.InboxThreadSettings(lockToSingleConversation: false));
+        Assert.IsInstanceOfType<StoreApplied<StoredSurvey>>((await fixture.Host.Services.GetRequiredService<ISurveyStore>().CreateSurveyAsync(fixture.Host.Scope, new SurveyDefinition(new SurveyId("csat"), "CSAT",
+            SurveyKind.Csat, new SurveyLocale("en"), [new SurveyQuestion(new SurveyLocale("en"), "How did we do?")],
+            new SurveyTriggerPolicy(TimeSpan.Zero, TimeSpan.Zero, TimeSpan.FromDays(7))))).Value);
+        await fixture.Handler.HandleAsync(fixture.Message("whatsapp-meta", "waba-1", "wamid.in1", "+15550001111", "phone-1", "Hola"));
+        var conversation = await fixture.SingleConversationAsync("wa-inbox");
+        Assert.IsInstanceOfType<ConversationApplied>((await fixture.Host.Conversations.ChangeStatusAsync(fixture.Host.Owner, conversation, ConversationStatus.Resolved)).Value);
+        await fixture.Host.DispatchAsync();
+        fixture.Host.Clock.Advance(TimeSpan.FromHours(30));
+        await fixture.Handler.HandleAsync(fixture.Message("whatsapp-meta", "waba-1", "wamid.in2", "+15550001111", "phone-1", "Something else"));
+        if (left)
+        {
+            fixture.Host.Clock.Advance(TimeSpan.FromMinutes(1));
+            ChannelHost.Is<ChannelDepartureRecorded>((await fixture.Host.Services.GetRequiredService<IChannelDepartureIngestor>().RecordAsync(fixture.Host.Worker,
+                new ChannelDeparture(fixture.Host.Scope, new TicketFlow.Workspaces.ChannelKind("whatsapp"), "cfg-wa", "+15550001111", fixture.Host.Clock.GetUtcNow()))).Value);
+        }
+
+        var summary = await fixture.Host.Services.GetRequiredService<ISurveyDispatcher>().DispatchDueAsync(fixture.Host.Scope);
+        Assert.AreEqual(left ? 0 : 1, summary.Sent);
+        if (!left)
+            Assert.IsNull(fixture.WhatsApp.Sent.Single().Request.Message.Template, "Their message in the newer conversation opened the window; no template is configured.");
+    }
+
+    [TestMethod]
+    [DataRow(false, "rate_limited", false, true)]
+    [DataRow(false, "recipient_blocked", true, false)]
+    [DataRow(true, "rate_limited", false, true)]
+    [DataRow(true, "recipient_blocked", true, false)]
+    public async Task OnlyRateLimitsAreRetried(bool whatsApp, string code, bool delay, bool retried)
+    {
+        await using var fixture = await EnvelopeFlowFixture.CreateAsync();
+        await fixture.Handler.HandleAsync(whatsApp ? fixture.Message("whatsapp-meta", "waba-1", "wamid.in1", "+15550001111", "phone-1", "Question")
+            : fixture.Message("slack", "T1", "T1:C1:1700000000.000100", "U-A", "C1", "Question"));
+        var conversation = await fixture.SingleConversationAsync(whatsApp ? "wa-inbox" : "slack-inbox");
+        TimeSpan? after = delay ? TimeSpan.FromSeconds(1) : null;
+        if (whatsApp)
+            fixture.WhatsApp.Results.Enqueue(new global::EnvelopeFlow.WhatsApp.WhatsAppRejected(code, after));
+        else
+            fixture.Chat.Results.Enqueue(new global::EnvelopeFlow.Chat.ChatRejected(code, after));
+        var reply = await fixture.ReplyAsync(conversation);
+        for (var run = 0; run < 3; run++)
+        {
+            await fixture.Host.DispatchAsync();
+            fixture.Host.Clock.Advance(TimeSpan.FromMinutes(2));
+        }
+        Assert.AreEqual(retried ? 2 : 1, whatsApp ? fixture.WhatsApp.Sent.Count : fixture.Chat.Sent.Count);
+        Assert.AreEqual(retried ? MessageDeliveryState.Sent : MessageDeliveryState.Failed, (await fixture.MessagesAsync(conversation)).Single(message => message.Id == reply).Delivery.State);
+    }
+
+    [TestMethod]
     public async Task AlternatingSlackSpeakersKeepOneConversationEach()
     {
         await using var fixture = await EnvelopeFlowFixture.CreateAsync();

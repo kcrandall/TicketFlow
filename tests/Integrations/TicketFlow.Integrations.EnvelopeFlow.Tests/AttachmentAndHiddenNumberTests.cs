@@ -154,19 +154,44 @@ public sealed class AttachmentAndHiddenNumberTests
     [TestMethod]
     public async Task GroupMessagesShareAConversationAndRepliesGoToTheGroup()
     {
+        const string Group = "HBgLMTY1MDU1NTEyMzQVAgARGBI5QTNDQTVCM0Q0Q0Q2RTY3RTcA";
         await using var fixture = await EnvelopeFlowFixture.CreateAsync();
         foreach (var (index, member) in new[] { "+15550001111", "+15550002222" }.Index())
-            await fixture.Handler.HandleAsync(fixture.Message("whatsapp-meta", "waba-1", $"wamid.{index}", member, groupId: "group-abc"));
+            await fixture.Handler.HandleAsync(fixture.Message("whatsapp-meta", "waba-1", $"wamid.{index}", member, groupId: Group));
         var conversation = await fixture.SingleConversationAsync("wa-inbox");
         var messages = await fixture.MessagesAsync(conversation);
         Assert.HasCount(2, messages.Select(message => message.Sender).Distinct());
         await fixture.ReplyAsync(conversation);
         await fixture.Host.DispatchAsync();
-        Assert.AreEqual((EnvelopeFlowIdentityNamespaces.WhatsAppGroup, "group-abc"), (fixture.WhatsApp.Sent.Single().Context.Recipient.Namespace, fixture.WhatsApp.Sent.Single().Context.Recipient.Value));
+        Assert.AreEqual((EnvelopeFlowIdentityNamespaces.WhatsAppGroup, Group), (fixture.WhatsApp.Sent.Single().Context.Recipient.Namespace, fixture.WhatsApp.Sent.Single().Context.Recipient.Value));
+
+        async Task<ContactView> ContactAsync(ContactId id) => ChannelHost.Is<TicketValue<ContactView>>((await fixture.Host.Contacts.GetAsync(fixture.Host.Owner, id)).Value).Value;
+        Assert.AreEqual("WhatsApp group", (await ContactAsync(ChannelHost.Is<ConversationView>((await fixture.Host.Conversations.GetAsync(fixture.Host.Owner, conversation)).Value).Contact)).Profile.DisplayName);
+        var blocked = await ContactAsync(((ContactParty)messages[0].Sender.Value!).Contact);
+        ChannelHost.Is<TicketValue<ContactView>>((await fixture.Host.Contacts.UpdateAsync(fixture.Host.Owner, blocked.Id, blocked.Revision, [new SetContactBlocked(true)])).Value);
+        await fixture.Handler.HandleAsync(fixture.Message("whatsapp-meta", "waba-1", "wamid.blocked", "+15550001111", groupId: Group));
+        await fixture.Handler.HandleAsync(fixture.Message("whatsapp-meta", "waba-1", "wamid.other", "+15550002222", groupId: Group));
+        Assert.HasCount(4, await fixture.MessagesAsync(conversation), "Only the blocked member is silenced.");
 
         await fixture.Handler.HandleAsync(fixture.Message("twilio", "AC1", "SM1", "+15550001111", to: "+19995550000", groupId: "group-x"));
         Assert.IsEmpty(ChannelHost.Is<ConversationListPage>((await fixture.Host.Conversations.ListAsync(fixture.Host.Owner, new ConversationListQuery(inbox: new InboxId("sms-inbox")))).Value).Conversations,
             "An unsupported group is not mistaken for a private chat.");
+    }
+
+    [TestMethod]
+    public async Task ANumbersNewOwnerWhoFirstWritesInAGroupIsNotMergedWithThePreviousOne()
+    {
+        const string number = "+15550001111";
+        await using var fixture = await EnvelopeFlowFixture.CreateAsync();
+        var linker = new TicketFlow.Access.AccessRole(new TicketFlow.Access.RoleId("linker"), "Linker", [ContactPermissions.Update]);
+        await fixture.Host.Services.GetRequiredService<TicketFlow.Access.IAccessRoleStore>().CreateAsync(fixture.Host.Scope, linker);
+        await fixture.Host.GrantAsync(new ApiClientId("channels"), linker);
+        await fixture.Handler.HandleAsync(fixture.Message("whatsapp-meta", "waba-1", "wamid.1", number, userId: "US.1"));
+        var before = await fixture.SingleConversationAsync("wa-inbox");
+        await fixture.Handler.HandleAsync(fixture.Message("whatsapp-meta", "waba-1", "wamid.2", number, userId: "US.2", groupId: "group-1"));
+        await fixture.Handler.HandleAsync(fixture.Message("whatsapp-meta", "waba-1", "wamid.3", number, userId: "US.2"));
+        Assert.HasCount(1, await fixture.MessagesAsync(before));
+        Assert.HasCount(3, ChannelHost.Is<ConversationListPage>((await fixture.Host.Conversations.ListAsync(fixture.Host.Owner, new ConversationListQuery(inbox: new InboxId("wa-inbox")))).Value).Conversations);
     }
 
     [TestMethod]
@@ -178,21 +203,25 @@ public sealed class AttachmentAndHiddenNumberTests
             await definitions.CreateAsync(fixture.Host.Scope, new ConversationAttributeDefinition(key, ConversationAttributeType.Text));
         await fixture.Handler.HandleAsync(fixture.Message("whatsapp-meta", "waba-1", "wamid.1", "+15550001111", entry: new("billing", "vip")));
         var view = ChannelHost.Is<ConversationView>((await fixture.Host.Conversations.GetAsync(fixture.Host.Owner, await fixture.SingleConversationAsync("wa-inbox"))).Value);
-        CollectionAssert.AreEqual(new[] { "vip", "billing" }, view.Attributes.Select(attribute => ((ConversationTextValue)attribute.Value!.Value.Value!).Value).ToArray());
+        string? Value(string key) => (view.Attributes.Single(attribute => attribute.Key == key).Value!.Value.Value as ConversationTextValue)?.Value;
+        Assert.AreEqual("billing", Value("channel_intent"));
+        Assert.AreEqual("vip", Value("channel_group"));
     }
 
-    private sealed class SendingWhatsApp(bool quotes = true, bool names = true) : IWhatsAppTransport
+    private sealed class SendingWhatsApp(bool quotes = true, bool names = true, bool captions = true) : IWhatsAppTransport
     {
         public List<WhatsAppMessage> Sent { get; } = [];
         public void Validate(WhatsAppSendRequest request)
         {
             request.Validate();
-            if (!quotes && request.Message.ReplyToMessageId is not null || !names && request.Message.Media?.FileName is not null)
+            if (!quotes && request.Message.ReplyToMessageId is not null || !names && request.Message.Media?.FileName is not null
+                || !captions && request.Message.Media is { Caption: not null, Kind: not WhatsAppMediaKind.Image })
                 throw new ArgumentException("Not supported by this provider.", nameof(request));
         }
 
         public Task<WhatsAppSubmissionResult> SendAsync(WhatsAppSendRequest request, CancellationToken cancellationToken = default)
         {
+            Validate(request);
             Sent.Add(request.Message);
             return Task.FromResult<WhatsAppSubmissionResult>(new WhatsAppAccepted("wamid.out"));
         }
@@ -237,6 +266,47 @@ public sealed class AttachmentAndHiddenNumberTests
     }
 
     [TestMethod]
+    [DataRow("image/png", "Look", null)]
+    [DataRow("application/pdf", "", null)]
+    [DataRow("application/pdf", "Invoice", "caption-unsupported")]
+    [DataRow("video/mp4", "Look", "caption-unsupported")]
+    public async Task ATextTheProviderCannotSendWithTheFileIsReportedNotDropped(string mediaType, string body, string? code)
+    {
+        var transport = new SendingWhatsApp(quotes: false, names: false, captions: false);
+        var channel = new EnvelopeFlowWhatsAppChannel(transport, Options.Create(new EnvelopeFlowIntegrationOptions { QuoteWhatsAppReplies = true }), new Source(_ => new Uri("https://files.example/a")));
+        var result = await channel.SendAsync(Whats(mediaType, body, thread: new ChannelThreadContext(null, "wamid.in", [], null)));
+        Assert.AreEqual(code, (result.Value as ChannelSendRejected)?.Code);
+        Assert.HasCount(code is null ? 1 : 0, transport.Sent);
+    }
+
+    private sealed class Refusing : IWhatsAppTransport, IChatTransport
+    {
+        public int Sent { get; private set; }
+        public void Validate(WhatsAppSendRequest request) => throw new ArgumentException("Refused.", nameof(request));
+        public void Validate(ChatSendRequest request) => throw new ArgumentException("Refused.", nameof(request));
+        public Task<WhatsAppSubmissionResult> SendAsync(WhatsAppSendRequest request, CancellationToken cancellationToken = default) => throw new InvalidOperationException($"Sent {++Sent}.");
+        public Task<ChatSubmissionResult> SendAsync(ChatSendRequest request, CancellationToken cancellationToken = default) => throw new InvalidOperationException($"Sent {++Sent}.");
+    }
+
+    [TestMethod]
+    public async Task ShapesTheProviderRefusesFailOnceWithoutBeingSent()
+    {
+        var transport = new Refusing();
+        var source = new Source(_ => new Uri("https://files.example/a"));
+        var capabilities = new ChannelCapabilities(ChannelFeatures.SingleThread | ChannelFeatures.Attachments, maximumAttachments: 1, maximumBodyLength: 4000);
+        foreach (var result in new[]
+        {
+            await new EnvelopeFlowWhatsAppChannel(transport, Options.Create(new EnvelopeFlowIntegrationOptions()), source).SendAsync(Whats("application/pdf", "Invoice", "a.pdf")),
+            await new EnvelopeFlowChatChannel(transport, EnvelopeFlowChannelKinds.Telegram, capabilities, "telegram", source).SendAsync(Message("telegram", ContactIdentityKind.ExternalUser, "42", File("a.txt"))),
+        })
+        {
+            var refused = ChannelHost.Is<ChannelSendRejected>(result.Value);
+            Assert.AreEqual(("invalid-message", false), (refused.Code, refused.Retryable));
+        }
+        Assert.AreEqual(0, transport.Sent);
+    }
+
+    [TestMethod]
     public async Task MessengersSendFilesOnlyWithASource()
     {
         var telegram = new FakeChatTransport();
@@ -250,13 +320,15 @@ public sealed class AttachmentAndHiddenNumberTests
 
         await using (var without = Build(telegram, source: false))
             Assert.IsTrue(without.GetServices<ITicketChannel>().All(channel => channel.Capabilities.MaximumAttachments == 0));
+        await using (var slack = new ServiceCollection().AddSingleton<IChatTransport, FakeChatTransport>().AddSingleton<IChannelAttachmentSource>(new Source()).AddTicketFlow().AddEnvelopeFlowSlackChannel().Services.BuildServiceProvider())
+            Assert.AreEqual(0, slack.GetRequiredService<ITicketChannel>().Capabilities.MaximumAttachments);
         await using var with = Build(telegram, source: true);
         CollectionAssert.AreEquivalent(new[] { (1, 1024), (10, 4000) }, with.GetServices<ITicketChannel>().Select(channel => (channel.Capabilities.MaximumAttachments, channel.Capabilities.MaximumCaptionLength)).ToArray());
 
         var capabilities = new ChannelCapabilities(ChannelFeatures.SingleThread | ChannelFeatures.Attachments, maximumAttachments: 2, maximumBodyLength: 4000);
         Assert.ThrowsExactly<ArgumentException>(() => new EnvelopeFlowChatChannel(telegram, EnvelopeFlowChannelKinds.Telegram, capabilities));
-        var chat = new EnvelopeFlowChatChannel(telegram, EnvelopeFlowChannelKinds.Telegram, capabilities, "telegram", new Source(attachment => new Uri("https://files.example/" + attachment.FileName)));
-        ChannelHost.Is<ChannelSendAccepted>((await chat.SendAsync(Message("telegram", ContactIdentityKind.ExternalUser, "42", File("a.txt"), File("b.txt")))).Value);
+        var chat = new EnvelopeFlowChatChannel(telegram, new ChannelKind("custom"), capabilities, "custom", new Source(attachment => new Uri("https://files.example/" + attachment.FileName)));
+        ChannelHost.Is<ChannelSendAccepted>((await chat.SendAsync(Message("custom", ContactIdentityKind.ExternalUser, "42", File("a.txt"), File("b.txt")))).Value);
         CollectionAssert.AreEqual(new[] { "https://files.example/a.txt", "https://files.example/b.txt" }, telegram.Sent.Single().Message.Attachments!.Select(file => file.Link.AbsoluteUri).ToArray());
     }
 

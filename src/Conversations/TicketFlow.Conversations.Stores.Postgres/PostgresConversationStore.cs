@@ -237,7 +237,8 @@ public sealed partial class PostgresConversationStore : IConversationStore, ICon
         (SELECT {ConversationColumns} FROM tf_conversations c WHERE {ThreadMatch} AND c.status < 4 {ActiveThreadOrder})
         UNION ALL
         (SELECT {ConversationColumns} FROM tf_conversations c WHERE {ThreadMatch} AND c.status = 4
-         ORDER BY COALESCE(c.resolved_at, c.last_activity_at) DESC, c.conversation_id DESC LIMIT 1)
+         ORDER BY GREATEST(CASE WHEN c.last_incoming_at > c.resolved_at THEN c.last_activity_at ELSE COALESCE(c.resolved_at, c.last_activity_at) END, c.last_outgoing_at) DESC,
+             c.conversation_id DESC LIMIT 1)
         """;
 
     private const string ActiveThreadSql = $"SELECT c.conversation_id, c.revision FROM tf_conversations c WHERE {ThreadMatch} AND c.status < 4 {ActiveThreadOrder}";
@@ -454,8 +455,10 @@ public sealed partial class PostgresConversationStore : IConversationStore, ICon
                 reader.NullableInstant(19),
                 reader.GetInt64(20),
                 ConversationJsonCodec.DeserializeRedirects(reader.GetString(21)),
-                // Workers of the previous version reopen conversations without clearing this column.
-                (ConversationStatusKind)reader.GetInt16(4) is ConversationStatusKind.Resolved or ConversationStatusKind.Closed ? reader.NullableInstant(23) : null);
+                // Workers of the previous version reopen and resolve conversations without updating this column. A customer message always reopens,
+                // so a time before the last one belongs to an earlier resolution.
+                (ConversationStatusKind)reader.GetInt16(4) is ConversationStatusKind.Resolved or ConversationStatusKind.Closed
+                    && reader.NullableInstant(23) is { } resolvedAt && !(reader.NullableInstant(18) > resolvedAt) ? resolvedAt : null);
             return new StoredConversation(scope, conversation, reader.GetInt64(22));
         }
         catch (Exception error) when (error is ArgumentException or FormatException or InvalidCastException or InvalidOperationException)

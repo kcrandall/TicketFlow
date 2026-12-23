@@ -60,7 +60,7 @@ internal static class ConversationEndpoints
         group.MapGet("/conversations/{conversationId}/timeline", async (TicketFlowActor actor, string conversationId, long? after, int? limit, [FromServices] IConversationService service, HttpContext http) =>
             await service.ReadTimelineAsync(actor.Principal, new ConversationId(conversationId), after ?? 0, limit ?? 50, http.RequestAborted) switch
             {
-                TimelinePage page => TicketFlowHttp.Ok(http, new TimelinePageResponse(page.Conversation.Value, [.. page.Events.Select(Dto)], page.NextAfterSequence, page.NotesIncluded)),
+                TimelinePage page => TicketFlowHttp.Ok(http, new TimelinePageResponse(page.Conversation.Value, await TimelineAsync(actor.Principal, service, page, http.RequestAborted), page.NextAfterSequence, page.NotesIncluded)),
                 ConversationNotFound => TicketFlowHttp.NotFound(),
                 ConversationRefused refused => Refused(http, refused),
             }).WithName("ReadTimeline").Produces<TimelinePageResponse>();
@@ -249,6 +249,28 @@ internal static class ConversationEndpoints
         view.LastSequence,
         Attributes.Masked(view.MaskedFields),
         view.ResolvedAt);
+
+    /// <summary>A split link names the other conversation only to callers who may read it.</summary>
+    private static async Task<IReadOnlyList<TimelineEventResponse>> TimelineAsync(PrincipalRef actor, IConversationService service, TimelinePage page, CancellationToken cancellationToken)
+    {
+        var events = new List<TimelineEventResponse>(page.Events.Count);
+        var readable = new Dictionary<string, bool>(StringComparer.Ordinal);
+        foreach (var view in page.Events)
+        {
+            var dto = Dto(view);
+            if (view.Event.Event.Value is ExtensionEvent { Kind: IConversationSplitService.TimelineKind } && dto.Extension is { } extension)
+            {
+                var to = extension.Payload.TryGetProperty("to", out var other);
+                var id = to || extension.Payload.TryGetProperty("from", out other) ? other.GetString() : null;
+                if (id is not null && !readable.ContainsKey(id))
+                    readable[id] = await service.GetAsync(actor, new ConversationId(id), cancellationToken) is ConversationView;
+                if (id is null || !readable[id])
+                    dto = dto with { Extension = extension with { Payload = Json.Parse(to ? """{"to":null}""" : """{"from":null}""") } };
+            }
+            events.Add(dto);
+        }
+        return events;
+    }
 
     internal static TimelineEventResponse Dto(TimelineEventView view)
     {

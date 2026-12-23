@@ -212,7 +212,8 @@ public sealed class EnvelopeFlowWhatsAppChannel : IEnvelopeFlowChannel
             return rejection;
         WhatsAppSendRequest request;
         // Quotes only exist at the provider that issued the id: Twilio and Bird refuse Meta's, for example after an inbox switched provider.
-        var quote = message.Template is null && options.QuoteWhatsAppReplies && message.Thread.InReplyTo is { } quoted && quoted.StartsWith("wamid.", StringComparison.Ordinal) ? quoted : null;
+        var quote = message.Template is null && options.QuoteWhatsAppReplies && message.Thread.InReplyTo is { } quoted
+            && (quoted.StartsWith("wamid.", StringComparison.Ordinal) || quoted.StartsWith("wam_", StringComparison.Ordinal)) ? quoted : null;
         try
         {
             var content = message.Template is { } template
@@ -232,8 +233,10 @@ public sealed class EnvelopeFlowWhatsAppChannel : IEnvelopeFlowChannel
             for (var i = 0; i < simpler.Length && !accepted; i++)
                 if (simpler[i] != content)
                     accepted = Accepts(transport, request = request with { Message = simpler[i] });
+            // Text is never dropped: Twilio takes it only with images.
             if (!accepted)
-                return new ChannelSendRejected("invalid-message", retryable: false);
+                return new ChannelSendRejected(content.Media is { Caption: not null } media && Accepts(transport, request with { Message = new WhatsAppMessage() { Media = WithoutName(media)! with { Caption = null } } })
+                    ? "caption-unsupported" : "invalid-message", retryable: false);
         }
         catch (ArgumentException)
         {
@@ -243,7 +246,7 @@ public sealed class EnvelopeFlowWhatsAppChannel : IEnvelopeFlowChannel
         return result switch
         {
             WhatsAppAccepted submitted => new ChannelSendAccepted(submitted.ProviderMessageId),
-            WhatsAppRejected rejected => new ChannelSendRejected(ChannelText.FailureCode(rejected.FailureCode, "rejected"), rejected.RetryAfter is not null,
+            WhatsAppRejected rejected => new ChannelSendRejected(ChannelText.FailureCode(rejected.FailureCode, "rejected"), EnvelopeFlowFailures.IsRateLimit(rejected.FailureCode),
                 EnvelopeFlowEmailChannel.Clamp(rejected.RetryAfter)),
             WhatsAppUnknown => new ChannelSendUnknown(),
             null => new ChannelSendUnknown(),
@@ -358,7 +361,7 @@ public sealed partial class EnvelopeFlowChatChannel : IEnvelopeFlowChannel
         return result switch
         {
             ChatAccepted accepted => new ChannelSendAccepted(accepted.ProviderMessageId),
-            ChatRejected rejected => new ChannelSendRejected(ChannelText.FailureCode(rejected.FailureCode, "rejected"), rejected.RetryAfter is not null,
+            ChatRejected rejected => new ChannelSendRejected(ChannelText.FailureCode(rejected.FailureCode, "rejected"), EnvelopeFlowFailures.IsRateLimit(rejected.FailureCode),
                 EnvelopeFlowEmailChannel.Clamp(rejected.RetryAfter)),
             ChatUnknown => new ChannelSendUnknown(),
             null => new ChannelSendUnknown(),

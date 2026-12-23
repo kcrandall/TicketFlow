@@ -128,8 +128,15 @@ def nuspec(archive):
     return metadata
 
 
+def envelopeflow_version(path=ROOT / "Directory.Packages.props"):
+    pinned = ET.parse(path).findtext("PropertyGroup/EnvelopeFlowVersion")
+    require(pinned, "EnvelopeFlowVersion is not pinned in Directory.Packages.props.")
+    return pinned
+
+
 def validate_packages(directory, version):
     validate_version(version)
+    envelopeflow = envelopeflow_version()
     directory = directory.resolve()
     entries = read_projects()
     expected = {f"{package_id}.{version}.{extension}" for package_id, _ in entries for extension in ("nupkg", "snupkg")}
@@ -162,6 +169,9 @@ def validate_packages(directory, version):
                     if dependency.attrib.get("id") in internal_ids:
                         require(dependency.attrib.get("version") in (version, f"[{version}, )", f"[{version}]"),
                                 f"Internal dependency version differs: {path.name}: {dependency.attrib}")
+                    elif dependency.attrib.get("id", "").startswith("EnvelopeFlow."):
+                        require(dependency.attrib.get("version") in (envelopeflow, f"[{envelopeflow}, )", f"[{envelopeflow}]"),
+                                f"EnvelopeFlow dependency differs from the pinned version: {path.name}: {dependency.attrib}")
     print(f"Validated contents and metadata for {len(entries)} packages and symbols at {version}.")
 
 

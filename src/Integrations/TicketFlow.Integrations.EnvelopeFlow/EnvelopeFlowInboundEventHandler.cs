@@ -85,6 +85,14 @@ public sealed partial class EnvelopeFlowInboundEventHandler : IInboundEventHandl
             endpoint = await FindEndpointAsync(inboundEvent, kind, inboundEvent.From, includeAccountFallback: false, cancellationToken).ConfigureAwait(false)
                 ?? await FindEndpointAsync(inboundEvent, kind, inboundEvent.To, includeAccountFallback: true, cancellationToken).ConfigureAwait(false);
         }
+        IReadOnlyList<StoredChannelEndpoint> others = [];
+        // Bird does not name the sending number in receipts of group replies, so the message itself has to tell which endpoint of the account sent it.
+        if (inboundEvent is { Kind: InboundEventKind.DeliveryReceipt, Provider: EnvelopeFlowProviderNames.WhatsAppBird, From: null, To: { } to } && to.StartsWith("wag_", StringComparison.Ordinal))
+        {
+            others = await endpoints.ListByAddressPrefixAsync(EnvelopeFlowScopes.ToPartition(inboundEvent.Scope), kind,
+                EnvelopeFlowEndpointAddresses.Account(inboundEvent.Provider, inboundEvent.ProviderAccountId) + ":", IChannelEndpointStore.MaximumPrefixMatches, cancellationToken).ConfigureAwait(false);
+            endpoint ??= others.Count == 0 ? null : others[^1];
+        }
         if (endpoint is null)
         {
             LogNoMatchingEndpoint(logger, inboundEvent.Kind);
@@ -97,7 +105,7 @@ public sealed partial class EnvelopeFlowInboundEventHandler : IInboundEventHandl
                 await MessageAsync(actor, endpoint, kind, inboundEvent, cancellationToken).ConfigureAwait(false);
                 break;
             case InboundEventKind.DeliveryReceipt:
-                await ReceiptAsync(actor, endpoint, kind, inboundEvent, cancellationToken).ConfigureAwait(false);
+                await ReceiptAsync(actor, endpoint, others, kind, inboundEvent, cancellationToken).ConfigureAwait(false);
                 break;
             case InboundEventKind.Feedback:
                 await DepartureAsync(actor, endpoint, kind, inboundEvent, cancellationToken).ConfigureAwait(false);
@@ -240,7 +248,8 @@ public sealed partial class EnvelopeFlowInboundEventHandler : IInboundEventHandl
             bodyText: bodyText, attachments: attachments, externalThreadId: thread, inReplyTo: inReplyTo,
             subject: subject, senderDisplayName: SanitizeSingleLine(inboundEvent.FromName, InboundChannelMessage.MaximumDisplayNameLength))
         {
-            ThreadFollowsContact = kind == EnvelopeFlowChannelKinds.WhatsApp && group is null,
+            ThreadFollowsContact = kind == EnvelopeFlowChannelKinds.WhatsApp,
+            CustomerNamespace = kind == EnvelopeFlowChannelKinds.WhatsApp ? EnvelopeFlowIdentityNamespaces.WhatsAppUser : null,
             AlternateSenders = alternates,
             Group = group,
             EntryPoint = EntryPoint(inboundEvent.EntryPoint),
@@ -261,7 +270,7 @@ public sealed partial class EnvelopeFlowInboundEventHandler : IInboundEventHandl
     /// <summary>Providers whose callbacks carry no time (Twilio) report the Unix epoch; taken literally it would close every reply window.</summary>
     private DateTimeOffset ObservedAt(InboundEvent inboundEvent) => inboundEvent.ObservedAt == DateTimeOffset.UnixEpoch ? time.GetUtcNow() : inboundEvent.ObservedAt;
 
-    private async Task ReceiptAsync(Core.PrincipalRef actor, StoredChannelEndpoint endpoint, ChannelKind kind, InboundEvent inboundEvent, CancellationToken cancellationToken)
+    private async Task ReceiptAsync(Core.PrincipalRef actor, StoredChannelEndpoint endpoint, IReadOnlyList<StoredChannelEndpoint> candidates, ChannelKind kind, InboundEvent inboundEvent, CancellationToken cancellationToken)
     {
         ChannelDeliveryState state;
         string? code = null;
@@ -286,8 +295,17 @@ public sealed partial class EnvelopeFlowInboundEventHandler : IInboundEventHandl
             default:
                 return;
         }
-        var report = new ChannelDeliveryReport(endpoint.Scope, kind, endpoint.Endpoint.ConfigurationId, inboundEvent.ProviderMessageId, state, inboundEvent.ObservedAt, code);
-        switch (await deliveries.ReportAsync(actor, report, cancellationToken).ConfigureAwait(false))
+        ChannelDeliveryReport Report(StoredChannelEndpoint target) => new(target.Scope, kind, target.Endpoint.ConfigurationId, inboundEvent.ProviderMessageId, state, inboundEvent.ObservedAt, code);
+        DeliveryReportResult? result = null;
+        foreach (var candidate in candidates)
+        {
+            var found = await deliveries.ReportAsync(workers.Resolve(candidate.Scope), Report(candidate), cancellationToken).ConfigureAwait(false);
+            if (found is DeliveryReportRejected { Reason: DeliveryReportRejection.MessageNotFound or DeliveryReportRejection.EndpointNotFound })
+                continue;
+            result = found;
+            break;
+        }
+        switch (result ?? await deliveries.ReportAsync(actor, Report(endpoint), cancellationToken).ConfigureAwait(false))
         {
             case DeliveryReportApplied:
                 return;

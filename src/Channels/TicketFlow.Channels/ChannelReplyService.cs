@@ -76,7 +76,7 @@ public sealed class ChannelReplyService : IChannelReplyService
             if (attachments > 0 && bodyLength > channel.Capabilities.MaximumCaptionLength)
                 return ConversationRefused.Invalid($"The channel accepts at most {channel.Capabilities.MaximumCaptionLength} characters with an attachment.");
         }
-        if (IsSingleThread(kind, channel) && await SupersededAsync(actor, stored, cancellationToken).ConfigureAwait(false) is { } superseded)
+        if (IsSingleThread(kind, channel) && await SupersededAsync(actor, stored, kind, cancellationToken).ConfigureAwait(false) is { } superseded)
             return superseded;
         if (stored.Conversation.Status.Kind == ConversationStatusKind.Closed)
             return ConversationRefused.Closed;
@@ -103,12 +103,19 @@ public sealed class ChannelReplyService : IChannelReplyService
         kind.IsInitialized && (options?.IsSingleThread(registry, kind) ?? channel?.Capabilities.Has(ChannelFeatures.SingleThread) == true);
 
     /// <summary>A resolved or closed conversation whose customer already continues in another one; its identifier needs <c>conversation:read</c>.</summary>
-    private async Task<ConversationSuperseded?> SupersededAsync(PrincipalRef actor, StoredConversation stored, CancellationToken cancellationToken)
+    private async Task<ConversationSuperseded?> SupersededAsync(PrincipalRef actor, StoredConversation stored, ChannelKind kind, CancellationToken cancellationToken)
     {
         var conversation = stored.Conversation;
-        if (conversation.Status.Kind is not (ConversationStatusKind.Resolved or ConversationStatusKind.Closed) || conversation.ChannelThread is not { } thread)
+        if (conversation.Status.Kind is not (ConversationStatusKind.Resolved or ConversationStatusKind.Closed))
             return null;
-        if ((await conversationStore.GetThreadAsync(stored.Scope, conversation.Inbox, conversation.Contact, thread, cancellationToken).ConfigureAwait(false)).Active is not { } active)
+        var thread = conversation.ChannelThread;
+        if (thread is null && await states.GetAsync(stored.Scope, stored.Id, cancellationToken).ConfigureAwait(false) is { State.ExternalThreadId: { } used })
+            thread = new ChannelThreadRef(kind.Value, used);
+        if (thread is null)
+            return null;
+        var snapshot = await conversationStore.GetThreadAsync(stored.Scope, conversation.Inbox, conversation.Contact, thread, cancellationToken).ConfigureAwait(false);
+        // The customer has to have moved on: one an agent merely started elsewhere does not end this one.
+        if ((await UnthreadedConversations.AddAsync(conversationStore, states, stored.Scope, conversation.Inbox, conversation.Contact, thread, snapshot, unanswered: false, cancellationToken).ConfigureAwait(false)).Active is not { } active)
             return null;
         return new(await evaluator.PermittedAsync(actor, ConversationPermissions.Read, ConversationAccess.Resource(active), cancellationToken).ConfigureAwait(false) ? active.Id : null);
     }

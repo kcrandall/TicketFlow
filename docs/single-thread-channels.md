@@ -17,11 +17,14 @@ A message goes to the first match, always within the same inbox and contact:
 
 1. The conversation of the message the customer quoted, if it is active or may be reopened.
 2. The active conversation an agent last wrote in or started.
-3. The last resolved conversation, if it may be reopened.
+3. The conversation resolved, or last answered by an agent, most recently, if it may be reopened.
 4. A new conversation.
 
+A conversation an agent started for the contact takes part too, so the customer's answer reaches it. The first of the customer's
+numbers to answer keeps it. It is not listed in the thread's history.
+
 Closed conversations never reopen. Messages arriving at the same time start only one conversation, also across servers. A carried
-team or assignee that is no longer valid is dropped instead of refusing the message.
+team that no longer exists is dropped instead of refusing the message.
 
 Agents can also:
 
@@ -29,6 +32,9 @@ Agents can also:
 - **Split** a new topic into its own conversation. This needs `conversation:reply` on the source and `conversation:create`; the
   built-in Agent role has both. The customer's next message goes to the new conversation, until an agent replies from the old one.
 - **Not reply from a finished conversation** when the thread continued in a newer one. The console links to the newer one.
+
+Replies from automation rules and macros follow the same rules as an agent's: a refused reply is not recorded, and a macro stops there. A
+rule continues with its next action, as after any refusal, so do not let a rule resolve a conversation on the strength of its reply.
 
 When a customer blocks the bot or closes the chat, replies are refused (`customer-left`) until they write again.
 
@@ -39,6 +45,12 @@ WhatsApp then names the customer by an identifier such as `US.134912086553027419
 the contact, so the conversation continues when one of them disappears. Give the worker principal `contact:update` for this; without
 it, messages are still recorded, but a customer who later hides their number starts as a new contact. Two phone numbers of one contact
 stay two chats.
+
+When a known number arrives with a different identifier, it has a new owner. They get their own contact and conversation, and replies go
+to the identifier. If the previous owner is blocked, the number stays blocked; unblock the contact to let the new owner through. The number
+stays on the previous contact, and messages that carry only the number, such as SMS, still lead there until an agent removes it.
+Identifiers also differ between Meta business portfolios, so only an inbox where the contact already has a conversation treats a
+different one as a change.
 
 ### Groups
 
@@ -85,9 +97,8 @@ HTTP: `lockToSingleConversation`, `resolvedGraceSeconds` and `carryOver` on inbo
 | Apple Messages | `apple-messages-bird` | `EnvelopeFlow.Providers.Chat.AppleMessages.Bird` | `apple-messages-bird:{workspace id}:{abz_ id}` |
 
 > The Twilio, Bird and Telegram packages and `MetaWhatsAppWebhook` are in the EnvelopeFlow repository but not yet published to NuGet.
-> The adapter itself needs only the published abstractions.
->
-> Set `EnvelopeFlowVersion` in `Directory.Packages.props` to the release that contains them.
+> The adapter needs that release too; set `EnvelopeFlowVersion` in `Directory.Packages.props` to it once it
+> is published. Until then the property holds an older version that does not build.
 
 The provider in an inbox's endpoint address chooses the transport, so different inboxes can use different providers. To switch, change
 the address: contacts and conversations stay, because every WhatsApp provider reports the same phone number. To choose another way,
@@ -142,7 +153,8 @@ template.
 
 - Set `WhatsAppMaximumBodyLength` to 1600 if any WhatsApp inbox uses Twilio.
 - Files: email up to 10 MiB per reply (`MaximumEmailAttachmentBytes`), SMS up to 10 links when the provider supports MMS.
-  WhatsApp and Telegram take one file with up to 1024 characters of text, Apple Messages up to 10 files. Slack takes none.
+  WhatsApp and Telegram take one file with up to 1024 characters of text, Apple Messages up to 10 files. Slack and Teams
+  take none. Twilio sends text only with JPEG and PNG images; with another file the reply fails as `caption-unsupported`, so send them separately.
 - Providers refuse files over their own type and size limits; the reply then shows as failed.
 - Incoming media appears as an attachment reference when the provider gives one, otherwise as `[Attachment]` (`MediaPlaceholder`).
 - Intent and group apply only to new conversations, not to one that continues.
@@ -154,7 +166,7 @@ template.
 MCP. Use a custom role to withhold it. Starting a conversation with an initial customer message now also needs `conversation:ingest`, which
 agents lack. Someone who assigns the Agent role must hold `conversation:create` too.
 
-The adapter needs EnvelopeFlow `0.1.0-alpha.8.1`, whose submission results are unions: custom transports return `EmailAccepted`,
+The adapter needs the EnvelopeFlow release after `0.1.0-alpha.8.1`. Submission results are unions since that version: custom transports return `EmailAccepted`,
 `SmsRejected` and so on instead of a result with a status.
 
 Run the Workspaces (5), Conversations (5) and Channels (6) migrations before starting new workers. Existing inboxes behave as before.

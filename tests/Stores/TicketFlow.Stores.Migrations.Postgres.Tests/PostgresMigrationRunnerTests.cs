@@ -43,6 +43,33 @@ public sealed class PostgresMigrationRunnerTests
     }
 
     [TestMethod]
+    [DataRow("SELECT 1;\nSELECT 2;")]
+    [DataRow("SELECT 1;\r\nSELECT 2;")]
+    public void ChecksumIsTheLineFeedFormOnEveryCheckout(string sql) =>
+        Assert.AreEqual("a00e984d1ae085287263982ddee727da7febcab0d2a8c99232133aaa6c484335", new PostgresMigration(1, "one", sql).Checksum, StringComparer.Ordinal);
+
+    [TestMethod]
+    [DataRow("\n")]
+    [DataRow("\r\n")]
+    public async Task JournalWrittenByAnOlderWindowsBuildRemainsValid(string newline)
+    {
+        const string Step = "CREATE TABLE line_endings (\n    id integer PRIMARY KEY);";
+        await using var database = await PostgresTestDatabase.CreateAsync("tf_migrations_test_");
+        var runner = new PostgresMigrationRunner(database.First, new("line-endings", [new(1, "one", Step.ReplaceLineEndings(newline))]));
+        await runner.ApplyAsync();
+        var legacy = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes("1\none\n" + Step.ReplaceLineEndings("\r\n"))));
+        await using (var command = database.First.CreateCommand("UPDATE tf_store_migrations SET checksum=$1 WHERE component='line-endings'"))
+        {
+            command.Parameters.AddWithValue(legacy);
+            Assert.AreEqual(1, await command.ExecuteNonQueryAsync());
+        }
+
+        Assert.AreEqual(1, (await runner.ApplyAsync()).CurrentVersion);
+        var edited = new PostgresMigrationRunner(database.First, new("line-endings", [new(1, "one", Step + " -- edited")]));
+        Assert.AreEqual(MigrationProtocolFailure.ChecksumMismatch, (await Assert.ThrowsExactlyAsync<MigrationProtocolException>(() => edited.InspectAsync())).Reason);
+    }
+
+    [TestMethod]
     public async Task FailedStepsRollBackTogether()
     {
         await using var database = await PostgresTestDatabase.CreateAsync("tf_migrations_test_");

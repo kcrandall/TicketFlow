@@ -76,7 +76,7 @@ public sealed record ConversationThreadFence(ConversationId? ExpectedActive);
 /// <summary>
 /// The conversations of one contact on one channel thread that a new message can join. <see cref="Active"/> is the open, pending or
 /// snoozed one where an agent spoke last (creation counts as speaking), so an answer returns to the agent who asked.
-/// <see cref="Resolved"/> is the most recently resolved one. Closed conversations are never returned.
+/// <see cref="Resolved"/> is the one resolved, or last answered by an agent, most recently. Closed conversations are never returned.
 /// </summary>
 public sealed record ConversationThreadSnapshot(StoredConversation? Active, StoredConversation? Resolved);
 
@@ -326,7 +326,7 @@ public interface IConversationStore
 
     /// <summary>
     /// What a new message from <paramref name="contact"/> on <paramref name="thread"/> can join. Active is ordered by the later of
-    /// creation and last outgoing message, Resolved by resolution time (last activity when unknown); ties by identifier, all descending.
+    /// creation and last outgoing message, Resolved by the later of resolution (last activity when unknown) and last outgoing message; ties by identifier, all descending.
     /// </summary>
     Task<ConversationThreadSnapshot> GetThreadAsync(TicketScope scope, InboxId inbox, ContactId contact, ChannelThreadRef thread, CancellationToken cancellationToken = default);
 

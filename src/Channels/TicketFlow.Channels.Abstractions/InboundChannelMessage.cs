@@ -171,6 +171,12 @@ public sealed record InboundChannelMessage
     /// </summary>
     public bool ThreadFollowsContact { get; init; }
 
+    /// <summary>
+    /// The namespace of the identifiers this channel gives single customers. With <see cref="ThreadFollowsContact"/>, a customer then
+    /// never continues a thread last used by another kind of external user, such as a group. <see langword="null"/> does not check.
+    /// </summary>
+    public string? CustomerNamespace { get; init; }
+
     /// <summary>The same message on another thread key.</summary>
     public InboundChannelMessage WithExternalThreadId(string externalThreadId) =>
         this with { ExternalThreadId = ChannelText.RequireText(externalThreadId, ChannelThreadRef.MaximumThreadIdLength, nameof(externalThreadId)) };

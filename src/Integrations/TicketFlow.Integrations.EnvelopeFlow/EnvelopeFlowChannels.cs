@@ -236,7 +236,7 @@ public sealed class EnvelopeFlowWhatsAppChannel : IEnvelopeFlowChannel
         return result switch
         {
             WhatsAppAccepted accepted => new ChannelSendAccepted(accepted.ProviderMessageId),
-            WhatsAppRejected rejected => new ChannelSendRejected(ChannelText.FailureCode(rejected.FailureCode, "rejected"), rejected.RetryAfter is not null,
+            WhatsAppRejected rejected => new ChannelSendRejected(ChannelText.FailureCode(rejected.FailureCode, "rejected"), EnvelopeFlowFailures.IsRateLimit(rejected.FailureCode),
                 EnvelopeFlowEmailChannel.Clamp(rejected.RetryAfter)),
             WhatsAppUnknown => new ChannelSendUnknown(),
             null => new ChannelSendUnknown(),
@@ -323,7 +323,7 @@ public sealed partial class EnvelopeFlowChatChannel : IEnvelopeFlowChannel
         return result switch
         {
             ChatAccepted accepted => new ChannelSendAccepted(accepted.ProviderMessageId),
-            ChatRejected rejected => new ChannelSendRejected(ChannelText.FailureCode(rejected.FailureCode, "rejected"), rejected.RetryAfter is not null,
+            ChatRejected rejected => new ChannelSendRejected(ChannelText.FailureCode(rejected.FailureCode, "rejected"), EnvelopeFlowFailures.IsRateLimit(rejected.FailureCode),
                 EnvelopeFlowEmailChannel.Clamp(rejected.RetryAfter)),
             ChatUnknown => new ChannelSendUnknown(),
             null => new ChannelSendUnknown(),

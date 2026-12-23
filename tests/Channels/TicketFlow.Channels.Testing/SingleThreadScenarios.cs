@@ -23,11 +23,11 @@ public static class SingleThreadScenarios
     private static ChannelSenderEvidence User(string id = UserId) => new(ContactIdentityKind.ExternalUser, id, verified: true, "whatsapp-user");
 
     private static async Task<InboundResult> SendAsync(ChannelHost host, string id, ChannelSenderEvidence sender, ChannelSenderEvidence? alternate = null, ChannelGroup? group = null, ChannelEntryPoint? entry = null,
-        string? name = null) =>
+        string? name = null, ChannelSenderEvidence? second = null) =>
         await host.Pipeline.ReceiveAsync(host.Worker, new InboundChannelMessage(host.Scope, new ChannelKind("whatsapp"), "cfg-wa", id, sender, host.Clock.GetUtcNow(), bodyText: "Hi " + id,
             externalThreadId: group?.Identity.Value ?? sender.Value, senderDisplayName: name)
         {
-            AlternateSenders = alternate is null ? [] : [alternate], Group = group, EntryPoint = entry, ThreadFollowsContact = true,
+            AlternateSenders = [.. new[] { alternate, second }.OfType<ChannelSenderEvidence>()], Group = group, EntryPoint = entry, ThreadFollowsContact = true, CustomerNamespace = "whatsapp-user",
         });
 
     private static async Task<InboundRecorded> RecordAsync(ChannelHost host, string id, ChannelSenderEvidence sender, ChannelSenderEvidence? alternate = null, ChannelGroup? group = null, ChannelEntryPoint? entry = null,
@@ -148,6 +148,202 @@ public static class SingleThreadScenarios
         await BlockAsync(host, await ContactAsync(host, direct.Conversation));
         Assert.AreEqual(InboundRejection.ContactBlocked, ChannelHost.Is<InboundRejected>((await SendAsync(host, "wamid.3", Number(), group: group)).Value).Reason);
         Assert.AreEqual(first.Conversation, (await RecordAsync(host, "wamid.4", Number("+15550002222"), group: group)).Conversation);
+    }
+
+    /// <summary>
+    /// A number that arrives with another provider identifier has a new owner: they get their own contact, unless the previous owner was
+    /// blocked. Identifiers of a contact without conversations here, or of another form, prove nothing.
+    /// </summary>
+    public static async Task NumberChangesHandsAsync(ChannelHost host, FakeChannel channel, bool blocked)
+    {
+        await AllowLinkingAsync(host);
+        var before = await RecordAsync(host, "wamid.1", Number(), alternate: User());
+        Assert.AreEqual(before.Conversation, (await RecordAsync(host, "wamid.2", Number(), alternate: User("US.ENT.9"))).Conversation, "Another form of identifier for the same customer.");
+        if (blocked)
+        {
+            await BlockAsync(host, await ContactAsync(host, before.Conversation));
+            Assert.AreEqual(InboundRejection.ContactBlocked, ChannelHost.Is<InboundRejected>((await SendAsync(host, "wamid.3", Number(), alternate: User("US.2"))).Value).Reason);
+            return;
+        }
+        host.Clock.Advance(TimeSpan.FromHours(30));
+        var after = ChannelHost.Is<InboundRecorded>((await SendAsync(host, "wamid.3", Number(), alternate: User("US.2"), second: User("US.ENT.2"))).Value);
+        ChannelHost.Is<ReplyWindowClosed>((await ReplyAsync(host, before.Conversation)).Value);
+        // The new owner answers a conversation an agent started for them; redelivery must not count for the number either.
+        host.Clock.Advance(TimeSpan.FromMinutes(1));
+        var started = new ConversationId("agent-started");
+        ChannelHost.Is<ConversationApplied>((await host.Conversations.StartAsync(host.Agent, new StartConversationRequest(WhatsAppInbox, (await ViewAsync(host, after.Conversation)).Contact, Id: started))).Value);
+        for (var delivery = 0; delivery < 2; delivery++)
+            Assert.AreEqual(started, (await RecordAsync(host, "wamid.answer", Number(), alternate: User("US.2"))).Conversation);
+        ChannelHost.Is<ReplyWindowClosed>((await ReplyAsync(host, before.Conversation)).Value);
+        await StatusAsync(host, started, ConversationStatus.Closed);
+        channel.Then(new ChannelSendRejected("rate_limited", true));
+        ChannelHost.Is<ConversationApplied>((await ReplyAsync(host, after.Conversation)).Value);
+        for (var run = 0; run < 2; run++)
+        {
+            await host.DispatchAsync();
+            host.Clock.Advance(TimeSpan.FromMinutes(5));
+        }
+        Assert.HasCount(2, channel.Requests, "The refused reply is sent again.");
+        Assert.IsTrue(channel.Requests.All(request => request.Recipient.Value == "US.2"));
+        Assert.AreNotEqual(before.Conversation, after.Conversation);
+        var previous = await ContactAsync(host, before.Conversation);
+        var owner = await ContactAsync(host, after.Conversation);
+        Assert.AreNotEqual(previous.Id, owner.Id);
+        Assert.IsFalse(previous.Identities.Any(identity => identity.Value == "US.2"), "The new owner is not added to the previous one.");
+        Assert.AreEqual(after.Conversation, (await RecordAsync(host, "wamid.4", Number(), alternate: User("US.2"))).Conversation);
+        Assert.AreEqual(after.Conversation, (await RecordAsync(host, "wamid.5", User("US.2"))).Conversation, "The number is hidden later.");
+        Assert.AreEqual(before.Conversation, (await RecordAsync(host, "wamid.6", User())).Conversation, "The previous owner is still themselves.");
+    }
+
+    /// <summary>A contact known by one form of identifier contradicts a sender who brings both.</summary>
+    public static async Task NumberChangesHandsBothFormsAsync(ChannelHost host)
+    {
+        await AllowLinkingAsync(host);
+        var before = await RecordAsync(host, "wamid.1", Number(), alternate: User());
+        var after = ChannelHost.Is<InboundRecorded>((await SendAsync(host, "wamid.2", Number(), alternate: User("US.2"), second: User("US.ENT.2"))).Value);
+        Assert.AreNotEqual(before.Conversation, after.Conversation);
+        Assert.HasCount(2, (await ContactAsync(host, before.Conversation)).Identities);
+    }
+
+    /// <summary>A redelivery repairs a state that was never written, with the new owner's identifier.</summary>
+    public static async Task NumberChangesHandsLostStateAsync(ChannelHost host, LosingStates states)
+    {
+        await AllowLinkingAsync(host);
+        await RecordAsync(host, "wamid.1", Number(), alternate: User());
+        states.Lose = true;
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => SendAsync(host, "wamid.2", Number(), alternate: User("US.2")));
+        states.Lose = false;
+        var repaired = await RecordAsync(host, "wamid.2", Number(), alternate: User("US.2"));
+        Assert.IsTrue(repaired.Replayed);
+        var state = (await host.States.GetAsync(host.Scope, repaired.Conversation))!.State;
+        Assert.AreEqual("US.2", state.Recipient.Value);
+        Assert.AreEqual("US.2", state.ExternalThreadId);
+    }
+
+    public sealed class LosingStates(IChannelConversationStateStore inner) : IChannelConversationStateStore
+    {
+        public bool Lose { get; set; }
+        public Task<IReadOnlyList<ConversationId>> FindByThreadAsync(TicketScope scope, InboxId inbox, ChannelKind channel, string externalThreadId, ContactId contact, CancellationToken cancellationToken = default) =>
+            inner.FindByThreadAsync(scope, inbox, channel, externalThreadId, contact, cancellationToken);
+        public Task<bool> DeleteAsync(TicketScope scope, ConversationId conversation, CancellationToken cancellationToken = default) => inner.DeleteAsync(scope, conversation, cancellationToken);
+        public Task<StoredChannelConversationState?> GetAsync(TicketScope scope, ConversationId conversation, CancellationToken cancellationToken = default) => inner.GetAsync(scope, conversation, cancellationToken);
+        public Task<StoreWriteResult<StoredChannelConversationState, ChannelWriteRejection>> WriteAsync(TicketScope scope, ChannelConversationState state, long? expectedRevision, CancellationToken cancellationToken = default) =>
+            Lose ? throw new InvalidOperationException("The worker stopped.") : inner.WriteAsync(scope, state, expectedRevision, cancellationToken);
+    }
+
+    /// <summary>A contact without conversations in this inbox was learned from another business account, whose identifiers differ.</summary>
+    public static async Task KnownElsewhereAsync(ChannelHost host)
+    {
+        await AllowLinkingAsync(host);
+        var verified = new IdentityVerified("whatsapp", host.Clock.GetUtcNow());
+        var known = ChannelHost.Is<ContactCreated>((await host.Contacts.ResolveAsync(host.Worker, new ContactResolveRequest(
+            [new((ContactIdentityAddress)ContactIdentityAddress.Normalize(ContactIdentityKind.WhatsApp, Customer).Value!, verified), new((ContactIdentityAddress)ContactIdentityAddress.Normalize(ContactIdentityKind.ExternalUser, UserId, "whatsapp-user").Value!, verified)]))).Value).Contact;
+        var contact = await ContactAsync(host, (await RecordAsync(host, "wamid.1", Number(), alternate: User("US.2"))).Conversation);
+        Assert.AreEqual(known.Id, contact.Id);
+        Assert.HasCount(3, contact.Identities);
+    }
+
+    /// <summary>A contact merged from a group and a member keeps the private chat out of the group conversation.</summary>
+    public static async Task MergedGroupAsync(ChannelHost host)
+    {
+        await AllowLinkingAsync(host);
+        var group = new ChannelGroup(new ChannelSenderEvidence(ContactIdentityKind.ExternalUser, "group-1", verified: true, "whatsapp-group"), "Order 42");
+        var together = await RecordAsync(host, "wamid.1", Number("+15550002222"), group: group);
+        var author = ChannelHost.Is<TimelinePage>((await host.Conversations.ReadTimelineAsync(host.Owner, together.Conversation)).Value).Events
+            .Select(item => item.Event.Event.Value).OfType<MessageEvent>().Select(message => ((ContactParty)message.Sender.Value!).Contact).Single();
+        var target = await ContactAsync(host, together.Conversation);
+        var source = ChannelHost.Is<TicketValue<ContactView>>((await host.Contacts.GetAsync(host.Owner, author)).Value).Value;
+        ChannelHost.Is<TicketValue<ContactMergeOutcome>>((await host.Contacts.MergeAsync(host.Owner, new ContactMergeRequest(target.Id, target.Revision, source.Id, source.Revision))).Value);
+        await host.DispatchAsync();
+        var direct = await RecordAsync(host, "wamid.2", Number("+15550002222"));
+        Assert.AreEqual(target.Id, (await ViewAsync(host, direct.Conversation)).Contact);
+        Assert.AreNotEqual(together.Conversation, direct.Conversation, "Otherwise the private message is answered in the group.");
+        var started = new ConversationId("agent-started");
+        host.Clock.Advance(TimeSpan.FromMinutes(1));
+        ChannelHost.Is<ConversationApplied>((await host.Conversations.StartAsync(host.Agent, new StartConversationRequest(WhatsAppInbox, target.Id, Id: started))).Value);
+        Assert.AreEqual(together.Conversation, (await RecordAsync(host, "wamid.3", Number("+15550003333"), group: group)).Conversation, "A group never joins a conversation started with one person.");
+    }
+
+    /// <summary>The customer's answer reaches the conversation an agent started without a thread, on that phone number only.</summary>
+    public static async Task AgentStartedAsync(ChannelHost host)
+    {
+        await AllowLinkingAsync(host);
+        var first = await RecordAsync(host, "wamid.1", Number());
+        await StatusAsync(host, first.Conversation, ConversationStatus.Resolved);
+        host.Clock.Advance(TimeSpan.FromMinutes(1));
+        var contact = (await ViewAsync(host, first.Conversation)).Contact;
+        var started = new ConversationId("agent-started");
+        ChannelHost.Is<ConversationApplied>((await host.Conversations.StartAsync(host.Agent, new StartConversationRequest(WhatsAppInbox, contact, Id: started))).Value);
+        host.Clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.AreEqual(started, (await RecordAsync(host, "wamid.2", Number())).Conversation, "Active wins over the resolved one.");
+        Assert.AreEqual(started, (await RecordAsync(host, "wamid.3", Number())).Conversation);
+        Assert.IsTrue((await RecordAsync(host, "wamid.2", Number())).Replayed);
+        Assert.AreEqual(started, ChannelHost.Is<ConversationSuperseded>((await ReplyAsync(host, first.Conversation)).Value).Current, "The customer continues in the one the agent started.");
+        await RecordAsync(host, "wamid.link", Number(), alternate: User());
+        Assert.AreEqual(started, (await RecordAsync(host, "wamid.hidden", User())).Conversation, "The number is hidden from now on.");
+        var second = await RecordAsync(host, "wamid.second", Number("+15550002222"), alternate: User());
+        Assert.AreEqual(contact, (await ViewAsync(host, second.Conversation)).Contact);
+        Assert.AreNotEqual(started, second.Conversation, "Another number is another chat.");
+        await StatusAsync(host, started, ConversationStatus.Resolved);
+        host.Clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.AreEqual(started, (await RecordAsync(host, "wamid.4", Number())).Conversation, "Resolved last, and the inbox is locked.");
+        await StatusAsync(host, started, ConversationStatus.Resolved);
+        await StatusAsync(host, first.Conversation, ConversationStatus.Open);
+        Assert.AreEqual(first.Conversation, ChannelHost.Is<ConversationSuperseded>((await ReplyAsync(host, started)).Value).Current);
+        await StatusAsync(host, started, ConversationStatus.Closed);
+        Assert.AreEqual(first.Conversation, (await RecordAsync(host, "wamid.5", Number())).Conversation);
+    }
+
+    /// <summary>A new conversation inherits from the latest one, also when an agent had started that one.</summary>
+    public static async Task CarryOverFromAgentStartedAsync(ChannelHost host)
+    {
+        await ConfigureAsync(host, new InboxThreadSettings(lockToSingleConversation: false, carryOver: InboxCarryOver.Assignee));
+        var first = (await ReceiveAsync(host, "wamid.1")).Conversation;
+        ChannelHost.Is<ConversationApplied>((await host.Conversations.AssignAsync(host.Owner, first, new UserId("viewer"))).Value);
+        await StatusAsync(host, first, ConversationStatus.Resolved);
+        host.Clock.Advance(TimeSpan.FromMinutes(1));
+        var started = new ConversationId("agent-started");
+        ChannelHost.Is<ConversationApplied>((await host.Conversations.StartAsync(host.Agent, new StartConversationRequest(WhatsAppInbox, (await ViewAsync(host, first)).Contact, Assignee: new UserId("agent"), Id: started))).Value);
+        Assert.AreEqual(started, (await ReceiveAsync(host, "wamid.2")).Conversation);
+        await StatusAsync(host, started, ConversationStatus.Closed);
+        host.Clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.AreEqual(new UserId("agent"), (await ViewAsync(host, (await ReceiveAsync(host, "wamid.3")).Conversation)).Assignee);
+    }
+
+    /// <summary>Of two resolved conversations the one an agent wrote in last takes the answer.</summary>
+    public static async Task ResolvedOrderAsync(ChannelHost host)
+    {
+        var splits = host.Services.GetRequiredService<IConversationSplitService>();
+        var old = (await ReceiveAsync(host, "wamid.1")).Conversation;
+        var newer = ChannelHost.Is<ConversationSplit>((await splits.SplitAsync(host.Agent, old, new("r1"))).Value).Created;
+        foreach (var id in new[] { old, newer })
+        {
+            host.Clock.Advance(TimeSpan.FromMinutes(1));
+            await StatusAsync(host, id, ConversationStatus.Resolved);
+        }
+        host.Clock.Advance(TimeSpan.FromMinutes(1));
+        ChannelHost.Is<ConversationApplied>((await ReplyAsync(host, old)).Value);
+        host.Clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.AreEqual(old, (await ReceiveAsync(host, "wamid.2")).Conversation);
+    }
+
+    /// <summary>A deleted team is dropped when it was only carried over, refused when asked for, and never blocks the repeat of a finished split.</summary>
+    public static async Task SplitWithDeletedTeamAsync(ChannelHost host)
+    {
+        var splits = host.Services.GetRequiredService<IConversationSplitService>();
+        var teams = host.Services.GetRequiredService<ITeamStore>();
+        await ConfigureAsync(host, new InboxThreadSettings(lockToSingleConversation: false, carryOver: InboxCarryOver.Team));
+        var team = new TeamId("tier-1");
+        Assert.IsInstanceOfType<StoreApplied<StoredTeam>>((await teams.CreateAsync(host.Scope, new Team(team, "Tier 1"))).Value);
+        var source = (await ReceiveAsync(host, "wamid.1")).Conversation;
+        ChannelHost.Is<ConversationApplied>((await host.Conversations.SetTeamAsync(host.Owner, source, team)).Value);
+        var finished = ChannelHost.Is<ConversationSplit>((await splits.SplitAsync(host.Agent, source, new("r1") { Team = team })).Value);
+        Assert.IsInstanceOfType<StoreApplied<StoredTeam>>((await teams.DeleteAsync(host.Scope, team, 1)).Value);
+        var replay = ChannelHost.Is<ConversationSplit>((await splits.SplitAsync(host.Agent, source, new("r1") { Team = team })).Value);
+        Assert.AreEqual(finished.Created, replay.Created);
+        Assert.IsTrue(replay.Replayed);
+        Assert.AreEqual(ConversationRefusal.Invalid, ChannelHost.Is<ConversationRefused>((await splits.SplitAsync(host.Agent, source, new("r2") { Team = team })).Value).Reason);
+        Assert.IsNull((await ViewAsync(host, ChannelHost.Is<ConversationSplit>((await splits.SplitAsync(host.Agent, source, new("r3"))).Value).Created)).Team);
     }
 
     /// <summary>Entry hints become attributes of a new conversation when the workspace defined them; otherwise they cost nothing.</summary>

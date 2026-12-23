@@ -68,6 +68,32 @@ public sealed class SingleThreadTests
     public Task CustomerLeft() => RunAsync((host, channel) => SingleThreadScenarios.CustomerLeftAsync(host, channel));
 
     [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task NumberChangesHands(bool blocked) => RunAsync((host, channel) => SingleThreadScenarios.NumberChangesHandsAsync(host, channel, blocked));
+
+    [TestMethod]
+    public Task NumberChangesHandsBothForms() => RunAsync((host, _) => SingleThreadScenarios.NumberChangesHandsBothFormsAsync(host));
+
+    [TestMethod]
+    public Task KnownElsewhere() => RunAsync((host, _) => SingleThreadScenarios.KnownElsewhereAsync(host));
+
+    [TestMethod]
+    public Task CarryOverFromAgentStarted() => RunAsync((host, _) => SingleThreadScenarios.CarryOverFromAgentStartedAsync(host));
+
+    [TestMethod]
+    public Task MergedGroup() => RunAsync((host, _) => SingleThreadScenarios.MergedGroupAsync(host));
+
+    [TestMethod]
+    public Task AgentStarted() => RunAsync((host, _) => SingleThreadScenarios.AgentStartedAsync(host));
+
+    [TestMethod]
+    public Task ResolvedOrder() => RunAsync((host, _) => SingleThreadScenarios.ResolvedOrderAsync(host));
+
+    [TestMethod]
+    public Task SplitWithDeletedTeam() => RunAsync((host, _) => SingleThreadScenarios.SplitWithDeletedTeamAsync(host));
+
+    [TestMethod]
     public Task Split() => RunAsync((host, _) => SingleThreadScenarios.SplitAsync(host));
 
     [TestMethod]
@@ -98,6 +124,19 @@ public sealed class SingleThreadTests
         Assert.AreEqual(ConversationPriority.Urgent, (await SingleThreadScenarios.ViewAsync(host, second.Conversation)).Priority, "Its carry-over overrides the inbox.");
         policy.Next = new(new ReuseConversation(new ConversationId("someone-elses")));
         await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => SingleThreadScenarios.ReceiveAsync(host, "wamid.3"));
+    }
+
+    [TestMethod]
+    public async Task ARedeliveryRepairsLostStateForTheNumbersNewOwner()
+    {
+        SingleThreadScenarios.LosingStates? states = null;
+        await using var host = await ChannelHost.CreateAsync(services =>
+        {
+            services.AddSingleton<ITicketChannel>(SingleThreadScenarios.Channel());
+            services.AddSingleton<IChannelConversationStateStore>(provider => states ??= new(provider.GetRequiredService<InMemoryChannelStore>()));
+        });
+        host.Services.GetRequiredService<IChannelConversationStateStore>();
+        await SingleThreadScenarios.NumberChangesHandsLostStateAsync(host, states!);
     }
 
     [TestMethod]

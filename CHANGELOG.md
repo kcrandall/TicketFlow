@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Add settings for channels with one endless thread per customer (E18): WhatsApp, Telegram, Apple Messages and SMS. Inboxes choose whether a resolved conversation reopens, the grace period and what a new conversation copies; agents can split a topic and read the thread's history. See [docs/single-thread-channels.md](docs/single-thread-channels.md).
+  - **Breaking:** `ChannelReplyResult` gains `ChannelCustomerLeft` and `ConversationSuperseded`, and `ReplyWindowResult` gains `ChannelCustomerLeft`; exhaustive switches need the new cases. Custom conversation and channel stores and `IInboxService` implementations need the new members.
+  - **Breaking:** the built-in Agent and Supervisor roles now include `conversation:create`.
+  - Run the Workspaces (5), Conversations (5) and Channels (6) migrations before starting new workers.
+- A phone number that arrives with another WhatsApp identifier gets its own contact instead of the previous owner's conversation.
+- A customer's answer reaches the conversation an agent started without a thread.
+- Automation, macro and survey messages follow the reply rules of the channel. `AutomationActionExecutor` and `EnvelopeFlowSurveyInvitationSender` have a new optional constructor parameter; recompile callers.
+- Chat and WhatsApp sends are retried only when the provider reports a rate limit.
+- Timeline responses name the other conversation of a split only to callers who may read it.
+
 - Compute PostgreSQL migration checksums over LF line endings, so packages built from Windows and Unix checkouts agree on the same database. Journals already written by a Windows build stay valid.
 - Add `IConversationOutboxBatchHandler` in `TicketFlow.Conversations.Abstractions` / `ConversationOutboxDispatcher` and batch projection in `TicketFlow.Events` (`EventProjector`).
 - Add `ConversationOutboxRowCodec` published CDC row contract in `TicketFlow.Conversations.Abstractions`.

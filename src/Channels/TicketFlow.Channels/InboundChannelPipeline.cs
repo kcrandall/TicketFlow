@@ -120,21 +120,25 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
                 return InboundRejected.Of(InboundRejection.Forbidden);
             // Providers without message times report the redelivery's own time: the customer did not write again.
             var recorded = await states.GetAsync(scope, existing.Conversation, cancellationToken).ConfigureAwait(false);
-            if (message.ExternalThreadId is not null && owner.Conversation.ChannelThread is { } known)
-                message = message.WithExternalThreadId(known.ExternalThreadId);
+            if (recorded is null && await OwnAddressAsync(actor, owner.Conversation.Contact, address, message, cancellationToken).ConfigureAwait(false) is { } used)
+                (recipient, message) = Redirect(used, message);
+            if (message.ExternalThreadId is not null && (owner.Conversation.ChannelThread?.ExternalThreadId ?? recorded?.State.ExternalThreadId) is { } known)
+                message = message.WithExternalThreadId(known);
             var observedAt = (recorded?.State.LastIncomingAt ?? owner.Conversation.LastIncomingAt) is { } last && last < receivedAt ? last : receivedAt;
             await RecordStateAsync(scope, inboxId, existing.Conversation, existing.Message, message, observedAt, recipient, contact: null, replay: true, cancellationToken).ConfigureAwait(false);
             return new InboundRecorded(existing.Conversation, existing.Message, false, true);
         }
 
-        var (contact, rejection) = await ContactAsync(actor, inboxId, address, message, message.Group is not null, receivedAt, cancellationToken).ConfigureAwait(false);
+        var (contact, rejection, own) = await ContactAsync(actor, inboxId, address, message, message.Group is not null, receivedAt, cancellationToken).ConfigureAwait(false);
         if (contact is null)
             return rejection!;
+        if (own is not null)
+            (recipient, message) = Redirect(own, message);
         if (message.Group is not null)
         {
             if (Normalize(message.Sender) is not ContactIdentityAddress member)
                 return InboundRejected.Of(InboundRejection.InvalidSender, "The group member's address is invalid.");
-            (var author, rejection) = await ContactAsync(actor, inboxId, member, message, group: false, receivedAt, cancellationToken).ConfigureAwait(false);
+            (var author, rejection, _) = await ContactAsync(actor, inboxId, member, message, group: false, receivedAt, cancellationToken).ConfigureAwait(false);
             if (author is null)
                 return rejection!;
             draft = draft with { Author = author.Id };
@@ -158,7 +162,7 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
             if (message.ThreadFollowsContact && message.Group is null)
             {
                 snapshot = await conversationStore.GetThreadAsync(scope, inboxId, contact.Id, thread, cancellationToken).ConfigureAwait(false);
-                if (snapshot is { Active: null, Resolved: null } && await FollowAsync(scope, inboxId, contact.Id, thread, recipient, cancellationToken).ConfigureAwait(false) is { } followed)
+                if (snapshot is { Active: null, Resolved: null } && await FollowAsync(scope, inboxId, contact.Id, thread, recipient, message.CustomerNamespace, cancellationToken).ConfigureAwait(false) is { } followed)
                 {
                     thread = followed;
                     message = message.WithExternalThreadId(thread.ExternalThreadId);
@@ -197,14 +201,35 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
         };
     }
 
+    /// <summary>The number still leads to its previous owner's thread, so the new owner's thread, reply window and replies use their identifier.</summary>
+    private static (ChannelRecipient Recipient, InboundChannelMessage Message) Redirect(ContactIdentityAddress own, InboundChannelMessage message)
+    {
+        var recipient = ChannelRecipient.From(own);
+        return (recipient, message.ExternalThreadId is null ? message : message.WithExternalThreadId(recipient.Value));
+    }
+
+    /// <summary>For a redelivery whose state was never written: the sender's identifier, when the conversation's contact holds it but not the main address.</summary>
+    private async Task<ContactIdentityAddress?> OwnAddressAsync(PrincipalRef actor, ContactId contact, ContactIdentityAddress address, InboundChannelMessage message, CancellationToken cancellationToken)
+    {
+        if (!message.ThreadFollowsContact || message.Group is not null || message.AlternateSenders.Count == 0)
+            return null;
+        if (await contacts.GetManyAsync(actor, [contact], cancellationToken).ConfigureAwait(false) is not [var view] || view.Identities.Any(identity => Holds(identity, address)))
+            return null;
+        foreach (var alternate in message.AlternateSenders)
+            if (Normalize(alternate) is ContactIdentityAddress { Kind: ContactIdentityKind.ExternalUser } other && view.Identities.Any(identity => Holds(identity, other)))
+                return other;
+        return null;
+    }
+
     private ContactAddressNormalization Normalize(ChannelSenderEvidence sender) =>
         ContactIdentityAddress.Normalize(sender.Kind, sender.Value, sender.Namespace, options.DefaultCallingCode);
 
     /// <summary>
     /// Finds or creates the contact behind an address. The sender's other addresses help, but never cost the message: when together
-    /// they match several contacts, the main address decides alone.
+    /// they match several contacts, the main address decides alone. <c>Own</c> is set when the main address belongs to someone else by
+    /// now, and names the sender instead.
     /// </summary>
-    private async Task<(ContactView? Contact, InboundRejected? Rejection)> ContactAsync(PrincipalRef actor, InboxId inbox, ContactIdentityAddress address, InboundChannelMessage message, bool group,
+    private async Task<(ContactView? Contact, InboundRejected? Rejection, ContactIdentityAddress? Own)> ContactAsync(PrincipalRef actor, InboxId inbox, ContactIdentityAddress address, InboundChannelMessage message, bool group,
         DateTimeOffset receivedAt, CancellationToken cancellationToken)
     {
         var source = VerificationSource(message.Channel);
@@ -233,25 +258,65 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
                 contact = created.Contact;
                 break;
             case ContactAmbiguous:
-                return (null, InboundRejected.Of(InboundRejection.ContactAmbiguous, "The sender matches several contacts."));
+                return (null, InboundRejected.Of(InboundRejection.ContactAmbiguous, "The sender matches several contacts."), null);
             case ContactRefused refused:
                 return (null, refused.Reason == ContactRefusal.Forbidden
                     ? InboundRejected.Of(InboundRejection.Forbidden)
-                    : InboundRejected.Of(InboundRejection.Invalid, "The contact could not be resolved."));
+                    : InboundRejected.Of(InboundRejection.Invalid, "The contact could not be resolved."), null);
             default:
                 throw new UnreachableException();
+        }
+        if (link && message.ThreadFollowsContact && OtherOwner(contact, evidence, message.CustomerNamespace) is { Count: > 0 } own
+            && (await conversationStore.ListAsync(message.Scope, new ConversationListQuery(inbox, contact: contact.Id, limit: 1), AllowAllFilter.Instance, cancellationToken).ConfigureAwait(false)).Conversations.Count > 0)
+        {
+            // The known address changed hands: the new owner gets their own contact. A block stays, or getting a new identifier would lift it.
+            if (contact.Blocked)
+                return Blocked();
+            LogAddressChangedOwner(logger, contact.Id);
+            switch (await contacts.ResolveAsync(actor, new ContactResolveRequest(own, profile, options.ClaimedIdentityMatching), cancellationToken).ConfigureAwait(false))
+            {
+                case ContactMatched matched:
+                    return matched.Contact.Blocked ? Blocked() : (matched.Contact, null, own[0].Address);
+                case ContactCreated created:
+                    return (created.Contact, null, own[0].Address);
+                case ContactAmbiguous:
+                    return (null, InboundRejected.Of(InboundRejection.ContactAmbiguous, "The sender matches several contacts."), null);
+                case ContactRefused refused:
+                    return (null, refused.Reason == ContactRefusal.Forbidden
+                        ? InboundRejected.Of(InboundRejection.Forbidden)
+                        : InboundRejected.Of(InboundRejection.Invalid, "The contact could not be resolved."), null);
+            }
         }
         // Blocked contacts are linked too, or they would return under the address that is not yet known.
         if (link)
             await LinkAsync(actor, contact, evidence, cancellationToken).ConfigureAwait(false);
-        return contact.Blocked ? Blocked() : (contact, null);
+        return contact.Blocked ? Blocked() : (contact, null, null);
 
-        (ContactView?, InboundRejected?) Blocked()
+        (ContactView?, InboundRejected?, ContactIdentityAddress?) Blocked()
         {
             LogDroppedBlockedContact(logger, inbox);
-            return (null, InboundRejected.Of(InboundRejection.ContactBlocked, "The contact is blocked."));
+            return (null, InboundRejected.Of(InboundRejection.ContactBlocked, "The contact is blocked."), null);
         }
     }
+
+    /// <summary>
+    /// The provider's own identifiers of the sender that contradict the matched contact: it holds none of them, and another
+    /// one in place of at least one. Providers issue a new identifier when a phone number changes hands, so the number alone would lead to
+    /// its previous owner. The caller also requires that the contact is known in this inbox, because identifiers differ between business accounts.
+    /// </summary>
+    private static List<ContactIdentityEvidence> OtherOwner(ContactView contact, List<ContactIdentityEvidence> evidence, string? customerNamespace)
+    {
+        var own = evidence.FindAll(item => item.Address.Kind == ContactIdentityKind.ExternalUser && (customerNamespace is null || string.Equals(item.Address.Namespace, customerNamespace, StringComparison.Ordinal)));
+        return own.TrueForAll(item => !contact.Identities.Any(identity => Holds(identity, item.Address)))
+            && own.Exists(item => contact.Identities.Any(identity => identity.Kind == item.Address.Kind && identity.Verification.IsVerified && string.Equals(identity.Namespace, item.Address.Namespace, StringComparison.Ordinal)
+                && SameForm(identity.Value, item.Address.Value))) ? own : [];
+
+        // WhatsApp has two forms, "US.1" and "US.ENT.1", for the same customer; only identifiers of one form can contradict each other.
+        static bool SameForm(string? left, string right) => left is not null && left.AsSpan().Count('.') == right.AsSpan().Count('.');
+    }
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "An address of contact {Contact} now belongs to another customer; the message is recorded for that customer.")]
+    private static partial void LogAddressChangedOwner(ILogger logger, ContactId contact);
 
     /// <summary>Whether a blocked contact is the verified owner of one of the sender's verified addresses.</summary>
     private async Task<bool> BlockedOwnerAsync(PrincipalRef actor, IReadOnlyList<ContactId> candidates, List<ContactIdentityEvidence> evidence, CancellationToken cancellationToken) =>
@@ -284,7 +349,8 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
     /// this same address). Two phone numbers remain two threads. Trusted reads: only the thread key is used, and the conversation
     /// services authorize what follows.
     /// </summary>
-    private async Task<ChannelThreadRef?> FollowAsync(TicketScope scope, InboxId inbox, ContactId contact, ChannelThreadRef thread, ChannelRecipient recipient, CancellationToken cancellationToken)
+    private async Task<ChannelThreadRef?> FollowAsync(TicketScope scope, InboxId inbox, ContactId contact, ChannelThreadRef thread, ChannelRecipient recipient, string? customerNamespace,
+        CancellationToken cancellationToken)
     {
         if (await LatestAsync(scope, inbox, contact, thread, cancellationToken).ConfigureAwait(false) is not null)
             return null;
@@ -292,9 +358,12 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
         var number = recipient.Kind != ContactIdentityKind.ExternalUser;
         var recent = await conversationStore.ListAsync(scope, new ConversationListQuery(inbox, contact: contact, limit: MaximumFollowedConversations), AllowAllFilter.Instance, cancellationToken).ConfigureAwait(false);
         foreach (var candidate in recent.Conversations)
-            if (candidate.Conversation.ChannelThread is { } other && string.Equals(other.Channel, thread.Channel, StringComparison.Ordinal) && IsNumber(other.ExternalThreadId) != number
-                && await states.GetAsync(scope, candidate.Id, cancellationToken).ConfigureAwait(false) is { State.Recipient: var last }
-                && (last == recipient || last.Kind != recipient.Kind))
+            // One an agent started has no thread of its own; the channel state knows where the customer answered.
+            if (await states.GetAsync(scope, candidate.Id, cancellationToken).ConfigureAwait(false) is { State: { Recipient: var last } state }
+                && (candidate.Conversation.ChannelThread ?? (state.ExternalThreadId is { } used ? new ChannelThreadRef(state.Channel.Value, used) : null)) is { } other
+                && string.Equals(other.Channel, thread.Channel, StringComparison.Ordinal) && IsNumber(other.ExternalThreadId) != number
+                && (last == recipient || last.Kind != recipient.Kind
+                    && (last.Kind != ContactIdentityKind.ExternalUser || customerNamespace is null || string.Equals(last.Namespace, customerNamespace, StringComparison.Ordinal))))
                 return other;
         return null;
     }
@@ -332,12 +401,13 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
         {
             var snapshot = known ?? await conversationStore.GetThreadAsync(scope, inbox.Id, contact, thread, cancellationToken).ConfigureAwait(false);
             known = null;
+            var (active, resolved, latest) = await UnthreadedConversations.AddAsync(conversationStore, states, scope, inbox.Id, contact, thread, snapshot, unanswered: message.Group is null, cancellationToken).ConfigureAwait(false);
             var quoted = await ReferencedAsync(scope, inbox.Id, contact, message, cancellationToken).ConfigureAwait(false);
-            var decision = await policy.DecideAsync(new SingleThreadContext(scope, inbox, contact, message, snapshot.Active, snapshot.Resolved, quoted, time.GetUtcNow()), cancellationToken).ConfigureAwait(false);
+            var decision = await policy.DecideAsync(new SingleThreadContext(scope, inbox, contact, message, active, resolved, quoted, time.GetUtcNow()), cancellationToken).ConfigureAwait(false);
             switch (decision)
             {
                 case ReuseConversation reuse:
-                    if (reuse.Conversation != snapshot.Active?.Id && reuse.Conversation != snapshot.Resolved?.Id && reuse.Conversation != quoted?.Id)
+                    if (reuse.Conversation != active?.Id && reuse.Conversation != resolved?.Id && reuse.Conversation != quoted?.Id)
                         throw new InvalidOperationException("The single-thread policy chose a conversation that was not offered.");
                     switch (await conversations.AppendIncomingAsync(actor, reuse.Conversation, draft, cancellationToken).ConfigureAwait(false))
                     {
@@ -355,7 +425,7 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
                 case StartNewConversation start:
                     var carry = (start.CarryOver ?? inbox.Threading.CarryOver) & carryAllowed;
                     var previous = carry == InboxCarryOver.None ? null
-                        : snapshot.Active ?? await LatestAsync(scope, inbox.Id, contact, thread, cancellationToken).ConfigureAwait(false);
+                        : active ?? Newer(latest, await LatestAsync(scope, inbox.Id, contact, thread, cancellationToken).ConfigureAwait(false));
                     attributes ??= await EntryAttributesAsync(message, cancellationToken).ConfigureAwait(false);
                     var request = SingleThreadStart.Request(inbox.Id, contact, thread, previous?.Conversation, carry) with
                     {
@@ -383,6 +453,9 @@ public sealed partial class InboundChannelPipeline : IInboundChannelPipeline
         }
         return InboundRejected.Of(InboundRejection.Rejected, "The channel thread kept changing; retry.");
     }
+
+    private static StoredConversation? Newer(StoredConversation? left, StoredConversation? right) =>
+        left is null || right is not null && right.Conversation.LastActivityAt >= left.Conversation.LastActivityAt ? right : left;
 
     /// <summary>The thread's latest conversation in any status, closed included. Trusted read: only the inbox's carry-over choices are copied.</summary>
     private async Task<StoredConversation?> LatestAsync(TicketScope scope, InboxId inbox, ContactId contact, ChannelThreadRef thread, CancellationToken cancellationToken) =>

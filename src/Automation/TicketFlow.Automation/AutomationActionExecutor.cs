@@ -1,3 +1,4 @@
+using TicketFlow.Channels;
 using TicketFlow.Conversations;
 using TicketFlow.Core;
 using TicketFlow.Sla;
@@ -16,7 +17,8 @@ public sealed record AutomationActionRequest(AutomationAction Action, Automation
 /// <summary>
 /// Executes automation and macro actions as a given principal through <see cref="IConversationService"/>, so every action is authorized
 /// by Access exactly as if that principal had called the service (automation never exceeds the automation client's grants; macros never
-/// exceed the agent's). Replies render canned responses from the principal's masked view; webhooks go through
+/// exceed the agent's). With channels registered, replies follow the same channel rules as an agent's (<see cref="IChannelReplyService"/>):
+/// a refused one is not recorded, and a macro stops there. Replies render canned responses from the principal's masked view; webhooks go through
 /// <see cref="IAutomationWebhookSender"/>; surveys through the optional <see cref="IAutomationSurveyTrigger"/>. Also renders previews
 /// without side effects.
 /// </summary>
@@ -28,10 +30,12 @@ public sealed class AutomationActionExecutor
     private readonly IAutomationWebhookSender? webhooks;
     private readonly IAutomationSurveyTrigger? surveys;
     private readonly TimeProvider time;
+    private readonly IChannelReplyService? replies;
 
     public AutomationActionExecutor(IConversationService conversations, IConversationStore store, ICannedResponseStore responses, TimeProvider time,
-        IAutomationWebhookSender? webhooks = null, IAutomationSurveyTrigger? surveys = null)
+        IAutomationWebhookSender? webhooks = null, IAutomationSurveyTrigger? surveys = null, IChannelReplyService? replies = null)
     {
+        this.replies = replies;
         this.conversations = conversations ?? throw new ArgumentNullException(nameof(conversations));
         this.store = store ?? throw new ArgumentNullException(nameof(store));
         this.responses = responses ?? throw new ArgumentNullException(nameof(responses));
@@ -85,6 +89,8 @@ public sealed class AutomationActionExecutor
                 var (body, contentType, note) = await RenderReplyAsync(actor.Scope, reply, request.Context, request.AgentName, cancellationToken).ConfigureAwait(false);
                 if (body is null)
                     return string.Equals(note, "template-output-too-large", StringComparison.Ordinal) ? new AutomationActionFailed(note!) : new AutomationActionSkipped(note!);
+                if (replies is not null && await replies.CheckReplyAsync(actor, id, body.Length, 0, cancellationToken: cancellationToken).ConfigureAwait(false) is { } refusal)
+                    return Map(refusal);
                 return Map(await commands.ReplyAsync(actor, id, new OutgoingMessageDraft(body, contentType, Id: messageId), cancellationToken: cancellationToken).ConfigureAwait(false));
             }
             case AddNoteAction noteAction:
@@ -223,6 +229,15 @@ public sealed class AutomationActionExecutor
             ConversationRefusal.Rejected => AutomationActionRefusal.Rejected,
             _ => AutomationActionRefusal.Rejected,
         }),
+    };
+
+    private static AutomationActionOutcome Map(ChannelReplyResult result) => result switch
+    {
+        ConversationApplied applied => Map((ConversationCommandResult)applied),
+        ConversationNotFound missing => Map((ConversationCommandResult)missing),
+        ConversationConflict conflict => Map((ConversationCommandResult)conflict),
+        ConversationRefused refused => Map((ConversationCommandResult)refused),
+        ReplyWindowClosed or ChannelCustomerLeft or ConversationSuperseded => new AutomationActionRefused(AutomationActionRefusal.Rejected),
     };
 
     private static string SafeCode(string code) => AutomationTextTokens.IsToken(code) ? code : "unknown";

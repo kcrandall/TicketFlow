@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using TicketFlow.Access;
 using TicketFlow.Channels;
 using TicketFlow.Contacts;
 using TicketFlow.Core;
@@ -69,6 +70,19 @@ public sealed class SingleThreadEndpointTests
         CollectionAssert.AreEquivalent(new[] { "one", created }, thread.GetProperty("items").EnumerateArray().Select(item => item.GetProperty("id").GetString()).ToArray());
         Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Client("stranger").GetAsync($"{Api}/conversations/one/thread")).StatusCode);
         Assert.AreEqual(HttpStatusCode.NotFound, (await agent.GetAsync($"{Api}/conversations/missing/thread")).StatusCode);
+
+        // A split link names the other conversation only to readers of it.
+        async Task<JsonElement> LinkAsync(string user) => (await JsonAsync(await host.Client(user).GetAsync($"{Api}/conversations/one/timeline"))).GetProperty("events").EnumerateArray()
+            .Select(item => item.TryGetProperty("extension", out var extension) && extension.ValueKind == JsonValueKind.Object ? extension : default)
+            .Single(extension => extension.ValueKind == JsonValueKind.Object && extension.GetProperty("kind").GetString() == IConversationSplitService.TimelineKind).GetProperty("payload").GetProperty("to").Clone();
+        using (var scope = host.App.Services.CreateScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<TicketFlow.Conversations.IConversationService>().AssignAsync(new UserPrincipal(host.Scope, new UserId("owner")), new ConversationId("one"), new UserId("solo"));
+            Assert.IsInstanceOfType<StoreApplied<StoredAccessGrant>>((await scope.ServiceProvider.GetRequiredService<IAccessGrantStore>().CreateAsync(new AccessGrant(new GrantId("solo"), AccessPartition.From(host.Scope),
+                new UserId("solo"), BuiltInRoles.Agent.Id, new WorkspaceGrantScope(host.Scope.WorkspaceId), GrantEffect.Allow, new AssigneeIsSelfCondition()))).Value);
+        }
+        Assert.AreEqual(created, (await LinkAsync("agent")).GetString());
+        Assert.AreEqual(JsonValueKind.Null, (await LinkAsync("solo")).ValueKind);
 
         Assert.AreEqual(HttpStatusCode.OK, (await agent.SendAsync(Request(HttpMethod.Put, $"{Api}/conversations/one/status", new { status = "resolved" }))).StatusCode);
         var superseded = await agent.SendAsync(Request(HttpMethod.Post, $"{Api}/conversations/one/replies", new { body = "Wrong place" }));

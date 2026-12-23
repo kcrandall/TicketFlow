@@ -462,6 +462,12 @@ public static class ConversationStoreContract
 
         var listed = await competing.ListAsync(scope, new ConversationListQuery(inbox: inbox, thread: thread), AllowAllFilter.Instance);
         CollectionAssert.AreEquivalent(new[] { "r1", "next", winner }, listed.Conversations.Select(item => item.Id.Value).ToArray());
+
+        // The same between resolved ones: a later reply counts more than the resolution.
+        await AppendAsync(primary, (await primary.GetAsync(scope, new ConversationId("next")))!, current => current.With(status: ConversationStatus.Resolved, resolvedAt: At.AddMinutes(5)));
+        Assert.AreEqual("next", (await ReadAsync()).Resolved);
+        await AppendAsync(primary, (await primary.GetAsync(scope, new ConversationId("r1")))!, current => current.With(lastOutgoingAt: At.AddMinutes(6)));
+        Assert.AreEqual("r1", (await ReadAsync()).Resolved);
     }
 
     public static async Task VerifyDefinitionsAsync(IConversationAttributeDefinitionStore primary, IConversationAttributeDefinitionStore competing)

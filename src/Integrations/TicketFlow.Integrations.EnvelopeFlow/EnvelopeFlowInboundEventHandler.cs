@@ -229,7 +229,7 @@ public sealed partial class EnvelopeFlowInboundEventHandler : IInboundEventHandl
         var subject = SanitizeSingleLine(inboundEvent.Subject, InboundChannelMessage.MaximumSubjectLength);
         return new InboundChannelMessage(endpoint.Scope, kind, endpoint.Endpoint.ConfigurationId, inboundEvent.ProviderMessageId, sender, ObservedAt(inboundEvent),
             bodyText: bodyText, attachments: attachments, externalThreadId: thread, inReplyTo: inReplyTo,
-            subject: subject) { ThreadFollowsContact = kind == EnvelopeFlowChannelKinds.WhatsApp };
+            subject: subject) { ThreadFollowsContact = kind == EnvelopeFlowChannelKinds.WhatsApp, CustomerNamespace = kind == EnvelopeFlowChannelKinds.WhatsApp ? EnvelopeFlowIdentityNamespaces.WhatsAppUser : null };
     }
 
     /// <summary>The form WhatsApp gives instead of a hidden phone number: a country code, a dot, <c>ENT.</c> for linked business portfolios, and an identifier.</summary>

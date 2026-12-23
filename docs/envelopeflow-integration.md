@@ -36,7 +36,7 @@ Do not take a dependency on `EnvelopeFlow.Conversations*`. Its threading model w
 
 EnvelopeFlow supplies verifiers but no HTTP routes. TicketFlow (or the host) owns each webhook endpoint. On each request:
 
-1. Read at most 131,072 raw bytes.
+1. Read at most 131,072 raw bytes. Meta batches can be larger: use `MetaWhatsAppWebhook.MaximumBytes` when your EnvelopeFlow version has it.
 2. Resolve credentials and the trusted `EnvelopeScope` from route configuration, never from callback fields.
 3. Call the provider verifier. It returns the closed `InboundVerificationResult`: either `VerifiedInboundEvent(Event)` or `RejectedInboundEvent(FailureCode)`.
 4. Pass the event to `InboundProcessor.AcceptDurablyAsync(event)` (needs a durable `IInboundReceiptStore`) or `HandleDirectAsync`.
@@ -47,7 +47,7 @@ EnvelopeFlow supplies verifiers but no HTTP routes. TicketFlow (or the host) own
 | --- | --- |
 | Email (inbound route) | `MailgunWebhookTranslator.TranslateMessage` (`EnvelopeFlow.Inbound`). It needs mTLS-authenticated Mailgun and gives the plain body only; raw MIME and attachments are not parsed. Other inbound mail goes through TicketFlow's own mailbox channel. |
 | SMS | `TwilioWebhookTranslator.Translate` (`EnvelopeFlow.Inbound`), `TelnyxMessageVerifier.Verify`, `AzureSmsMessageTranslator.Translate` |
-| WhatsApp | `MetaWhatsAppMessageVerifier.Verify` (messages); `MetaWhatsAppReceiptVerifier.Verify` for statuses (see section 3) |
+| WhatsApp | `MetaWhatsAppMessageVerifier.Verify` (messages); `MetaWhatsAppReceiptVerifier.Verify` for statuses (see section 3). Newer EnvelopeFlow versions read whole batches of both with `MetaWhatsAppWebhook.Read` |
 | Slack | `SlackCallbackTranslator.VerifyMessage` (messages), `VerifyAction` (button/menu interactions) |
 | Teams | Outbound only (Workflows webhook). There is no inbound path. |
 

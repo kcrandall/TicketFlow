@@ -185,8 +185,8 @@ is bounded by the same timeout; a stalled body only loses the optional external 
 - Channels: email (`In-Reply-To`, `References`, `Re:` subject, `EmailSubmissionContext` = idempotency key; provider ids that are
   Message-Ids — SMTP, Mailgun — are recorded as thread references), SMS (sender number or messaging service from
   `IEnvelopeFlowSenderDirectory`), WhatsApp (24-hour window capability, templates for `ChannelTemplate`, optional quoted reply),
-  Slack (`ChatMessage.ThreadId` = bare root ts; Teams can use `EnvelopeFlowChatChannel` unthreaded). Retry advice maps to
-  retryable rejections; `Unknown` is never retried. Email and SMS send attachments when the host registers an
+  Slack (`ChatMessage.ThreadId` = bare root ts; Teams can use `EnvelopeFlowChatChannel` unthreaded). Email and SMS retry
+  advice maps to retryable rejections, chat and WhatsApp retry only `rate_limited`; `Unknown` is never retried. Email and SMS send attachments when the host registers an
   `IChannelAttachmentSource` (see [single-thread-channels.md](single-thread-channels.md#sending-files)).
 - WhatsApp/chat destinations: `RecipientBinding(scope, contactId, IdentityReference("ticketflow-contact", contactId))` plus a
   `tfc1.` destination id encoding (workspace, configuration, conversation). Host binding delegates (for example

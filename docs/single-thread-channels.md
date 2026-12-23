@@ -17,11 +17,14 @@ A message goes to the first match, always within the same inbox and contact:
 
 1. The conversation of the message the customer quoted, if it is active or may be reopened.
 2. The active conversation an agent last wrote in or started.
-3. The last resolved conversation, if it may be reopened.
+3. The conversation resolved, or last answered by an agent, most recently, if it may be reopened.
 4. A new conversation.
 
+A conversation an agent started for the contact takes part too, so the customer's answer reaches it. The first of the customer's
+numbers to answer keeps it. It is not listed in the thread's history.
+
 Closed conversations never reopen. Messages arriving at the same time start only one conversation, also across servers. A carried
-team or assignee that is no longer valid is dropped instead of refusing the message.
+team that no longer exists is dropped instead of refusing the message.
 
 Agents can also:
 
@@ -29,6 +32,9 @@ Agents can also:
 - **Split** a new topic into its own conversation. This needs `conversation:reply` on the source and `conversation:create`; the
   built-in Agent role has both. The customer's next message goes to the new conversation, until an agent replies from the old one.
 - **Not reply from a finished conversation** when the thread continued in a newer one. The console links to the newer one.
+
+Replies from automation rules and macros follow the same rules as an agent's: a refused reply is not recorded, and a macro stops there. A
+rule continues with its next action, as after any refusal, so do not let a rule resolve a conversation on the strength of its reply.
 
 When a customer blocks the bot or closes the chat, replies are refused (`customer-left`) until they write again.
 
@@ -39,6 +45,12 @@ WhatsApp then names the customer by an identifier such as `US.134912086553027419
 the contact, so the conversation continues when one of them disappears. Give the worker principal `contact:update` for this; without
 it, messages are still recorded, but a customer who later hides their number starts as a new contact. Two phone numbers of one contact
 stay two chats.
+
+When a known number arrives with a different identifier, it has a new owner. They get their own contact and conversation, and replies go
+to the identifier. If the previous owner is blocked, the number stays blocked; unblock the contact to let the new owner through. The number
+stays on the previous contact, and messages that carry only the number, such as SMS, still lead there until an agent removes it.
+Identifiers also differ between Meta business portfolios, so only an inbox where the contact already has a conversation treats a
+different one as a change.
 
 ### Groups
 

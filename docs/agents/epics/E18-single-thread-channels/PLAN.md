@@ -100,3 +100,13 @@ T07–T09, 2026-12-22, Release, PostgreSQL 18.1:
 - Two parallel reviews (security and correctness; tests, performance and API). Fixed: a blocked customer could return by hiding their
   number; starting a conversation let agents write as the customer; an unproven match could prove another address; two phone numbers
   could share a thread; the console stored files for replies that were then refused; missing tests.
+
+Review round over the whole epic, 2026-12-23, Release, PostgreSQL 18.1:
+
+- `dotnet build TicketFlow.slnx -c Release`: no warnings or errors. All 57 test projects pass; one WalFlow test is skipped because it needs
+  logical replication.
+- Eight parallel reviews of the epic and the EnvelopeFlow providers, then five of the fixes. Fixed: the new owner of a phone number was
+  treated as the previous one; answers missed the conversation an agent had started; a private message could enter a group conversation of
+  a merged contact; automation and survey messages skipped the channel's reply rules; a split failed when its team was deleted; of several
+  resolved conversations the wrong one could reopen; split links named conversations the reader may not see; retries ignored the
+  provider's failure code.

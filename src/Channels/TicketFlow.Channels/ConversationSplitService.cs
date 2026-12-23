@@ -48,7 +48,16 @@ public sealed class ConversationSplitService(IConversationService conversations,
         if (request.Team is not null)
             start = start with { Team = request.Team };
         var replayed = false;
-        switch (await conversations.StartAsync(actor, start, cancellationToken).ConfigureAwait(false))
+        var result = await conversations.StartAsync(actor, start, cancellationToken).ConfigureAwait(false);
+        // The team may be gone: a finished split is still returned, and a carried team is dropped. A team the caller asked for is not.
+        if (result is ConversationRefused { Reason: ConversationRefusal.Invalid } && start.Team is not null)
+        {
+            if (await conversationStore.GetAsync(scope, id, cancellationToken).ConfigureAwait(false) is { } finished)
+                result = new ConversationConflict(finished.Revision);
+            else if (request.Team is null)
+                result = await conversations.StartAsync(actor, start with { Team = null }, cancellationToken).ConfigureAwait(false);
+        }
+        switch (result)
         {
             case ConversationApplied:
                 break;

@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -14,6 +15,16 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 import release
+
+
+def find_bash():
+    """Windows resolves a bare "bash" to the WSL launcher in System32; use the one shipped with Git instead."""
+    git = shutil.which("git") if os.name == "nt" else None
+    bundled = [parent / "bin" / "bash.exe" for parent in Path(git).parents] if git else []
+    return str(next((path for path in bundled if path.is_file()), shutil.which("bash") or "bash"))
+
+
+BASH = find_bash()
 
 
 class ReleaseTests(unittest.TestCase):
@@ -98,12 +109,12 @@ class ReleaseTests(unittest.TestCase):
 
     def test_pack_rejects_missing_option_value(self):
         for option in ("--version", "--output", "--prerelease", "--configuration"):
-            result = subprocess.run(["bash", str(release.ROOT / "scripts/pack.sh"), option], capture_output=True, text=True)
+            result = subprocess.run([BASH, str(release.ROOT / "scripts/pack.sh"), option], capture_output=True, text=True)
             self.assertNotEqual(0, result.returncode)
             self.assertIn("Missing value", result.stderr)
 
     def test_publish_rejects_local_execution(self):
-        result = subprocess.run(["bash", str(release.ROOT / "scripts/publish-nuget.sh")],
+        result = subprocess.run([BASH, str(release.ROOT / "scripts/publish-nuget.sh")],
                                 env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
         self.assertNotEqual(0, result.returncode)
         self.assertIn("restricted", result.stderr)
@@ -148,14 +159,14 @@ class ReleaseTests(unittest.TestCase):
             tools = root / "tools"
             tools.mkdir()
             log = root / "dotnet-cwd.log"
-            (tools / "dotnet").write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$PWD" >> "$TICKETFLOW_TEST_CWD_LOG"\n')
-            (tools / "python3").write_text('#!/usr/bin/env bash\nif [[ "${2:-}" == resolve-version ]]; then printf "0.1.0-alpha.1\\n"; fi\n')
+            (tools / "dotnet").write_bytes(b'#!/usr/bin/env bash\nprintf "%s\\n" "$(pwd -W 2>/dev/null || pwd)" >> "$TICKETFLOW_TEST_CWD_LOG"\n')
+            (tools / "python3").write_bytes(b'#!/usr/bin/env bash\nif [[ "${2:-}" == resolve-version ]]; then printf "0.1.0-alpha.1\\n"; fi\n')
             for tool in tools.iterdir():
                 tool.chmod(0o755)
             environment = os.environ.copy()
             environment["PATH"] = str(tools) + os.pathsep + environment["PATH"]
             environment["TICKETFLOW_TEST_CWD_LOG"] = str(log)
-            result = subprocess.run(["bash", str(release.ROOT / "scripts/pack.sh"), "--skip-tests", "--output", str(root / "output")],
+            result = subprocess.run([BASH, str(release.ROOT / "scripts/pack.sh"), "--skip-tests", "--output", str(root / "output")],
                                     cwd=root, env=environment, capture_output=True, text=True)
             self.assertEqual(0, result.returncode, result.stderr)
             directories = log.read_text().splitlines()

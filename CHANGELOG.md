@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Compute PostgreSQL migration checksums over LF line endings, so packages built from Windows and Unix checkouts agree on the same database. Journals already written by a Windows build stay valid.
 - Add `IConversationOutboxBatchHandler` in `TicketFlow.Conversations.Abstractions` / `ConversationOutboxDispatcher` and batch projection in `TicketFlow.Events` (`EventProjector`).
 - Add `ConversationOutboxRowCodec` published CDC row contract in `TicketFlow.Conversations.Abstractions`.
 - Add `ConversationQueued` routing event, `QueueChange.Queued` realtime event, and `ticketflow.routing.queued.v1` integration event.

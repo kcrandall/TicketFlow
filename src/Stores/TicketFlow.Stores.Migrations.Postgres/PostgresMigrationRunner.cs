@@ -181,7 +181,7 @@ public sealed class PostgresMigrationRunner
             if (applied.Version > catalog.Migrations.Count)
                 throw new MigrationProtocolException(MigrationProtocolFailure.UnsupportedVersion);
             var expected = catalog.Migrations[index];
-            if (!string.Equals(applied.Id, expected.Id, StringComparison.Ordinal) || !string.Equals(applied.Checksum, expected.Checksum, StringComparison.Ordinal))
+            if (!string.Equals(applied.Id, expected.Id, StringComparison.Ordinal) || !expected.Matches(applied.Checksum))
                 throw new MigrationProtocolException(MigrationProtocolFailure.ChecksumMismatch);
         }
     }

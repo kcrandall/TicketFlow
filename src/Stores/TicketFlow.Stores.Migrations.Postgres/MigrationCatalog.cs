@@ -15,12 +15,21 @@ public sealed record PostgresMigration
         if (string.IsNullOrWhiteSpace(sql) || sql.Length > 1_000_000)
             throw new ArgumentException("A migration requires bounded SQL.", nameof(sql));
         Version = version; Id = id; Sql = sql;
-        Checksum = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{version}\n{id}\n{sql}")));
+        Checksum = Hash(sql.Replace("\r\n", "\n", StringComparison.Ordinal));
     }
     public int Version { get; }
     public string Id { get; }
     public string Sql { get; }
+    /// <summary>Identifies the migration independently of CRLF or LF line endings, so builds from Windows and Unix checkouts agree.</summary>
     public string Checksum { get; }
+
+    /// <summary>Also accepts journals written before line endings were normalized, when a Windows checkout hashed the same SQL with CRLF.</summary>
+    internal bool Matches(string checksum) =>
+        string.Equals(checksum, Checksum, StringComparison.Ordinal)
+        || string.Equals(checksum, Hash(Sql), StringComparison.Ordinal)
+        || string.Equals(checksum, Hash(Sql.ReplaceLineEndings("\r\n")), StringComparison.Ordinal);
+
+    private string Hash(string sql) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{Version}\n{Id}\n{sql}")));
     public override string ToString() => $"PostgresMigration {{ Version = {Version}, Id = {Id}, Checksum = {Checksum} }}";
 }
 

@@ -12,10 +12,10 @@
     <TicketFlowVersion>0.1.0</TicketFlowVersion>
     <Version Condition="'$(Version)' == ''">$(TicketFlowVersion)</Version>
     <PackageVersion Condition="'$(PackageVersion)' == ''">$(Version)</PackageVersion>
-    <Authors>Kyle Crandall</Authors>
+    <Authors>Keston Crandall</Authors>
     <Company>TicketFlow</Company>
     <Product>TicketFlow</Product>
-    <Copyright>Copyright (c) 2026 Kyle Crandall and TicketFlow contributors</Copyright>
+    <Copyright>Copyright (c) 2026 Keston Crandall and TicketFlow contributors</Copyright>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/kcrandall/TicketFlow</PackageProjectUrl>
     <RepositoryUrl>https://github.com/kcrandall/TicketFlow</RepositoryUrl>

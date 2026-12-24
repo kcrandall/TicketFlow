@@ -147,7 +147,7 @@ def validate_packages(directory, version):
                 if extension == "snupkg":
                     require(any(name.endswith(".pdb") for name in archive.namelist()), f"Symbols missing: {path.name}")
                     continue
-                require(metadata.findtext("authors") == "Kyle Crandall", f"Incorrect author: {path.name}")
+                require(metadata.findtext("authors") == "Keston Crandall", f"Incorrect author: {path.name}")
                 license_element = metadata.find("license")
                 require(license_element is not None and license_element.attrib.get("type") == "expression" and license_element.text == "MIT",
                         f"MIT package license missing: {path.name}")

@@ -56,7 +56,7 @@ class ReleaseTests(unittest.TestCase):
                 with self.subTest(content=content), self.assertRaises(ValueError):
                     release.read_projects(manifest, root)
 
-    def write_packages(self, directory, version="0.1.0-alpha.1", author="Kyle Crandall", dependency_version=None):
+    def write_packages(self, directory, version="0.1.0-alpha.1", author="Keston Crandall", dependency_version=None):
         for extension in ("nupkg", "snupkg"):
             path = directory / f"TicketFlow.Core.{version}.{extension}"
             dependencies = ""

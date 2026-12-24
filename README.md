@@ -68,4 +68,4 @@ Set `TICKETFLOW_TEST_POSTGRES` to an isolated PostgreSQL database to run durable
 
 ## License
 
-[MIT](LICENSE), copyright Kyle Crandall.
+[MIT](LICENSE), copyright Keston Crandall.

@@ -11,6 +11,8 @@ Optional durable PostgreSQL storage for TicketFlow conversations.
 - Lists are keyset-paged over `(scope_key, [inbox|status|assignee|team|contact], last_activity_at DESC, conversation_id DESC)`
   indexes (labels via GIN) with the Access filter translated by `PostgresAccessFilterTranslator` in the same statement
   (untranslatable filters deny all).
+- Registering a new consumer waits for open writes, and writes wait for it, so the consumer receives every entry committed after its
+  registration.
 - Outbox claims use `FOR UPDATE SKIP LOCKED` with fences, leases and per-conversation ordering; acknowledgements and releases are
   fenced and require a live lease.
 - Keys use fixed-size `tf_key_v1` hashes; rows carry `format_version` and numeric discriminators; payloads use

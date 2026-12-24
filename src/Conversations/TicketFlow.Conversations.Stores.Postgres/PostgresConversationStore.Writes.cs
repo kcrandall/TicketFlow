@@ -29,7 +29,7 @@ public sealed partial class PostgresConversationStore
         var labelValues = ExtractLabels(conversation.Labels);
         var participantValues = ExtractParticipants(conversation.Participants);
         await using var connection = await source.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
 
         if (write is { ExpectedRevision: null, ThreadFence: { } fence, Conversation.ChannelThread: { } thread }
             && await ThreadFenceAsync(connection, transaction, scope, conversation, thread, fence, cancellationToken).ConfigureAwait(false) is { } moved)
@@ -171,7 +171,7 @@ public sealed partial class PostgresConversationStore
             messageRows.Add((insert, message));
         }
         if (write.Change is { } changed)
-            batch.BatchCommands.Add(AppendCommand(changed));
+            AddAppend(batch, changed);
 
         long? sequence = null;
         if (batch.BatchCommands.Count > 0)
@@ -227,31 +227,21 @@ public sealed partial class PostgresConversationStore
         await using var reader = await batch.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         do
         {
+            // The consumer gate also returns a (void) row.
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-                sequence = reader.GetInt64(0);
+                if (string.Equals(reader.GetName(0), "outbox_sequence", StringComparison.Ordinal))
+                    sequence = reader.GetInt64(0);
         }
         while (await reader.NextResultAsync(cancellationToken).ConfigureAwait(false));
         return sequence;
     }
 
-    private const string DeleteConversationAndAppendSql = $"""
+    private const string DeleteConversation = $"""
         WITH deleted AS (
             DELETE FROM tf_conversations WHERE {ConversationKey} AND revision=@expected
             RETURNING {UnaliasedConversationColumns}
-        ),
-        entry AS (
-            INSERT INTO tf_conversation_outbox(entry_id, tenant_id, project_id, environment_id, app_id, workspace_id, conversation_id, inbox_id, format_version, kind,
-                revision, payload, occurred_at)
-            SELECT @entry, @tenant, @project, @environment, @app, @workspace, @conversation, @inbox, 1, @kind, @revision, @payload, @occurred
-            FROM deleted
-            RETURNING sequence
-        ),
-        fan AS (
-            INSERT INTO tf_conversation_outbox_deliveries(consumer, sequence, conversation_key, state, fence, attempts, available_at)
-            SELECT k.consumer, e.sequence, tf_key_v1(@tenant,@project,@environment,@app,@workspace,@conversation), 0, 0, 0, @now
-            FROM tf_conversation_outbox_consumers k CROSS JOIN entry e
         )
-        SELECT {DeletedConversationColumns}, e.sequence FROM deleted d CROSS JOIN entry e
+        SELECT {DeletedConversationColumns} FROM deleted d
         """;
 
     public async Task<ConversationWriteResult> DeleteAsync(TicketScope scope, ConversationId id, long expectedRevision, ConversationChange change, CancellationToken cancellationToken = default)
@@ -264,33 +254,28 @@ public sealed partial class PostgresConversationStore
         if (change.Kind != ConversationChangeKind.Deleted || change.Conversation != id)
             throw new ArgumentException("The change must describe this delete.", nameof(change));
         await using var connection = await source.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using (var command = new NpgsqlCommand(DeleteConversationAndAppendSql, connection))
+        await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
+        StoredConversation? deleted;
+        await using (var command = new NpgsqlCommand(DeleteConversation, connection, transaction))
         {
             AddScope(command, scope);
             AddText(command, "conversation", id.Value);
             AddInt64(command, "expected", expectedRevision);
-            AddGuid(command.Parameters, "entry", change.Id);
-            AddText(command, "inbox", change.Inbox.Value);
-            AddInt16(command, "kind", (short)change.Kind);
-            AddInt64(command, "revision", change.Revision);
-            AddText(command, "payload", ConversationJsonCodec.SerializeChangePayload(change));
-            AddInstant(command, "occurred", change.OccurredAt);
-            AddInstant(command, "now", time.GetUtcNow());
             await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SingleRow, cancellationToken).ConfigureAwait(false);
-            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            {
-                var deleted = ReadConversation(reader, scope);
-                var sequence = reader.GetInt64(24);
-                return new ConversationWriteApplied(deleted, [], new ConversationOutboxEntry(sequence, change));
-            }
+            deleted = await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? ReadConversation(reader, scope) : null;
         }
-        // Fresh Read Committed snapshot on conflict/not-found miss so concurrent updates report the exact winner revision.
-        await using var check = new NpgsqlCommand($"SELECT revision FROM tf_conversations WHERE {ConversationKey}", connection);
-        AddScope(check, scope);
-        AddText(check, "conversation", id.Value);
-        return await check.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is long revision
-            ? new ConversationWriteConflict(revision)
-            : ConversationWriteNotFound.Instance;
+        if (deleted is null)
+            return await MissAsync(connection, transaction, scope, id, cancellationToken).ConfigureAwait(false);
+        // A separate step: the delete may wait for the conversation row, which must not happen while holding the consumer gate.
+        long sequence;
+        await using (var batch = new NpgsqlBatch(connection, transaction))
+        {
+            AddAppend(batch, change);
+            sequence = await ExecuteBatchAsync(batch, cancellationToken).ConfigureAwait(false)
+                ?? throw new InvalidOperationException("The outbox entry was not written.");
+        }
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return new ConversationWriteApplied(deleted, [], new ConversationOutboxEntry(sequence, change));
     }
 
     private const string LockMessageForDeliverySql = $"""
@@ -311,7 +296,7 @@ public sealed partial class PostgresConversationStore
         ArgumentNullException.ThrowIfNull(write);
         RequireChangeScope(scope, write.Change);
         await using var connection = await source.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
         // Locking both the conversation row and the message row in one query orders this outbox entry after earlier conversation writes.
         StoredMessage? current;
         await using (var lockCommand = new NpgsqlCommand(LockMessageForDeliverySql, connection, transaction))
@@ -353,7 +338,7 @@ public sealed partial class PostgresConversationStore
             AddText(update.Parameters, "external", externalId);
             AddInt64(update.Parameters, "expected", write.ExpectedDeliveryRevision);
             batch.BatchCommands.Add(update);
-            batch.BatchCommands.Add(AppendCommand(write.Change));
+            AddAppend(batch, write.Change);
             try
             {
                 sequence = await ExecuteBatchAsync(batch, cancellationToken).ConfigureAwait(false)

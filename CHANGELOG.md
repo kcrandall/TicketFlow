@@ -10,6 +10,7 @@
 - A customer's answer reaches the conversation an agent started without a thread.
 - Automation, macro and survey messages follow the reply rules of the channel. `AutomationActionExecutor` and `EnvelopeFlowSurveyInvitationSender` have a new optional constructor parameter; recompile callers.
 - Chat and WhatsApp sends are retried only when the provider reports a rate limit.
+- PostgreSQL: a conversation change that was being written while a new outbox consumer registered is no longer lost to that consumer. Writes and first registrations now wait for each other through an advisory lock. Upgrade every node that writes conversations before you add a consumer: older versions do not take the lock. Entries already missed are not recovered.
 - Timeline responses name the other conversation of a split only to callers who may read it.
 
 - Compute PostgreSQL migration checksums over LF line endings, so packages built from Windows and Unix checkouts agree on the same database. Journals already written by a Windows build stay valid.

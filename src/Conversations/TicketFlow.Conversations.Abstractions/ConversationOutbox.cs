@@ -164,7 +164,10 @@ public interface IConversationOutbox
     /// <summary>The longest lease a claim may take.</summary>
     public static readonly TimeSpan MaximumLease = TimeSpan.FromHours(1);
 
-    /// <summary>Registers <paramref name="consumer"/> (a lowercase token); idempotent. At most <see cref="MaximumConsumers"/> consumers.</summary>
+    /// <summary>
+    /// Registers <paramref name="consumer"/> (a lowercase token); idempotent. At most <see cref="MaximumConsumers"/> consumers. Every entry
+    /// committed after the registration is delivered to it, including those of writes already in progress.
+    /// </summary>
     Task RegisterConsumerAsync(string consumer, CancellationToken cancellationToken = default);
 
     /// <summary>Registered consumers in ordinal order.</summary>

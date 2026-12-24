@@ -132,6 +132,7 @@ Every write appends a `ConversationChange` (`Started`, `EventsAppended`, `Delive
 per-event summaries — never bodies) in the same transaction. `IConversationOutbox` is a durable, store-wide, multi-consumer log:
 
 - `RegisterConsumerAsync(name)` (≤ 32 consumers): a consumer receives every entry committed after its registration.
+  Registering a known consumer changes nothing.
 - `ClaimAsync(consumer, limit ≤ 100, lease ≤ 1 h)` leases available deliveries in entry order. A delivery is claimable only when
   the consumer has no earlier pending delivery of the same conversation, so each consumer sees a conversation's changes in order
   (entry sequences are taken under the conversation row lock). Every claim increments the delivery's fence.
@@ -178,6 +179,13 @@ in every write transaction (migration 2; backfilled); the translated Access filt
 `FOR UPDATE SKIP LOCKED` with a `(consumer, available_at, sequence) WHERE state = 0` index; lease times come from the store's
 `TimeProvider`, so clients need synchronized clocks. After the fenced snapshot row, a write sends events, label sync, message rows
 and the outbox entry (one statement with its per-consumer deliveries) as one `NpgsqlBatch`.
+
+A write and the registration of a new consumer exclude each other through an advisory lock, shared for writes and exclusive for the
+registration, that each holds until it commits. The write takes it in the statement before the outbox entry, in a Read Committed
+transaction, so the entry sees every consumer registered until then. It is the last lock a write takes; taking it before a row lock
+could deadlock. The first registration of a consumer therefore waits for open writes and briefly holds up new ones; registering a
+known consumer does not take the lock. Versions without this lock can lose entries to a consumer registered during a write, so
+upgrade every writer before adding a consumer.
 
 ## Not yet implemented
 

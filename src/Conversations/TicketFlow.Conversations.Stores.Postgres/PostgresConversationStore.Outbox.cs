@@ -7,12 +7,25 @@ namespace TicketFlow.Conversations.Stores.Postgres;
 
 public sealed partial class PostgresConversationStore
 {
+    /// <summary>
+    /// The advisory lock between consumer registration (exclusive) and outbox appends (shared). Both hold it until their transaction
+    /// ends, so an append either commits before a registration does or sees its consumer.
+    /// </summary>
+    private const string ConsumerGate = "hashtextextended('ticketflow.conversations.outbox-consumers', 0)";
+
     public async Task RegisterConsumerAsync(string consumer, CancellationToken cancellationToken = default)
     {
         IConversationOutbox.RequireConsumer(consumer, nameof(consumer));
         await using var connection = await source.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        await using (var lockCommand = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtextextended('ticketflow.conversations.outbox-consumers', 0))", connection, transaction))
+        // Hosts register on every start. A known consumer must not take the exclusive lock, which waits for and holds up every writer.
+        await using (var known = new NpgsqlCommand("SELECT EXISTS(SELECT 1 FROM tf_conversation_outbox_consumers WHERE consumer=@consumer)", connection))
+        {
+            AddText(known, "consumer", consumer);
+            if (await known.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true)
+                return;
+        }
+        await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
+        await using (var lockCommand = new NpgsqlCommand($"SELECT pg_advisory_xact_lock({ConsumerGate})", connection, transaction))
             await lockCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         await using (var exists = new NpgsqlCommand("SELECT count(*) FILTER (WHERE consumer=@consumer), count(*) FROM tf_conversation_outbox_consumers", connection, transaction))
         {
@@ -212,9 +225,15 @@ public sealed partial class PostgresConversationStore
         return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 1;
     }
 
-    /// <summary>One statement: the outbox entry plus a pending delivery per registered consumer, returning the entry sequence.</summary>
-    private NpgsqlBatchCommand AppendCommand(ConversationChange change)
+    /// <summary>
+    /// Appends the outbox entry with a pending delivery per registered consumer (one statement, returning the entry sequence) behind the
+    /// shared <see cref="ConsumerGate"/>. The transaction must be Read Committed: the gate is a separate, earlier statement so that the
+    /// append's own snapshot includes every registration it waited for. Append last, once the transaction holds all its other locks:
+    /// a writer that waited for a row while holding the gate could deadlock with that row's owner behind a queued registration.
+    /// </summary>
+    private void AddAppend(NpgsqlBatch batch, ConversationChange change)
     {
+        batch.BatchCommands.Add(new NpgsqlBatchCommand($"SELECT pg_advisory_xact_lock_shared({ConsumerGate})"));
         var command = new NpgsqlBatchCommand("""
             WITH entry AS (
                 INSERT INTO tf_conversation_outbox(entry_id, tenant_id, project_id, environment_id, app_id, workspace_id, conversation_id, inbox_id, format_version, kind,
@@ -225,7 +244,7 @@ public sealed partial class PostgresConversationStore
                 INSERT INTO tf_conversation_outbox_deliveries(consumer, sequence, conversation_key, state, fence, attempts, available_at)
                 SELECT k.consumer, e.sequence, tf_key_v1(@tenant,@project,@environment,@app,@workspace,@conversation), 0, 0, 0, @now
                 FROM tf_conversation_outbox_consumers k CROSS JOIN entry e)
-            SELECT sequence FROM entry
+            SELECT sequence AS outbox_sequence FROM entry
             """);
         var parameters = command.Parameters;
         AddGuid(parameters, "entry", change.Id);
@@ -237,7 +256,7 @@ public sealed partial class PostgresConversationStore
         AddText(parameters, "payload", ConversationJsonCodec.SerializeChangePayload(change));
         AddInstant(parameters, "occurred", change.OccurredAt);
         AddInstant(parameters, "now", time.GetUtcNow());
-        return command;
+        batch.BatchCommands.Add(command);
     }
 
     private static ConversationOutboxEntry ReadEntry(NpgsqlDataReader reader)
